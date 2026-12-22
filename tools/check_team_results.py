@@ -1,0 +1,134 @@
+"""Check synthetic team results using the existing server codec.
+
+Run with python -I tools/check_team_results.py from the repository root.
+This is a test-only data shape, independent of any client message schema.
+No server launch, files, account, or network required.
+"""
+
+import sys
+import unittest
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "server"))
+import mpack
+
+
+def round_trip(value):
+    decoded = mpack.unpack(mpack.pack(value))
+    if decoded != value:
+        raise ValueError("codec changed the test record")
+    return decoded
+
+
+def verify(events, result):
+    """Recount the fixture using only decoded events, then compare all rows."""
+    teams, stats, down = {}, {}, set()
+    seen, departed = set(), set()
+    scores = {"Red": 0, "Blue": 0}
+    phase, clock = "lobby", 0
+    for source in events:
+        e = round_trip(source)
+        if e["time"] < clock:
+            raise ValueError("clock reversal")
+        clock = e["time"]
+        kind = e["event"]
+        if phase == "lobby" and kind == "joined":
+            for player in e["players"]:
+                if player in teams or e["team"] not in scores:
+                    raise ValueError("invalid roster")
+                teams[player] = e["team"]
+                stats[player] = [0, 0, 0]
+        elif phase == "lobby" and kind == "start":
+            if any(list(teams.values()).count(team) != 6 for team in scores):
+                raise ValueError("incomplete roster")
+            phase = "active"
+        elif phase == "active" and kind == "defeat":
+            a, b = e["attacker"], e["victim"]
+            if e["id"] in seen or a in down or b in down or teams[a] == teams[b]:
+                raise ValueError("invalid credit")
+            seen.add(e["id"])
+            down.add(b)
+            stats[a][0] += 1
+            stats[b][1] += 1
+            scores[teams[a]] += 1  # Fixture convention only.
+            if scores != e["score"]:
+                raise ValueError("score mismatch")
+        elif phase == "active" and kind == "return":
+            p = e["player"]
+            if p not in down:
+                raise ValueError("unexpected return")
+            down.remove(p)
+            stats[p][2] += 1
+        elif phase == "active" and kind == "stop":
+            phase = "finished"
+            final = round_trip(result)
+            winner = None if scores["Red"] == scores["Blue"] else max(scores, key=scores.get)
+            if (scores != final["score"] or winner != final["winner"]
+                    or clock != final["time"] or final["reason"] != e["reason"]
+                    or set(final["players"]) != set(teams)):
+                raise ValueError("result mismatch")
+            for p, row in final["players"].items():
+                counts = [row[k] for k in ("kills", "deaths", "returns")]
+                if row["team"] != teams[p] or counts != stats[p]:
+                    raise ValueError("row mismatch")
+        elif phase == "finished" and kind == "exit":
+            if e["player"] not in teams or e["player"] in departed:
+                raise ValueError("invalid exit")
+            departed.add(e["player"])
+        else:
+            raise ValueError("unexpected event")
+    if phase != "finished" or departed != set(teams):
+        raise ValueError("incomplete lifecycle")
+    return scores
+
+
+def sample():
+    events, rows = [], {}
+    for team in ("Red", "Blue"):
+        names = [team + str(i) for i in range(6)]
+        events.append(dict(event="joined", time=0, team=team, players=names))
+        for p in names:
+            rows[p] = dict(team=team, kills=0, deaths=0, returns=0)
+    scores = {"Red": 1, "Blue": 0}
+    events.extend([
+        dict(event="start", time=0),
+        dict(event="defeat", time=1, id="d", attacker="Red0", victim="Blue0", score=scores.copy()),
+        dict(event="return", time=3, player="Blue0"),
+        dict(event="stop", time=4, reason="timeout"),
+    ])
+    rows["Red0"]["kills"] = 1
+    rows["Blue0"].update(deaths=1, returns=1)
+    events.extend(dict(event="exit", time=4, player=p) for p in rows)
+    return events, dict(time=4, score=scores, players=rows, reason="timeout", winner="Red")
+
+
+class ResultsTest(unittest.TestCase):
+    def test_complete(self):
+        self.assertEqual(verify(*sample()), {"Red": 1, "Blue": 0})
+
+    def test_duplicate_credit_after_return(self):
+        events, result = sample()
+        events.insert(5, dict(events[3], time=3))
+        with self.assertRaisesRegex(ValueError, "invalid credit"):
+            verify(events, result)
+
+    def test_wrong_player_total(self):
+        events, result = sample()
+        result["players"]["Blue0"]["returns"] = 0
+        with self.assertRaisesRegex(ValueError, "row mismatch"):
+            verify(events, result)
+
+    def test_late_return(self):
+        events, result = sample()
+        events.insert(6, dict(events[4], time=4))
+        with self.assertRaisesRegex(ValueError, "unexpected event"):
+            verify(events, result)
+
+    def test_missing_exit(self):
+        events, result = sample()
+        with self.assertRaisesRegex(ValueError, "incomplete lifecycle"):
+            verify(events[:-1], result)
+
+
+if __name__ == "__main__":
+    unittest.main()
