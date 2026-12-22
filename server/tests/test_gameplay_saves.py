@@ -121,6 +121,74 @@ class GameplayTest(unittest.TestCase):
         self.assertEqual(before, self.file.read_bytes())
         self.assertFalse((self.directory / "lightkeeper-progress.json").exists())
 
+    def test_first_slot_survives_restart_and_finishes_without_losing_progress(self):
+        self.assertEqual(self.db.roster(), {})
+        self.assertFalse(self.file.exists())
+        player = player_for(self.gate)
+        player.login_reply()
+        roster = player.calls[-1][1][0]
+        role, = roster
+        self.assertEqual(len(role), 10)
+        self.assertEqual(roster[role]["login_step"], 29)
+        public = roster[role]["pub_info"]
+        self.assertEqual([public[key] for key in ("bodyType", "voice", "pronoun")], [0, 2, 2])
+        before = self.file.read_bytes()
+        self.restart()
+        self.assertEqual(list(self.db.roster(offer=True)), [role])
+        self.assertEqual(self.file.read_bytes(), before)
+
+        def prepare(draft):
+            draft.system("play")["character"] = 23
+            draft.system("avatar").update(level=6, fishing={"tokens": 7})
+            draft.settings["captions"] = True
+            return True
+
+        self.db.profile.transact(role, prepare)
+        self.db.award_team_xp(role, "old", 100)
+        self.db.grant_and_equip_primary(role, 23, "selected", 321)
+        self.db.grant_and_equip_primary(role, 108, "default", 111)
+        self.restart()
+        args = {"uid": int(role), "bodyType": 1, "voice": 3, "level": 90,
+                "roleid": "44", "pub_info": {"teamLevel": 99}, "fishing": {}}
+        old_revision = self.db.profile.revision
+        player.cs_ReqCreateAvatar(None, "sample", "Named", args)
+        self.assertIn(("OnCreateAvatarResult", (0, int(role))), player.calls)
+        self.assertEqual(args["uid"], int(role))
+        self.assertEqual(player.props["uid"], int(role))
+        self.assertEqual(player.props["Role_roleID"], "h23")
+        self.assertEqual(player.props["Reliquary_nowReliquaryID"], 23)
+        self.assertEqual(player.primary_weapon, ("selected", 321))
+        self.restart()
+        self.assertEqual(self.db.profile.roles(), (role,))
+        self.assertEqual(self.db.profile.revision, old_revision + 1)
+        avatar = self.db.avatars()[role]
+        self.assertEqual((avatar["level"], avatar["name"], avatar["login_step"]), (6, "Named", 30))
+        self.assertNotIn("uid", avatar)
+        self.assertEqual(avatar["fishing"], {"tokens": 7})
+        self.assertTrue(self.db.profile.read(role).settings["captions"])
+        info = self.db.roster(offer=True)[role]["pub_info"]
+        self.assertEqual((info["teamLevel"], info["voice"], info["bodyType"]), (2, 3, 1))
+
+    def test_finish_is_retryable_only_while_pending(self):
+        role, = self.db.roster(offer=True)
+        before = self.file.read_bytes()
+        player = player_for(self.gate)
+        with patch.object(os, "replace", side_effect=OSError("unavailable")):
+            player.cs_ReqCreateAvatar(None, "sample", "Test", {"uid": role})
+        self.assertEqual(player.calls[-1], ("OnCreateAvatarResult", (1, 0)))
+        self.assertFalse(hasattr(player, "props"))
+        self.assertEqual(self.file.read_bytes(), before)
+        self.assertEqual(self.db.avatars()[role]["login_step"], 29)
+        self.restart()
+        player.cs_ReqCreateAvatar(None, "sample", "Test", {"uid": role})
+        self.assertEqual(player.props["uid"], int(role))
+        before = self.file.read_bytes()
+        for uid in (int(role), "0" + role, "11", False, 1.5):
+            player.cs_ReqCreateAvatar(None, "sample", "Duplicate", {"uid": uid})
+            self.assertEqual(player.calls[-1], ("OnCreateAvatarResult", (1, 0)))
+        self.assertEqual(self.file.read_bytes(), before)
+        self.assertEqual(self.db.profile.roles(), (role,))
+
     def test_unknown_role_and_create_failure_never_report_success(self):
         self.add()
         player = player_for(self.gate)
@@ -257,6 +325,7 @@ assert player.teleport() == (100101, [3, 4, 5])
         player = player_for(self.gate)
         player.cs_ReqAvatarLogin(None, 11)
         self.assertEqual(player.props["Reliquary_nowReliquaryID"], 20)
+        self.assertEqual(player.props["Role_roleID"], "h20")
         self.assertEqual(player.primary_weapon, ("b", 202))
         self.assertEqual(self.db.avatars()["11"]["pub_info"]["teamLevel"], 2)
         completion = player.progress()
@@ -269,6 +338,7 @@ assert player.teleport() == (100101, [3, 4, 5])
         self.restart()
         player.cs_ReqAvatarLogin(None, 11)
         self.assertEqual(player.primary_weapon, ("a", 101))
+        self.assertEqual(player.props["Role_roleID"], "h108")
         self.assertTrue(player.equip(True))
         self.restart()
         player.cs_ReqAvatarLogin(None, 11)

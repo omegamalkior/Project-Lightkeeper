@@ -481,17 +481,8 @@ class GateSession:
         """Character creation (START). The reply is Account.OnCreateAvatarResult(erroCode, roleId);
         0 = UConst.CreateAvatarDefines.CREATE_AVATAR_SUCC (assumed). The character is kept in
         runtime/gate_db.json and listed by GameDBAvatarsRet at the next login."""
-        # roleId is an int in the RPC (a str fails the client's conversion; it calls str(roleId)) and
-        # a str in the character list (LoginManager.OnAvatarDataPushed: strRoleid = v["roleid"]);
-        # ten digits (Account._IsTenDigitNumber).
-        roleid = random.randrange(10 ** 9, 10 ** 10)
-        avatar = dict(param, roleid=str(roleid), name=name, prefabID=prefab_id, level=1, login_step=LOGIN_STEP_DONE,
-                      tutorial_complete=False, first_game=True, createTime=int(time.time()))
-        # Creation supplies appearance. Only trusted gameplay handlers write progression.
-        for key in ("pub_info", "fishing", "team_progress", "local_missions", "equipment_v1"):
-            avatar.pop(key, None)
         try:
-            DB.add_avatar(avatar)
+            roleid = DB.create_avatar(prefab_id, name, param)
         except (ValueError, OSError, Conflict):
             self.entity_call("OnCreateAvatarResult", 1, 0)
             return
@@ -507,9 +498,7 @@ class GateSession:
             self.entity_call("OnLoginAvatarResult", 1, 0, "Local progress unavailable")
             return
         role = str(uid)
-        if (type(uid) not in (int, str) or role not in DB.avatars() or not role.isascii()
-                or not role.isdecimal() or len(role) > 19 or not 0 < int(role) <= 0x7fffffffffffffff
-                or str(int(role)) != role):
+        if not valid_roleid(uid) or role not in DB.avatars():
             self.entity_call("OnLoginAvatarResult", 1, 0, "Unknown local character")
             return
         try:
@@ -547,7 +536,8 @@ class GateSession:
                      # MainBloodNewUI.SetHpProgress divides by maxhp
                      "hp": 100.0, "maxhp": 100.0, "shield": 100.0, "maxshield": 100.0,
                      # the playable character (ReliquaryData key); skills and jumps come from it
-                     "Reliquary_nowReliquaryID": character}
+                     "Reliquary_nowReliquaryID": character,
+                     "Role_roleID": f"h{character}"}
             # Resolve both against the final selection, including a mission unlock.
             props.update(saved.character(character).get("vitals", {}))
             self.primary_weapon = DB.primary_weapon(role, character)
@@ -704,12 +694,12 @@ class GateSession:
 
     def login_reply(self):
         """Account.OnLogin(sdkUid, access_token, aid), then Account.GameDBAvatarsRet(dictRoles,
-        username) with the characters ({roleid: {...}}; empty = none yet), read by
+        username) with the characters ({roleid: {...}}), read by
         LoginManager.OnAvatarDataPushed."""
         # aid is an int (AccountManager.OnServerLogin stores it with SetPropInt); a str fails the
         # client's native argument conversion (ConvertError ... [OnLogin]).
         self.entity_call("OnLogin", "local", "local", 1)
-        self.entity_call("GameDBAvatarsRet", DB.roster(), "local")
+        self.entity_call("GameDBAvatarsRet", DB.roster(offer=True), "local")
 
 
 _oid_counter = random.randrange(1 << 24)
@@ -771,15 +761,73 @@ def prop_item(v, top=True):
     return pb_field(3, prop_value(v))  # (top: unused for now)
 
 
-# UConst.AvatarLoginStep: M1 10, M2 20, M2Done 29 (opens the role screen), Done 30. The tutorial
-# steps are not emulated: characters start as Done.
-LOGIN_STEP_DONE = 30
+# M2Done opens the creation screen. Done identifies a finished character.
+LOGIN_STEP_M2DONE, LOGIN_STEP_DONE = 29, 30
+
+
+def valid_roleid(uid):
+    role = str(uid)
+    return (type(uid) in (int, str) and role.isascii() and role.isdecimal() and len(role) <= 19
+            and 0 < int(role) <= 0x7fffffffffffffff and str(int(role)) == role)
+
+
+def new_roleid():
+    # The roster uses decimal strings and the creation reply uses integers.
+    return random.randrange(10 ** 9, 10 ** 10)
 
 
 class GateDb(CharacterStore):
-    def roster(self):
+    def offer_character(self):
+        """Persist the first unfinished slot before showing it to a new player."""
+        if not self.avatars():
+            self.add_avatar({"roleid": str(new_roleid()), "name": "", "login_step": LOGIN_STEP_M2DONE})
+
+    def create_avatar(self, prefab_id, name, param):
+        """Finish the offered slot atomically, or register a new character without a slot."""
+        if type(param) is not dict:
+            raise ValueError("Invalid character details")
+        appearance = param.copy()
+        uid = appearance.pop("uid", None)
+        # Only gameplay handlers may supply progression.
+        for key in ("pub_info", "fishing", "team_progress", "local_missions", "equipment_v1"):
+            appearance.pop(key, None)
+        appearance.update(name=name, prefabID=prefab_id, level=1, login_step=LOGIN_STEP_DONE,
+                          tutorial_complete=False, first_game=True, createTime=int(time.time()))
+        if uid is None or (type(uid) in (int, str) and uid in (0, "0", "")):
+            roleid = new_roleid()
+            self.add_avatar(dict(appearance, roleid=str(roleid)))
+            return roleid
+
+        role = str(uid)
+        if not valid_roleid(uid) or role not in self.avatars():
+            raise ValueError("Unknown character slot")
+
+        def finish(draft):
+            avatar = draft.system("avatar")
+            if avatar.get("login_step") != LOGIN_STEP_M2DONE:
+                raise ValueError("Character slot is no longer pending")
+            # A previous build may already have saved progress for this role.
+            # Keep its identity, level, receipts and any unrelated extensions.
+            for key, value in appearance.items():
+                if key in ("name", "prefabID", "bodyType", "voice", "pronoun", "region", "login_step"):
+                    avatar[key] = value
+                else:
+                    avatar.setdefault(key, value)
+            info = avatar.setdefault("pub_info", {})
+            info.setdefault("teamLevel", 1)
+            for key in ("name", "bodyType", "voice", "pronoun", "region"):
+                if key in info and key in avatar:
+                    info[key] = avatar[key]
+            return True
+
+        self.profile.transact(role, finish)
+        return int(role)
+
+    def roster(self, *, offer=False):
         """Project only public fields. Do not send inventories, claims or settings."""
         self.profile.refresh()
+        if offer:
+            self.offer_character()
         fields = ("name", "roleid", "prefabID", "bodyType", "voice", "pronoun", "region",
                   "level", "login_step", "tutorial_complete", "first_game", "createTime")
         result = {}
@@ -789,6 +837,8 @@ class GateDb(CharacterStore):
                 a["level"] = 1
             info = {"teamLevel": 1, "region": 0, "name": a.get("name", ""),
                     "lastOnline": int(time.time())}
+            for field, default in (("bodyType", 0), ("voice", 2), ("pronoun", 2)):
+                info[field] = a.get(field, default)
             a["pub_info"] = {k: avatar.get("pub_info", {}).get(k, default) for k, default in info.items()}
             a.setdefault("region", 0)
             # LoginManager.OnUnDoneAvatarLogin: 0 is not a step ("UnKnown AvatarLoginStep")

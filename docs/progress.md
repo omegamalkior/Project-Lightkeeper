@@ -14,6 +14,14 @@ old character file is read-only. The first actual change adds
 top-level data and a previous generation. The gate never opens a second
 standalone progress file. Use a different character file per local account.
 
+Reading the roster is normally read-only. When offering a character on an
+empty profile, the server persists a single unfinished slot. A creation
+request with that slot's `uid` finishes it in place. A stale or unknown
+nonzero ID fails without replacing another character or allocating a second
+one. A request without a slot still creates a new character. The displayed
+role, equipped weapon and saved vitals all follow the final character
+selection, including a trial reward.
+
 The existing `avatars`, `local_missions`, `team_progress` and `equipment_v1`
 sections appear through `system("avatar")`, `system("missions")`,
 `system("team")` and `system("equipment")` for the selected role. These are
