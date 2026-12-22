@@ -17,7 +17,8 @@ bool apk_file_span(apk_file *f, uint64_t *start, uint64_t *len);
 const void *apk_file_buffer(apk_file *f);
 void apk_file_close(apk_file *f);
 const char *apk_dir_next(const char *dir, size_t *cursor);
-int shim_open_fd(const char *path, int flags, int mode);
+HANDLE apk_handle(void);
+int shim_reopen_readonly(HANDLE source, const char *path);
 
 #define APK_ANDROID_PATH "/data/app/com.netease.g108na/base.apk"
 
@@ -44,7 +45,9 @@ static SYSV void sh_AAsset_close(apk_file *a) { if (a) apk_file_close(a); }
 static SYSV int sh_AAsset_openFileDescriptor64(apk_file *a, int64_t *start, int64_t *len) {
     uint64_t s, l;
     if (!apk_file_span(a, &s, &l)) { LOGW("AAsset_openFileDescriptor64 on a compressed asset"); return -1; }
-    int fd = shim_open_fd(APK_ANDROID_PATH, 0, 0);
+    // The span belongs to the APK selected by --apk. The virtual base.apk
+    // can be a different build, with unrelated bytes at the same offset.
+    int fd = shim_reopen_readonly(apk_handle(), APK_ANDROID_PATH);
     if (fd >= 0) { *start = (int64_t)s; *len = (int64_t)l; }
     LOGD("AAsset_openFileDescriptor64 -> fd %d @%llu +%llu", fd, (unsigned long long)s, (unsigned long long)l);
     return fd;

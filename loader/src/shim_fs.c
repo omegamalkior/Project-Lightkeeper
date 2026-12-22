@@ -242,6 +242,21 @@ static int do_open(const char *path, int flags, int mode) {
 
 int shim_open_fd(const char *path, int flags, int mode) { return do_open(path, flags, mode); }
 
+// ReOpenFile gives each descriptor its own seek position. DuplicateHandle
+// would share the archive reader's file pointer.
+int shim_reopen_readonly(HANDLE source, const char *path) {
+    HANDLE h = ReOpenFile(source, GENERIC_READ, FILE_SHARE_READ, FILE_FLAG_RANDOM_ACCESS);
+    if (h == INVALID_HANDLE_VALUE) {
+        SET_ERRNO(errno_from_win32(GetLastError()));
+        return -1;
+    }
+    int fd = fd_alloc(FD_FILE);
+    if (fd < 0) { CloseHandle(h); return -1; }
+    g_fds[fd].h = h;
+    snprintf(g_fds[fd].path, sizeof g_fds[fd].path, "%s", path);
+    return fd;
+}
+
 // open/openat take an optional variadic mode: in SysV it arrives in the next register, so a fixed
 // parameter reads it correctly.
 static SYSV int sh_open(const char *path, int flags, int mode) { return do_open(path, flags, mode); }
