@@ -19,6 +19,16 @@ python -I -B tools/playback_check.py runtime/drloader.log
 | `open_enoent` | A logged open of that path returned file not found. | This covers the attempted path only. |
 | `unhandled_start` | The loader warned that the local-video start method had no implementation. | The method did not provide playback on that call. |
 | `unclassified_unhandled_start` | A start warning lacked a recognized login path in the first argument. | The target may be unrelated or truncated. |
+| `not_played` | The loader explicitly reported a file as unplayed. | The path groups are `intro`, `loop` and `other`. An unknown path does not identify a story clip. |
+| `completion_notice` | The loader logged its completion notification. | The log contains no clip identifier or proof of delivery. |
+| `notify_unavailable` | The notification entry point was missing. | This is a registration warning. |
+| `report_thread_failed` | The completion worker could not start. | Check for a waiting client separately. |
+
+A loader with the CCLive placeholder can report completion for a single
+play without decoding a frame. A loop can remain on a still background.
+A notice can also appear without its start in a filtered log. Never match
+it to the nearest start by time alone. Keep the older unhandled JNI counts
+separate from the explicit unplayed-file counts.
 
 These are message counts. Log level and repetition limits affect which calls
 are visible. Method lookup, the final method summary and the stdio echo are

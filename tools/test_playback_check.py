@@ -68,3 +68,43 @@ class PlaybackCheckTests(unittest.TestCase):
             PROBE + b"stat(/demo/OtherVideo/Login/login_part1_in.mp4) failed",
         ])
         self.assertEqual(result, summarize([]))
+
+    def test_loader_skipped_files_are_counted_by_path_only(self):
+        prefix = b"  3.100 I 26 loader     video: "
+        result = summarize([
+            prefix + b"/demo/" + INTRO + b", 1 loop(s): not played\r\n",
+            prefix + LOOP.replace(b"/", b"\\") + b", -1 loop(s): not played\n",
+            prefix + b"/unrelated, \xff/sample.mp4, 0 loop(s): not played",
+        ])
+        self.assertEqual(result["not_played"], {"intro": 1, "loop": 1, "other": 1})
+        self.assertEqual(result["unclassified_unhandled_start"], 0)
+        self.assertEqual(result["completion_notice"], 0)
+        self.assertNotIn("sample.mp4", json.dumps(result))
+
+    def test_completion_is_not_attributed_to_a_start(self):
+        notice = b"2.150 I 7 loader video: -> OnNotify(onPlayCompleted)\r\n"
+        start = b"2.100 I 7 loader video: " + LOOP + b", 0 loop(s): not played"
+        for lines in ([notice], [start, notice, notice]):
+            result = summarize(lines)
+            self.assertEqual(result["completion_notice"], lines.count(notice))
+            self.assertEqual(result["not_played"]["intro"], 0)
+            self.assertEqual(result["video_presentation"], "unverified")
+
+    def test_distinct_notification_failures(self):
+        result = summarize([
+            b"0.120 W 5 loader video: CCLive.OnNotify not exported",
+            b"1.050 W 7 loader video: no thread to report the end from; the launcher will wait for it",
+        ])
+        self.assertEqual(result["notify_unavailable"], 1)
+        self.assertEqual(result["report_thread_failed"], 1)
+        self.assertEqual(result["completion_notice"], 0)
+
+    def test_malformed_or_echoed_video_markers_are_ignored(self):
+        lines = [
+            b"2.100 I 7 jni video: -> OnNotify(onPlayCompleted)",
+            b"2.100 I 7 loader video: -> OnNotify(onPlayCompleted) extra",
+            b"2.100 I 7 loader video: " + INTRO + b", loop(s): not played",
+            b"2.100 I 7 loader video: " + LOOP + b", 1 loop(s): not pla",
+            b"2.100 I 7 loader echo video: CCLive.OnNotify not exported",
+        ]
+        self.assertEqual(summarize(lines), summarize([]))
