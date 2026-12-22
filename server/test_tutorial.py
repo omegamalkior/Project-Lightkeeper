@@ -132,7 +132,7 @@ class MissionHandoffTest(unittest.TestCase):
         self.bindings = {10: "first", 20: "second"}
         self.start("first")
 
-    def start(self, key):
+    def start(self, key, *, select=True):
         gate.DB = gate.GateDb(self.path)
         point = mission.Point((1, 2, 3), 1, "test")
         spec = mission.Mission(key, "sample", ("a", "b"), ("", ""), (point, point),
@@ -141,8 +141,9 @@ class MissionHandoffTest(unittest.TestCase):
         self.client = object.__new__(cls)
         self.client.entity_call = Mock()
         self.client.area_create = Mock()
-        self.client.avatar_login(42)
-        self.client.position = point.xyz
+        if select:
+            self.client.avatar_login(42)
+            self.client.position = point.xyz
 
     def stage(self):
         return gate.DB.avatars()["42"]["login_step"]
@@ -195,11 +196,41 @@ class MissionHandoffTest(unittest.TestCase):
         with patch.object(gate.DB, "save", fail_stage_write), self.assertRaises(OSError):
             self.client.interact(1)
         self.assertEqual(self.stage(), 10)
-        self.start("first")
+        self.start("first", select=False)
+        self.client.login_reply()
+        self.assertEqual(self.client.entity_call.call_args.args[1]["42"]["login_step"], 20)
+        self.assertIsNone(self.client.role)
+        self.client.area_create.assert_not_called()
+        self.client.avatar_login(42)
         self.assertEqual(self.stage(), 20)
         self.assertEqual(self.client.progress()["step"], 2)
         self.start("first")
         self.assertEqual(self.stage(), 20)
+
+    def test_reconnect_after_second_mission_stops_at_role_screen(self):
+        self.before_last_action()
+        self.assertTrue(self.client.interact(1))
+        self.start("second")
+        self.before_last_action()
+        with patch.object(gate.DB, "complete_tutorial_stage", return_value=False):
+            self.assertTrue(self.client.interact(1))
+        self.assertEqual(self.stage(), 20)
+        gate.DB.add_avatar(dict(roleid="43", login_step=20, first_game=True))
+        gate.DB.data["local_missions"]["43"] = {"second": {"step": 2}}
+        gate.DB.save()
+        self.start("second", select=False)
+        with patch.dict(os.environ, DRGATE_SKIP_INTRO="1"):
+            self.client.login_reply()
+            self.assertEqual(self.stage(), 20)
+        self.client.login_reply()
+        roles = self.client.entity_call.call_args.args[1]
+        self.assertEqual(roles["42"]["login_step"], 29)
+        self.assertFalse(roles["42"]["tutorial_complete"])
+        self.assertEqual(roles["43"]["login_step"], 20)
+        self.assertIsNone(self.client.role)
+        self.client.area_create.assert_not_called()
+        self.start("second", select=False)
+        self.assertEqual(self.stage(), 29)
 
     def test_reject_ambiguous_or_role_screen_mapping(self):
         for bindings in ({10: "first", 20: "first"}, {29: "first"}, {10: ""}):

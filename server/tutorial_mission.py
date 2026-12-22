@@ -3,6 +3,7 @@
 The caller owns the mission table. No title matching, inferred map ordering
 or player-provided stage numbers. Keep the role screen a separate event.
 """
+from copy import copy
 import os
 
 
@@ -21,6 +22,26 @@ def session_class(gate, missions, mission, introductory_keys):
     stage = next(s for s, key in bindings.items() if key == mission.key)
 
     class TutorialMissionSession(base):
+        def login_reply(self):
+            # OnUnDoneAvatarLogin sees this list before avatar_login. A journal
+            # write can outlive the connection before the stage write finishes.
+            # Read through the existing validator without selecting a character.
+            if os.getenv("DRGATE_SKIP_INTRO") != "1":
+                reader = copy(self)
+                for role, avatar in gate.DB.avatars().items():
+                    if avatar.get("login_step") != stage:
+                        continue
+                    reader.role = role
+                    try:
+                        progress = reader.progress()
+                    except ValueError:
+                        # A malformed journal cannot confirm completion or
+                        # prevent a different character from being listed.
+                        continue
+                    if progress.get("step") == len(mission.steps):
+                        gate.DB.complete_tutorial_stage(role, stage)
+            return super().login_reply()
+
         def _active_tutorial(self):
             avatar = gate.DB.avatars().get(self.role)
             return (os.getenv("DRGATE_SKIP_INTRO") != "1" and avatar is not None
