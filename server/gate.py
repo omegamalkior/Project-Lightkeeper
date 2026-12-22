@@ -20,6 +20,7 @@ the same prefix. Layers, as recorded from the real client (docs/port.md, M5 step
 """
 import asyncio
 import base64
+import copy
 import hashlib
 import os
 import random
@@ -758,17 +759,32 @@ class GateDb:
                 a["login_step"] = LOGIN_STEP_DONE
         return self.data["avatars"]
 
+    def transact(self, change):
+        """Apply a synchronous local change to a private snapshot.
+
+        A false result means a replay or no change. On a stale save, reopen
+        the database and revalidate the original operation before retrying.
+        """
+        snapshot = self._snapshot
+        staged = copy.deepcopy(self.data)
+        if not change(staged):
+            return False
+        updated = team_xp.settle(staged)
+        committed = team_xp.commit(self.path, snapshot, updated)
+        self._snapshot = committed
+        self.data = updated
+        return True
+
     def add_avatar(self, avatar):
-        roles = self.data["avatars"]
-        key = avatar["roleid"]
-        if key in roles:
-            raise ValueError("Duplicate avatar ID")
-        roles[key] = avatar
-        try:
-            self.save()
-        except Exception:
-            del roles[key]
-            raise
+        def add(staged):
+            roles = staged["avatars"]
+            key = avatar["roleid"]
+            if key in roles:
+                raise ValueError("Duplicate avatar ID")
+            roles[key] = copy.deepcopy(avatar)
+            return True
+
+        self.transact(add)
 
 
 DB = GateDb(os.environ.get("DRGATE_DB", os.path.join(os.path.dirname(os.path.abspath(__file__)), "..",
