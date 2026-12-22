@@ -5,6 +5,7 @@
 // Each user supplies their own copy of the game (APK libraries + data). Nothing from the game ships here.
 #include "common.h"
 #include "elf.h"
+#include "language.h"
 #include <windows.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -22,6 +23,7 @@ static void usage(void) {
     fprintf(stderr,
             "drloader --lib-dir <dir> --data-root <dir> [--dump-root <dir>] [--apk base.apk] [--strict] [--trace-fs]\n"
             "         [--log-level 0-4] [--no-init] [--no-run] [--run-seconds N (0 = until closed)]\n"
+            "         [--language en|ja|cn|hk|es_la] [--show-language]\n"
             "         [--width W] [--height H] [lib.so ...]\n"
             "  default libraries: libNgSocialNet.so libGame.so (dependencies first)\n");
 }
@@ -36,6 +38,8 @@ int main(int argc, char **argv) {
             CreateDirectoryA(root, NULL);
             return debugger_main(argc, argv, root);
         }
+    const char *language = NULL;
+    bool show_language = false;
     const char *libs[16];
     int nlibs = 0;
     bool run_init = true, run_app = true;
@@ -47,6 +51,8 @@ int main(int argc, char **argv) {
         else if (!strcmp(argv[i], "--data-root") && i + 1 < argc) snprintf(g_opt.data_root, sizeof g_opt.data_root, "%s", argv[++i]);
         else if (!strcmp(argv[i], "--dump-root") && i + 1 < argc) snprintf(g_opt.dump_root, sizeof g_opt.dump_root, "%s", argv[++i]);
         else if (!strcmp(argv[i], "--apk") && i + 1 < argc) snprintf(g_opt.apk_path, sizeof g_opt.apk_path, "%s", argv[++i]);
+        else if (!strcmp(argv[i], "--language") && i + 1 < argc) language = argv[++i];
+        else if (!strcmp(argv[i], "--show-language")) show_language = true;
         else if (!strcmp(argv[i], "--strict")) g_opt.strict = true;
         else if (!strcmp(argv[i], "--trace-fs")) g_opt.trace_fs = true;
         else if (!strcmp(argv[i], "--no-init")) run_init = false;
@@ -72,10 +78,16 @@ int main(int argc, char **argv) {
         else if (argv[i][0] != '-' && nlibs < 16) libs[nlibs++] = argv[i];
         else { usage(); return 2; }
     }
-    if (!g_opt.lib_dir[0] || !g_opt.data_root[0]) { usage(); return 2; }
+    if ((!show_language && !g_opt.lib_dir[0]) || !g_opt.data_root[0]) { usage(); return 2; }
     if (!nlibs) { libs[nlibs++] = "libNgSocialNet.so"; libs[nlibs++] = "libGame.so"; }
 
     CreateDirectoryA(g_opt.data_root, NULL);
+    if (!language_init(g_opt.data_root, language)) return 2;
+    if (show_language) {
+        const loader_language *choice = language_current();
+        printf("%s %s\n", choice->code, choice->tag);
+        return 0;
+    }
     char logpath[1200];
     snprintf(logpath, sizeof logpath, "%s\\drloader.log", g_opt.data_root);
     log_init(logpath);

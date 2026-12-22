@@ -1,6 +1,7 @@
 // Plays the part of the Android framework: builds the activity objects, calls the engine's JNI
 // registration entry points and ANativeActivity_onCreate, then drives the activity lifecycle.
 #include "jni.h"
+#include "language.h"
 #include <windows.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -132,8 +133,8 @@ H(h_getTotalMemory) {  // MB of physical memory
     RET_INT(GlobalMemoryStatusEx(&ms) ? (int)(ms.ullTotalPhys >> 20) : 8192);
 }
 H(h_getNetworkType) { RET_INT(1); }  // ConnectivityManager.TYPE_WIFI
-H(h_getCountryCode) { RET_OBJ(jni_new_string("US")); }
-H(h_getLanguage) { RET_OBJ(jni_new_string("en")); }
+H(h_getCountryCode) { RET_OBJ(jni_new_string(language_current()->country)); }
+H(h_getLanguage) { RET_OBJ(jni_new_string(language_current()->language)); }
 H(h_getAppFileDirectory) { RET_OBJ(jni_new_string(EXTERNAL_DIR "/files")); }
 H(h_getDensityDpi) { RET_INT(420); }
 H(h_getOsVersion) { RET_OBJ(jni_new_string("14")); }

@@ -2,6 +2,7 @@
 // window are implemented; input, sensors, EGL and OpenSL stay as logging stubs until M3/M4.
 #include "common.h"
 #include "jni.h"
+#include "language.h"
 #include <windows.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -69,9 +70,16 @@ static SYSV void sh_AAssetDir_close(asset_dir *d) { free(d); }
 
 // ---- AConfiguration ----
 typedef struct { char lang[2], country[2]; } aconfig;
-static SYSV aconfig *sh_AConfiguration_new(void) { aconfig *c = calloc(1, sizeof *c); memcpy(c->lang, "en", 2); memcpy(c->country, "US", 2); return c; }
+static SYSV void sh_AConfiguration_fromAssetManager(aconfig *c, void *mgr) {
+    memcpy(c->lang, language_current()->language, 2);
+    memcpy(c->country, language_current()->country, 2);
+}
+static SYSV aconfig *sh_AConfiguration_new(void) {
+    aconfig *c = calloc(1, sizeof *c);
+    if (c) sh_AConfiguration_fromAssetManager(c, NULL);
+    return c;
+}
 static SYSV void sh_AConfiguration_delete(aconfig *c) { free(c); }
-static SYSV void sh_AConfiguration_fromAssetManager(aconfig *c, void *mgr) { memcpy(c->lang, "en", 2); memcpy(c->country, "US", 2); }
 static SYSV void sh_AConfiguration_getLanguage(aconfig *c, char *out) { memcpy(out, c->lang, 2); }
 static SYSV void sh_AConfiguration_getCountry(aconfig *c, char *out) { memcpy(out, c->country, 2); }
 

@@ -1,24 +1,55 @@
-# Checking language selection across restarts
+# Selecting the loader language
 
-Use this checklist to distinguish an unavailable text pack from an ignored
-preference. It describes a proposed offline acceptance test. No in-game
-language switch or voice pack has been verified by this test.
+From the repository root, pass a language once. For example, to select Japanese
+without launching the game, then check the saved choice in a new process, run
 
-## Where the default comes from
+```powershell
+.\loader\run.ps1 --language ja --show-language
+.\loader\run.ps1 --show-language
+```
 
-| Loader source | What to inspect | Current value |
+Both should print `ja ja-JP` among the build messages. Launch normally with
+`.\loader\run.ps1` to reuse the selection. Omit `--show-language` when
+changing the selection and launching in one step.
+
+| Choice | Option | Android locale |
 | --- | --- | --- |
-| [Java handlers](../loader/src/android_app.c) | `h_getLanguage` and `h_getCountryCode` | `en` and `US` |
-| [Android configuration](../loader/src/shim_android.c) | `sh_AConfiguration_new` and `sh_AConfiguration_fromAssetManager` | Both set `en` and `US` |
-| [System properties](../loader/src/shim_system.c) | `persist.sys.locale` and `ro.product.locale` | Both return `en-US` |
+| English (default) | `en` | en-US |
+| Japanese | `ja` | ja-JP |
+| Simplified Chinese | `cn` | zh-CN |
+| Traditional Chinese | `hk` | zh-HK |
+| Latin American Spanish | `es_la` | es-MX |
 
-Check both configuration paths. Refreshing from the asset manager can
-overwrite a value set only at construction. These defaults alone do not
-tell us whether the game honors a separate saved selection. The C library
-locale in [the character shim](../loader/src/shim_ctype_wchar.c) is a
-separate setting.
+The loader accepts the locale tags above as well as `zh-Hans`, `zh-Hant`,
+`zh-TW` and `es-419`. The two-letter Android country field uses MX for the
+Latin American Spanish option. Each data root has its own
+`drloader-language.txt`. A missing or malformed preference defaults to
+English without rewriting the file. Invalid command-line choices and failed
+saves stop the launch.
 
-## Offline test
+This sets the Android locale presented at startup. It does not download or
+mount packs, change voice settings or read back a choice from the game's
+own menu. The game may apply its own override. Text rendering and in-game
+preference handling still need testing with matching installed resources.
+
+## Offline loader regression
+
+Run `python loader/tests/language_restart.py build/loader/drloader.exe`
+after building. Each check starts a new loader process with a temporary
+profile and exits before loading any game data.
+
+## Where the selection is applied
+
+| Loader source | What to inspect |
+| --- | --- |
+| [Java handlers](../loader/src/android_app.c) | `h_getLanguage` and `h_getCountryCode` |
+| [Android configuration](../loader/src/shim_android.c) | `sh_AConfiguration_new` and `sh_AConfiguration_fromAssetManager` |
+| [System properties](../loader/src/shim_system.c) | `persist.sys.locale` and `ro.product.locale` |
+
+The three interfaces use [one saved choice](../loader/src/language.c).
+The C library locale is a separate setting.
+
+## In-game acceptance test
 
 Use an isolated disposable profile and an authorized, matching offline
 installation. Keep source data read-only. Record only locale codes, pack
