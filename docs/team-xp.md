@@ -1,5 +1,31 @@
 # Offline Team XP
 
+## Restart checks
+
+Run the progression check from the repository root with Python 3.12 or newer.
+It uses temporary data and launches a fresh interpreter for each step.
+
+```sh
+python -IB -m unittest discover -s server/tests -p test_team_xp_restart.py
+```
+
+The test settles a 137 XP reward at 100 XP per level. After restart the first
+role must show Team Level 2, 37 XP and one receipt. Replaying the same mission
+must leave the save byte-for-byte unchanged. A second role can finish that
+mission independently, even after the defaults change. Both roles keep their
+separate player levels.
+
+The client check needs an installed game and a disposable profile. The
+[installed patch repair](https://github.com/omegamalkior/Project-Lightkeeper/commit/92d777b58264a3ac32b08d7c620fbbf5a567aa81)
+is maintained separately. With the matching 1.3 client and the original Vulkan
+record, the offline launcher passed 1028 and reached the title screen. The
+test stopped at “No server selected” before the character list. The XP values
+above are verified in the save. To confirm the display, record the Team Level
+and XP shown in the client, restart both programs with the same profile, and
+compare the same role before attempting another claim.
+
+## Progression model
+
 The emulator keeps one team per saved role. Switching the selected playable
 character within that role keeps its progression. A different role has its own
 balance and claim history. This is an offline policy, not a claim about the
