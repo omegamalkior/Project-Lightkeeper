@@ -81,6 +81,9 @@ Run the isolated fixture suite from the repository root.
 For real file replacement across three processes, also supply the server
 directory of a separate checkout of review/saves. This creates a disposable
 profile, interrupts a write, retries, then reopens twice and replays the claim.
+After each process exits, the parent reopens the profile, checks both roles
+and compares the complete file with the first successful save. A launch
+that produces no save or rewrites the profile on startup fails the check.
 
     python -I -B server/tests/loot_restart.py ../saves/server
 

@@ -49,7 +49,25 @@ def exercise(folder, phase):
     assert profile.path.read_bytes() == before
     assert profile.read("one").system("demo_team")["xp"] == chest.XP
     assert not profile.read("two").claimed("loot", chest.RECEIPT)
-    print(phase, "passed")
+
+
+def verify_closed_profile(folder, previous):
+    """Read the same on-disk profile after every child exits, including the first."""
+    from progress import Profile
+    import haven_chest as chest
+
+    profile = Profile(folder)
+    saved = profile.path.read_bytes()
+    if previous is not None and saved != previous:
+        raise AssertionError("The saved profile changed across a restart or retry")
+    owner = profile.read("one")
+    other = profile.read("two")
+    assert owner.claimed("loot", chest.RECEIPT)
+    assert owner.system("loot").get(chest.RECEIPT) == chest.XP
+    assert owner.system("demo_team").get("xp") == chest.XP
+    assert not other.claimed("loot", chest.RECEIPT)
+    assert not other.system("loot") and not other.system("demo_team")
+    return saved
 
 
 if __name__ == "__main__":
@@ -63,6 +81,10 @@ if __name__ == "__main__":
         exercise(Path(sys.argv[2]), sys.argv[3])
     else:
         with tempfile.TemporaryDirectory() as folder:
+            previous = None
             for phase in ("earn", "restart", "restart"):
                 subprocess.run([sys.executable, "-I", "-B", __file__, str(server), folder, phase],
                                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0), check=True)
+                previous = verify_closed_profile(folder, previous)
+                print(phase, "verified on disk", flush=True)
+        print("Offline fixture passed. One reward and two byte-identical restarts.")
