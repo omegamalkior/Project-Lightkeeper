@@ -61,3 +61,23 @@ the test verified all-or-nothing updates, simulated write failure, read isolatio
 stale writer rejection, a fresh process read and duplicate or older snapshots.
 The test uses synthetic fields. Neither the unified save implementation nor a
 gameplay caller is included in this change.
+
+## Published shared saves
+
+Use SharedCompletion with progress.Profile from review/saves at 790bd0e.
+This is a separate interface from the unpublished player_state experiment.
+Supply an existing role and a trusted set of permanent section names. The
+owner must initialize those sections and their fields before applying updates.
+Use a stable receipt unique across the role's completion events. A successful
+update stores the receipt and all changed sections together. A no-op does not
+consume a new receipt. After a conflict, reopen and revalidate before retry.
+
+To run the compatibility check, make the published server/progress package
+available beside completion_profile.py in a disposable checkout, then run
+
+    python -I -B server/tests/test_shared_completion.py -v
+
+The test skips without that dependency. The published library passed the
+isolated check for atomic updates, failure rollback, stale writers, detached
+reads, role isolation and receipt replay in a fresh process. These branches
+are separate. The runtime does not call this adapter or display its values.
