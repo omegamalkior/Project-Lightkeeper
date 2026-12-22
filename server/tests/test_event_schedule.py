@@ -1,0 +1,242 @@
+"""Run from the repository root with python -I -m unittest discover -s server/tests."""
+from concurrent.futures import ThreadPoolExecutor
+import json
+from pathlib import Path
+import sqlite3
+import sys
+import tempfile
+import threading
+import unittest
+from unittest.mock import patch
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from event_schedule import Event, EventBoard, Schedule, instant, read_calendar, utc
+
+
+DAILY = dict(id="daily", start="2026-01-01T04:00:00-08:00", modes=["A", "B", "C"],
+             period=86400, limit=2)
+T = instant(DAILY["start"])
+DAY = DAILY["period"]
+
+
+class CalendarTests(unittest.TestCase):
+    def test_time_zones_and_date_boundary(self):
+        self.assertEqual(utc(T), "2026-01-01 12:00:00Z")
+        self.assertEqual(instant("2026-01-02T00:00:00+12:00"), T)
+        self.assertEqual(instant("2026-01-01T17:30:00+05:30"), T)
+        for value in ["2026-01-01", "2026-01-01T04:00:00", "2026-02-29T00:00:00Z",
+                      "2026-01-01T12:00:00-00:60", "1969-12-31T23:59:59Z", 0]:
+            with self.subTest(value=value), self.assertRaises(ValueError):
+                instant(value)
+
+    def test_start_rotation_missed_days_and_expiry(self):
+        event = Event.parse(dict(DAILY, end="2026-01-10T12:00:05Z"))
+        self.assertEqual(event.at(T-1), dict(id="daily", phase="upcoming", next=T))
+        for delta, mode in [(0, "A"), (DAY-1, "A"), (DAY, "B"), (8*DAY, "C"), (9*DAY, "A")]:
+            self.assertEqual(event.at(T+delta)["mode"], mode)
+        self.assertEqual(event.at(T+9*DAY)["next"], T+9*DAY+5)
+        self.assertEqual(event.at(T+9*DAY+5), dict(id="daily", phase="expired", next=None))
+
+    def test_short_weekly_windows_and_final_gap(self):
+        e = Event.parse(dict(DAILY, period=7*DAY, duration=60, end="2026-01-10T12:00:00Z"))
+        self.assertEqual(e.at(T+59)["phase"], "active")
+        self.assertEqual(e.at(T+60), dict(id="daily", phase="between", next=T+7*DAY))
+        self.assertEqual(e.at(T+7*DAY)["mode"], "B")
+        self.assertEqual(e.at(T+7*DAY+60)["next"], T+9*DAY)
+        self.assertEqual(e.at(T+9*DAY)["phase"], "expired")
+
+    def test_single_window(self):
+        e = Event.parse(dict(id="once", start=DAILY["start"], modes=["Special"],
+                             end="2026-01-01T12:00:01Z"))
+        self.assertEqual(e.at(T)["next"], T+1)
+        self.assertEqual(e.at(T+1)["phase"], "expired")
+
+    def test_invalid_configuration(self):
+        for change in [dict(limit=True), dict(period=0), dict(duration=DAY+1),
+                       dict(period=2.1), dict(end=DAILY["start"]), dict(id="no space"),
+                       dict(modes=[]), dict(modes=["\n"]), dict(modess=["typo"])]:
+            with self.subTest(change=change), self.assertRaises(ValueError):
+                Event.parse(dict(DAILY, **change))
+        with self.assertRaises(ValueError):
+            Event.parse(dict(id="forever", start=DAILY["start"], modes=["X"]))
+
+    def test_input_file_and_duplicates(self):
+        sample = Path(__file__).resolve().parents[2] / "docs" / "offline-events.json"
+        self.assertTrue(read_calendar(sample))
+        with tempfile.TemporaryDirectory() as d:
+            calendar = Path(d) / "input.json"
+            for value in ([], {}, [DAILY, DAILY]):
+                calendar.write_text(json.dumps(value), encoding="utf-8")
+                with self.assertRaises(ValueError):
+                    read_calendar(calendar)
+
+
+class ReceiptTests(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        self.db = Path(self.temp.name) / "events.sqlite"
+        self.events = [Event.parse(DAILY), Event.parse(dict(DAILY, id="other")),
+                       Event.parse(dict(DAILY, id="short", duration=2, limit=1)),
+                       Event.parse(dict(id="display", start=DAILY["start"], modes=["A"], period=DAY))]
+
+    def open(self):
+        schedule = Schedule(self.events, self.db)
+        self.addCleanup(schedule.close)
+        return schedule
+
+    def test_restart_and_retry_across_reset(self):
+        a = self.open()
+        self.assertFalse(a.claim("daily", T, "p1", "a", T-1))
+        self.assertTrue(a.claim("daily", T, "p1", "a", T))
+        a.close()
+        b = self.open()
+        self.assertFalse(b.claim("daily", T, "p1", "a", T+1))
+        self.assertTrue(b.claim("daily", T, "p1", "b", T+1))
+        self.assertFalse(b.claim("daily", T, "p1", "c", T+2))
+        self.assertTrue(b.claim("daily", T, "p2", "a", T+2))
+        self.assertTrue(b.claim("other", T, "p1", "a", T+2))
+        self.assertFalse(b.claim("daily", T, "p1", "d", T+DAY))
+        self.assertFalse(b.claim("daily", T+DAY, "p1", "a", T+DAY))
+        self.assertTrue(b.claim("daily", T+DAY, "p1", "d", T+DAY))
+
+    def test_gap_expiry_and_rollback(self):
+        a = self.open()
+        self.assertFalse(a.claim("display", T, "p", "r", T))
+        self.assertFalse(a.claim("short", T, "p", "r", T+2))
+        a.snapshot(T+10*DAY)
+        a.close()
+        b = self.open()
+        self.assertEqual(b.snapshot(T)[0]["opened"], T+10*DAY)
+        self.assertFalse(b.claim("short", T, "p", "r", T))
+        self.assertFalse(b.claim("short", T+10*DAY, "p", "r", T))
+        self.assertTrue(b.claim("short", T+10*DAY, "p", "r", T+10*DAY))
+
+    def test_reject_bad_clock_and_receipt(self):
+        s = self.open()
+        for value in [True, 0.1, -4, "2031", None, 10**30]:
+            with self.assertRaises(ValueError):
+                s.snapshot(value)
+        for opened, owner, req in [(None, "p", "r"), (T, "", "r"), (T, "p", " ")]:
+            with self.assertRaises(ValueError):
+                s.claim("daily", opened, owner, req, T)
+        self.assertTrue(s.claim("daily", T, "p", "r", T))
+
+    def test_write_failure_rolls_back_clock_and_receipt(self):
+        s = self.open()
+        s.db.execute("CREATE TRIGGER fail BEFORE INSERT ON receipts BEGIN SELECT RAISE(ABORT,'fail'); END")
+        with self.assertRaises(sqlite3.IntegrityError):
+            s.claim("daily", T+DAY, "p", "r", T+DAY)
+        s.db.execute("DROP TRIGGER fail")
+        self.assertTrue(s.claim("daily", T, "p", "r", T))
+
+    def test_simultaneous_callers_share_one_limit(self):
+        self.open()
+        start = threading.Barrier(4, timeout=30)
+
+        def consume(n):
+            s = Schedule(self.events, self.db)
+            try:
+                start.wait()
+                return s.claim("short", T, "p", str(n), T)
+            finally:
+                s.close()
+
+        with ThreadPoolExecutor(max_workers=4) as pool:
+            self.assertEqual(sum(pool.map(consume, range(4))), 1)
+
+
+class BoardTests(unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.folder = Path(temp.name)
+        file = self.folder / "calendar.json"
+        file.write_text(json.dumps([dict(DAILY, modes=["North", "South"])]), encoding="utf-8")
+        self.lines = []
+        self.board = EventBoard(file, self.folder, self.lines.append)
+        self.addCleanup(self.board.close)
+
+    async def test_caption_expiry_next_boundary_and_cleanup(self):
+        b = self.board
+        b.tick("startup", T-1)
+        first = b.handle
+        self.assertEqual(b.output.read_text(encoding="utf-8").splitlines(),
+                         [str(T), "No events active  /  next " + utc(T)])
+        b.tick("client", T)
+        self.assertTrue(first.cancelled())
+        self.assertIn("North", b.output.read_text(encoding="utf-8"))
+        self.assertTrue(any("client clock checked" in line for line in self.lines))
+        b.tick("timer", T+DAY)
+        self.assertIn("South", b.output.read_text(encoding="utf-8"))
+        self.assertEqual(int(b.output.read_text(encoding="utf-8").splitlines()[0]), T+DAY+90)
+        b.close()
+        self.assertFalse(b.output.exists())
+        self.assertTrue(b.handle.cancelled())
+
+    async def test_failed_write_retries_without_partial_caption(self):
+        b = self.board
+        b.tick("startup", T)
+        files = set(self.folder.iterdir())
+        previous = b.output.read_bytes()
+        with patch("event_schedule.os.replace", side_effect=OSError("busy")):
+            b.tick("timer", T+DAY)
+        self.assertEqual(files, set(self.folder.iterdir()))
+        self.assertEqual(previous, b.output.read_bytes())
+        self.assertIn("update failed", self.lines[-1])
+        b.tick("timer", T+DAY)
+        self.assertIn("South", b.output.read_text(encoding="utf-8"))
+
+    async def test_sdk_poll_does_not_rewrite_or_delay_renewal(self):
+        b = self.board
+        b.tick("startup", T)
+        with patch("event_schedule.os.replace") as replace:
+            self.assertTrue(b.tick("client", T+59))
+            replace.assert_not_called()
+        self.assertEqual(b.renew_at, T+60)
+        self.assertTrue(b.tick("timer", T+60))
+        self.assertEqual(b.renew_at, T+120)
+
+    async def test_transient_windows_sharing_failure_then_recovery(self):
+        b = self.board
+        b.tick("startup", T)
+        with patch("event_schedule.os.replace", side_effect=PermissionError("file busy")):
+            self.assertFalse(b.tick("timer", T+DAY))
+        self.assertEqual(b.busy, 1)
+        self.assertTrue(b.tick("timer", T+DAY))
+        self.assertEqual(b.busy, 0)
+        self.assertIn("South", b.output.read_text(encoding="utf-8"))
+
+    async def test_sdk_clock_and_optional_query(self):
+        # Import the real route without starting the server or loading any saved characters.
+        import importlib.util
+        import types
+        spec = importlib.util.spec_from_file_location("event_test_server",
+                                                      Path(__file__).resolve().parents[1] / "drserver.py")
+        server = importlib.util.module_from_spec(spec)
+        old_path = sys.path[:]
+        try:
+            with patch.dict(sys.modules, {"gate": types.ModuleType("gate")}):
+                spec.loader.exec_module(server)
+        finally:
+            sys.path[:] = old_path
+
+        def request(path, host="drloader.local"):
+            return server.route(host, "GET", path, {}, b"")
+
+        with patch.object(server.time, "time", return_value=T+0.5):
+            self.assertIsNone(request("/offline-events"))
+            baseline = request("/sdk/server_time")
+            server.EVENTS = self.board
+            self.assertEqual(request("/sdk/server_time"), baseline)
+            self.assertEqual(json.loads(baseline[2])["data"]["time"], T)
+            self.assertEqual(json.loads(request("/offline-events")[2])[0]["mode"], "North")
+            self.assertIsNone(request("/offline-events", "other.local"))
+            self.board.output.unlink()
+            with patch("event_schedule.os.replace", side_effect=OSError("busy")):
+                self.assertEqual(request("/sdk/server_time"), baseline)
+                self.assertEqual(request("/offline-events")[0], 503)
+
+
+if __name__ == "__main__":
+    unittest.main()

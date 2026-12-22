@@ -14,6 +14,7 @@ import argparse
 import asyncio
 import datetime
 import os
+from pathlib import Path
 import shutil
 import ssl
 import struct
@@ -24,6 +25,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))  # -I leaves the 
 import gate  # noqa: E402
 
 LOG = None
+EVENTS = None  # optional local calendar, owned by main()
 PKI = None  # set in main()
 
 
@@ -217,9 +219,16 @@ def route(host, method, path, headers, body):
         with open(f, "rb") as fh:
             return 200, "application/octet-stream", fh.read()
     if p.endswith("/sdk/server_time"):
-        now = int(time.time())
+        stamp = time.time()
+        if EVENTS is not None:
+            EVENTS.tick("client", stamp)
+        now = int(stamp)
         return 200, "application/json", json.dumps({"code": 0, "time": now, "server_time": now, "timestamp": now,
                                                     "data": {"time": now}}).encode()
+    if EVENTS is not None and host == "drloader.local" and method == "GET" and p == "/offline-events":
+        if not EVENTS.tick("query"):
+            return 503, "application/json", b'{"error":"calendar unavailable"}'
+        return 200, "application/json", json.dumps(list(EVENTS.previous.values())).encode()
     if host == "drloader.local" and p == "/gate-login-key":
         # drloader's own request (loader/src/gate_key.c): the public half of the emulator's gate
         # login key, which the client then uses instead of the official one.
@@ -289,7 +298,7 @@ async def handle(reader, writer):
         else:
             log(f"    -> {r[0]} {r[2][:300]!r}")
         status, ctype, payload = r
-        reason = {200: "OK", 404: "Not Found"}.get(status, "OK")
+        reason = {200: "OK", 404: "Not Found", 503: "Service Unavailable"}.get(status, "OK")
         resp = (f"HTTP/1.1 {status} {reason}\r\nContent-Type: {ctype}\r\nContent-Length: {len(payload)}\r\n"
                 f"Connection: close\r\n\r\n").encode() + payload
         stream.write(resp) if scheme == "http" else await stream.write(resp)
@@ -324,11 +333,14 @@ async def gate_session(host, port, reader, writer):
 
 
 async def main():
-    global LOG
+    global LOG, EVENTS
     ap = argparse.ArgumentParser()
     ap.add_argument("--port", type=int, default=47000)
     ap.add_argument("--log", default="runtime/server.log")
+    ap.add_argument("--events", type=Path, help="opt in to a local JSON calendar")
     a = ap.parse_args()
+    directory = Path(a.log).resolve().parent
+    directory.mkdir(parents=True, exist_ok=True)
     global PKI
     LOG = open(a.log, "a", encoding="utf-8")
     PKI = Pki(os.path.join(os.path.dirname(os.path.abspath(a.log)), "server_pki"))
@@ -344,7 +356,17 @@ async def main():
     gate.LOGIN_KEY = gate.LoginKey(PKI.dir, PKI.openssl)
     await loop.create_datagram_endpoint(gate.GateUdp, local_addr=("127.0.0.1", a.port))
     async with srv:
-        await srv.serve_forever()
+        if a.events is not None:
+            from event_schedule import EventBoard
+            EVENTS = EventBoard(a.events, directory, log)
+        try:
+            if EVENTS is not None:
+                EVENTS.tick("startup")
+            await srv.serve_forever()
+        finally:
+            if EVENTS is not None:
+                EVENTS.close()
+                EVENTS = None
 
 
 if __name__ == "__main__":

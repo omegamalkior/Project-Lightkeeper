@@ -3,6 +3,9 @@
 #include "common.h"
 #include <windows.h>
 #include <windowsx.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <time.h>
 
 void input_touch(int action, float x, float y);
 void input_scroll(float x, float y, float vscroll);
@@ -15,8 +18,53 @@ static volatile LONG g_closed;
 static volatile LONG g_cw, g_ch;
 static int g_req_w = 1280, g_req_h = 720;
 
+// Optional drserver caption. Only use the local runtime, never the game files.
+bool g_show_events;
+static const wchar_t title[] = L"Destiny Rising (drloader)";
+enum { EVENT_TIMER = 1 };
+
+static bool event_label(wchar_t *label, int capacity) {
+    char path[1100], data[1024];
+    int n = snprintf(path, sizeof path, "%s\\offline-events.txt", g_opt.data_root);
+    if (n < 0 || n >= (int)sizeof path) return false;
+    HANDLE file = CreateFileA(path, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                              NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+    if (file == INVALID_HANDLE_VALUE) return false;
+    DWORD size = 0;
+    BOOL ok = ReadFile(file, data, sizeof data - 1, &size, NULL);
+    CloseHandle(file);
+    if (!ok || !size || size == sizeof data - 1) return false;
+    data[size] = 0;
+    char *end;
+    long long until = strtoll(data, &end, 10);
+    time_t now = time(NULL);
+    if (*end != '\n' || until <= now || until > now + 90) return false;
+    char *text = end + 1;
+    if (text >= data + size - 1 || data[size - 1] != '\n') return false;
+    data[size - 1] = 0;
+    if (text + strcspn(text, "\r\n") != data + size - 1) return false;
+    return MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, text, -1, label, capacity) > 0;
+}
+
+static void update_events(HWND window) {
+    wchar_t label[448], caption[512], old[512];
+    const wchar_t *wanted = title;
+    if (event_label(label, 448)) {
+        swprintf(caption, 512, L"%ls  |  Offline: %ls", title, label);
+        wanted = caption;
+    }
+    if (!GetWindowTextW(window, old, 512) || wcscmp(old, wanted))
+        SetWindowTextW(window, wanted);
+}
+
 static LRESULT CALLBACK wndproc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
     switch (msg) {
+    case WM_TIMER:
+        if (g_show_events && wp == EVENT_TIMER) {
+            update_events(h);
+            return 0;
+        }
+        break;
     case WM_SIZE:
         if (wp == SIZE_MINIMIZED || !LOWORD(lp) || !HIWORD(lp)) return 0;  // keep the last real size
         InterlockedExchange(&g_cw, LOWORD(lp));
@@ -75,10 +123,14 @@ static DWORD WINAPI window_thread(void *p) {
     RECT r = { 0, 0, a->w, a->h };
     DWORD style = WS_OVERLAPPEDWINDOW;
     AdjustWindowRect(&r, style, FALSE);
-    g_hwnd = CreateWindowExW(0, wc.lpszClassName, L"Destiny Rising (drloader)", style, CW_USEDEFAULT, CW_USEDEFAULT,
+    g_hwnd = CreateWindowExW(0, wc.lpszClassName, title, style, CW_USEDEFAULT, CW_USEDEFAULT,
                              r.right - r.left, r.bottom - r.top, NULL, NULL, wc.hInstance, NULL);
     if (g_hwnd) {
         RECT c;
+        if (g_show_events) {
+            update_events(g_hwnd);
+            SetTimer(g_hwnd, EVENT_TIMER, 1000, NULL);
+        }
         GetClientRect(g_hwnd, &c);
         g_cw = c.right; g_ch = c.bottom;
         ShowWindow(g_hwnd, SW_SHOWNORMAL);  // the first call may follow STARTUPINFO (e.g. minimized)

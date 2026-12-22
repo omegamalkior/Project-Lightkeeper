@@ -20,7 +20,7 @@ int android_run(elf_lib *game, int seconds, int width, int height);
 
 static void usage(void) {
     fprintf(stderr,
-            "drloader --lib-dir <dir> --data-root <dir> [--dump-root <dir>] [--apk base.apk] [--strict] [--trace-fs]\n"
+            "drloader --lib-dir <dir> --data-root <dir> [--dump-root <dir>] [--apk base.apk] [--strict] [--trace-fs] [--show-events]\n"
             "         [--log-level 0-4] [--no-init] [--no-run] [--run-seconds N (0 = until closed)]\n"
             "         [--width W] [--height H] [lib.so ...]\n"
             "  default libraries: libNgSocialNet.so libGame.so (dependencies first)\n");
@@ -47,6 +47,7 @@ int main(int argc, char **argv) {
         else if (!strcmp(argv[i], "--data-root") && i + 1 < argc) snprintf(g_opt.data_root, sizeof g_opt.data_root, "%s", argv[++i]);
         else if (!strcmp(argv[i], "--dump-root") && i + 1 < argc) snprintf(g_opt.dump_root, sizeof g_opt.dump_root, "%s", argv[++i]);
         else if (!strcmp(argv[i], "--apk") && i + 1 < argc) snprintf(g_opt.apk_path, sizeof g_opt.apk_path, "%s", argv[++i]);
+        else if (!strcmp(argv[i], "--show-events")) { extern bool g_show_events; g_show_events = true; }
         else if (!strcmp(argv[i], "--strict")) g_opt.strict = true;
         else if (!strcmp(argv[i], "--trace-fs")) g_opt.trace_fs = true;
         else if (!strcmp(argv[i], "--no-init")) run_init = false;
