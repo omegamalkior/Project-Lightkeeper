@@ -1,23 +1,34 @@
 # Windows loader resource lifetime checks
 
-These are offline regression test proposals based on source inspection. Neither a gameplay leak rate nor a cause for a particular crash has been established. Use a small Windows harness with throwaway allocations, temporary files and no client, account or network dependencies.
+The original loader retained one Windows handle and one heap record after a detached worker returned. It also reported success unmapping the 4,097th live anonymous mapping while Windows still reported committed memory. Both failures were reproduced in isolated Windows tests.
 
 ## Detached workers
 
-In `loader/src/shim_pthread.c`, join closes the worker handle and frees the thread record. Detach only sets a flag. Normal worker return runs thread-local destructors without releasing the detached handle or record.
+`loader/src/shim_pthread.c` now keeps one reference for the creator until it publishes the handle, one for the worker through its key destructors, and one for the right to join or detach a joinable worker. Join and detach compete for that last right atomically. A failed wait leaves it available for retry. The final release closes the handle and frees the record. A thread created outside the shim uses thread-local identity without a duplicate handle.
 
-1. Warm up a joined worker. Capture live thread, handle and outstanding record counts.
-2. Run bounded batches of short workers in four cases. Join normally, create detached, detach while blocked on a test event, and detach after the worker finishes. Use a harness-owned completion signal and close all harness handles before sampling.
-3. Check that the joined result survives and registered destructors run. After quiescence, require one close per successful creation and no outstanding records above baseline. Include thread creation failure.
-4. When fixing ownership, account for a worker completing before its creator publishes the handle. A worker freeing its own record unconditionally on return would race the creator and joiner.
+`worker_lifetime_test.c` exercises 1,000 workers per case. It covers join, creation detached, detach before and after completion, self-detach, and a race between detach and return. It alternates normal return and explicit exit, forces early completion before publication, and checks thread-local destructors, return values, failure paths and a batch of 16 simultaneous workers. The test observer owns its own handle so it never has to dereference an expired ID.
 
 ## Mapping capacity
 
-In `loader/src/shim_mem.c`, `maps_add` has no failure result when the fixed table fills. A subsequent unmap can report success without finding a record.
+`loader/src/shim_mem.c` reserves tracking space before creating a mapping. The table grows under its lock, preserves old records on allocation failure and returns its storage when empty. A failed OS release preserves the record for a retry. Partial anonymous releases decommit pages and release the reservation when the last committed page is gone. Windows cannot release a partial file view through this interface. That request now returns `ENOTSUP` and keeps the whole view available for a full unmap.
 
-1. In an isolated test build, use a small table. Fill it with single-page mappings and request one more. Test anonymous memory and temporary file views separately.
-2. Require the extra request either to fail without retaining a reservation or to remain tracked and releasable. Verify each full release with the OS and reuse every slot.
-3. Check partial releases separately. Record reserved and committed bytes independently. Decommitting a page need not release the surrounding reservation.
+`mapping_lifetime_test.c` holds 4,097 anonymous mappings and then 4,097 private views of a temporary file. It verifies releases with `VirtualQuery`, injects allocation and release errors, checks retries and split releases, and exercises 2,048 additional mappings across eight threads. Both suites check final process handle counts against their starting counts.
+
+## Run offline
+
+From the repository root with Windows x64 Clang and the Windows SDK, run these commands in PowerShell. They use a temporary file in the working directory and require no client or server.
+
+```powershell
+New-Item -ItemType Directory -Path build -Force | Out-Null
+foreach ($name in 'worker_lifetime_test','mapping_lifetime_test') {
+    clang -std=c17 -O2 -D_CRT_SECURE_NO_WARNINGS "loader/tests/$name.c" -lsynchronization -o "./build/$name.exe"
+    if ($LASTEXITCODE) { throw "Build failed for $name" }
+    & "./build/$name.exe"
+    if ($LASTEXITCODE) { throw "Test failed for $name" }
+}
+```
+
+The tests establish the resource lifetimes of these Windows shims. They do not measure gameplay memory growth or establish the cause of any particular crash.
 
 ## Interpreting a soak
 

@@ -40,13 +40,13 @@ jobs:
         shell: pwsh
         run: |
           $cc = 'C:/Program Files/LLVM/bin/clang.exe'
-          $tests = @('input_smoke')
+          $tests = @('input_smoke','worker_lifetime_test','mapping_lifetime_test')
           foreach ($name in 'input_queue_test','audio_queue_test','audio_failure','orbit_list_test','text_input_test') {
             if (Test-Path "loader/tests/$name.c") { $tests += $name }
           }
           foreach ($name in $tests) {
             Write-Host "Testing $name"
-            & $cc -std=c17 -D_CRT_SECURE_NO_WARNINGS "loader/tests/$name.c" -luser32 -lgdi32 -lwinmm -o "build/$name.exe"
+            & $cc -std=c17 -D_CRT_SECURE_NO_WARNINGS "loader/tests/$name.c" -luser32 -lgdi32 -lwinmm -lsynchronization -o "build/$name.exe"
             if ($LASTEXITCODE) { exit $LASTEXITCODE }
             Push-Location build
             try {
