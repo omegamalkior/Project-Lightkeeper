@@ -1,0 +1,86 @@
+# Gamepads (paddleboat)
+
+Read from the native code of client **1.0.55905540** on 2026-12-21; the offsets are for that
+`libGame.so`. Java side in `loader/src/gamepad.c`, XInput and the events in `loader/src/input.c`.
+Tried
+in the game with a synthetic controller only (see the end).
+
+## What the game uses
+
+`libGame.so` contains Google's paddleboat 2.2.0. The game calls it only for:
+
+- `Paddleboat_init` and the controller, mouse and keyboard status callbacks (`+0x3ca8a20`),
+- `Paddleboat_update`, which reports new and lost controllers to those callbacks,
+- `Paddleboat_getControllerInfo`, `getControllerName` and `getActiveAxisMask` when one connects,
+- `Paddleboat_setControllerVibrationData` and `setControllerLight`.
+
+It never calls `Paddleboat_processInputEvent` or `Paddleboat_getControllerData`. Buttons and sticks
+are read from the `AInputEvent`s by the game's own code, which finds the controller by the event's
+**device id**. An id it does not know is handled as mouse or keyboard.
+
+## Connecting (`GameControllerManager.onControllerConnected([I[F[F[F[F)V`, `+0x45e03a0`)
+
+- `int[7]`: device id, vendor, product, axis bits 0-31, axis bits 32-63, controller number, flags.
+- Four `float[48]`: minimum, maximum, flat and fuzz of each axis. Other lengths are ignored.
+- It then calls `getDeviceNameById(I)` and uses the string without a null check.
+- The status callback (`+0x3caf5d0`) **rejects controller number 0**.
+- Rumble needs flag `0x08000000`. `setVibration` receives device, left strength, left ms, right
+  strength, right ms, with strengths from 0 to 255 (`+0x45e2d20`).
+
+## Buttons (key events, `+0x3cad640`)
+
+Events with a repeat count above 0 are ignored.
+
+| Android key | Game key | | Android key | Game key |
+|---|---|---|---|---|
+| A 96 | 0x59 | | L3 106 | 0x63 |
+| B 97 | 0x5a | | R3 107 | 0x64 |
+| X 99 | 0x5c | | Start 108 (and Menu 82) | 0x65 |
+| Y 100 | 0x5d | | Select 109 (and Back 4) | 0x68 |
+| L1 102 | 0x5f | | Mode 110 | 0x66 |
+| R1 103 | 0x60 | | D-pad 19-22 | 0x7a-0x7d |
+
+`BUTTON_L2` and `BUTTON_R2` (104, 105) are ignored: the triggers only work as axes.
+
+## Sticks, triggers and d-pad (motion events, `+0x3cae020`)
+
+Used for action `MOVE` when the source has the joystick class bit (`0x10`). An axis is only read if
+its bit was in the axis mask when the controller connected.
+
+| Axis | Use |
+|---|---|
+| X 0, Y 1 | Left stick. Y is negated: up is negative, as on Android |
+| Z 11, RZ 14 | Right stick, RZ negated. With no trigger, gas or brake axis the layout may differ |
+| LTRIGGER 17 or BRAKE 23, RTRIGGER 18 or GAS 22 | Triggers; the larger of each pair is used |
+| HAT_X 15, HAT_Y 16 | D-pad, turned into the same game keys 0x7a-0x7d |
+
+Stick values under 0.03 count as 0; there is no other dead zone here.
+
+## Testing without a controller
+
+`--pad "SEC,BUTTON"` (repeatable) connects a synthetic controller in slot 0 and presses `BUTTON` at
+that second, through the same path as a real one. Names: `A B X Y LB RB L3 R3 START BACK UP DOWN LEFT
+RIGHT LT RT`.
+
+The loader polls up to four XInput slots. Sticks use radial dead zones and triggers use the
+XInput threshold. Each scripted press lasts 150 ms. Keep the game in the foreground for the test.
+Losing focus releases held buttons, centers the axes and stops vibration.
+
+### Local check on 1.0.55905540
+
+A 30-second offline run without a pad reached the first frame. In a 90-second loopback run with
+`--pad "40,A" --capture-frame 4197` and no taps, device 10 connected and key 96 went down and up.
+The login request and gate handshake followed the press in the same second, even though both
+events reported `handled=0`. Gate login stopped at issue #1. Frame 4197 showed the title screen
+with controller hints for A (Confirm) and B (Close). Both runs exited cleanly without SDK game
+reports. Physical controller input, hot plugging and vibration remain unverified.
+
+`handled` says nothing here: screen taps that work also report 0. To check the other inputs, a 20-second
+offline run used `--trace-at` on the game's own handlers while the synthetic controller pressed
+buttons:
+
+| Pressed | Seen in the game |
+|---|---|
+| LEFT | Game key 0x7c down (`+0x3cae301`), then up (`+0x3cae2b9`) |
+| RT | Axis message (`+0x3cae4dd`) with the right trigger at 1.0, then 0 |
+| A | Game key 0x59 down, then up (`+0x3cada5f`) |

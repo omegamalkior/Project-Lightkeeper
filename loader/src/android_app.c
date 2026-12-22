@@ -260,6 +260,8 @@ int android_run(struct elf_lib *game, int seconds, int width, int height) {
     void sdk_register(void);
     sdk_register();
     register_handlers();
+    void gamepad_register(struct elf_lib *game);
+    gamepad_register(game);
 
     g_activity = jni_new_object("com/netease/game/MessiahNativeActivity", "MessiahNativeActivity");
     g_app_context = jni_new_object("android/app/Application", "Application");

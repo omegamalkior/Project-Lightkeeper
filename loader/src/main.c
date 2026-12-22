@@ -61,6 +61,13 @@ int main(int argc, char **argv) {
         else if (!strcmp(argv[i], "--trace-vk")) { extern unsigned char g_vk_trace; g_vk_trace = 1; }
         else if (!strcmp(argv[i], "--server") && i + 1 < argc) { extern int g_net_server_port; g_net_server_port = atoi(argv[++i]); }
         else if (!strcmp(argv[i], "--test-audio")) { int audio_selftest(void); return audio_selftest(); }
+        else if (!strcmp(argv[i], "--pad")) {
+            bool input_pad_add(const char *spec);
+            if (++i >= argc || !input_pad_add(argv[i])) {
+                fprintf(stderr, "--pad: expected SECONDS,BUTTON\n");
+                return 2;
+            }
+        }
         else if (!strcmp(argv[i], "--tap") && i + 1 < argc) { void input_script_add(const char *); input_script_add(argv[++i]); }
         else if (!strcmp(argv[i], "--run-seconds") && i + 1 < argc) run_seconds = atoi(argv[++i]);
         else if (!strcmp(argv[i], "--break-sym") && i + 1 < argc) break_sym = argv[++i];

@@ -5,6 +5,8 @@
 // one count per pending event.
 #include "common.h"
 #include <windows.h>
+#include <xinput.h>
+#include <math.h>
 #include <stdlib.h>
 #include <stdio.h>
 #include <string.h>
@@ -17,6 +19,7 @@ typedef struct in_event {
     int32_t keycode, repeat;
     int32_t npointers, ids[MAX_PTRS], button_state;
     float x[MAX_PTRS], y[MAX_PTRS], vscroll, hscroll;
+    float axes[19];
     int64_t time_ns;
 } in_event;
 
@@ -186,6 +189,188 @@ int input_keycode_from_vk(unsigned vk) {
     return 0;
 }
 
+// XInput supplies state snapshots. Paddleboat handles device discovery separately.
+bool gamepad_connect(int pad);
+void gamepad_disconnect(int pad);
+void *window_hwnd(void);
+#define JOYSTICK 0x1000010
+
+static const struct { const char *name; WORD mask; int key; } buttons[] = {
+    {"A", XINPUT_GAMEPAD_A, 96}, {"B", XINPUT_GAMEPAD_B, 97},
+    {"X", XINPUT_GAMEPAD_X, 99}, {"Y", XINPUT_GAMEPAD_Y, 100},
+    {"LB", XINPUT_GAMEPAD_LEFT_SHOULDER, 102}, {"RB", XINPUT_GAMEPAD_RIGHT_SHOULDER, 103},
+    {"L3", XINPUT_GAMEPAD_LEFT_THUMB, 106}, {"R3", XINPUT_GAMEPAD_RIGHT_THUMB, 107},
+    {"START", XINPUT_GAMEPAD_START, 108}, {"BACK", XINPUT_GAMEPAD_BACK, 109},
+    {"UP", XINPUT_GAMEPAD_DPAD_UP}, {"DOWN", XINPUT_GAMEPAD_DPAD_DOWN},
+    {"LEFT", XINPUT_GAMEPAD_DPAD_LEFT}, {"RIGHT", XINPUT_GAMEPAD_DPAD_RIGHT},
+    {"LT"}, {"RT"}
+};
+
+typedef struct {
+    WORD held;
+    float axes[19];
+    bool connected;
+    ULONGLONG next_poll, ready;
+    XINPUT_VIBRATION sent;
+} pad_state;
+
+static void stick(float *x, float *y, SHORT sx, SHORT sy, int dead) {
+    float len = hypotf(sx, sy);
+    if (len <= dead) return;
+    float scale = (fminf(len, 32767) - dead) / ((32767 - dead) * len);
+    *x = sx * scale;
+    *y = -sy * scale;
+}
+
+static float trigger(BYTE value) {
+    int dead = XINPUT_GAMEPAD_TRIGGER_THRESHOLD;
+    return value > dead ? (value - dead) / (255.0f - dead) : 0;
+}
+
+static void pad_events(int id, pad_state *p, XINPUT_GAMEPAD g, bool reset) {
+    WORD b = g.wButtons;
+    for (size_t i = 0; i < _countof(buttons); i++) {
+        WORD mask = buttons[i].mask;
+        if (!buttons[i].key || !((p->held ^ b) & mask)) continue;
+        in_event *e = calloc(1, sizeof *e);
+        if (!e) continue;
+        e->type = 1;
+        e->source = 0x401;
+        e->device = 10 + id;
+        e->keycode = buttons[i].key;
+        e->action = !(b & mask);
+        push(e);
+    }
+    p->held = b;
+    float a[19] = {0};
+    stick(&a[0], &a[1], g.sThumbLX, g.sThumbLY, XINPUT_GAMEPAD_LEFT_THUMB_DEADZONE);
+    stick(&a[11], &a[14], g.sThumbRX, g.sThumbRY, XINPUT_GAMEPAD_RIGHT_THUMB_DEADZONE);
+    a[15] = !!(b & XINPUT_GAMEPAD_DPAD_RIGHT) - !!(b & XINPUT_GAMEPAD_DPAD_LEFT);
+    a[16] = !!(b & XINPUT_GAMEPAD_DPAD_DOWN) - !!(b & XINPUT_GAMEPAD_DPAD_UP);
+    a[17] = trigger(g.bLeftTrigger);
+    a[18] = trigger(g.bRightTrigger);
+    if (!reset && !memcmp(p->axes, a, sizeof a)) return;
+    in_event *e = calloc(1, sizeof *e);
+    if (!e) return;
+    e->type = 2;
+    e->source = JOYSTICK;
+    e->device = 10 + id;
+    e->action = 2;
+    e->npointers = 1;
+    e->x[0] = a[0];
+    e->y[0] = a[1];
+    memcpy(e->axes, a, sizeof a);
+    memcpy(p->axes, a, sizeof a);
+    push(e);
+}
+
+// Scripted slot zero uses the same connection delay and state differencing as hardware.
+static struct { double at; size_t button; ULONGLONG until; } steps[32];
+static size_t nsteps;
+static volatile LONG script_ms = -1;
+
+bool input_pad_add(const char *spec) {
+    double at;
+    char name[16], extra;
+    if (nsteps == _countof(steps) || sscanf(spec, "%lf,%15s%c", &at, name, &extra) != 2 ||
+        !(at >= 0 && at < 2147483)) return false;
+    for (size_t i = 0; i < _countof(buttons); i++) {
+        if (_stricmp(name, buttons[i].name)) continue;
+        steps[nsteps].at = at;
+        steps[nsteps++].button = i;
+        return true;
+    }
+    return false;
+}
+
+static void scripted_pad(XINPUT_GAMEPAD *g, ULONGLONG now) {
+    double elapsed = script_ms / 1000.0;
+    for (size_t i = 0; i < nsteps; i++) {
+        if (elapsed < steps[i].at) continue;
+        size_t b = steps[i].button;
+        if (!steps[i].until) {
+            LOGI("input: scripted pad %s", buttons[b].name);
+            steps[i].until = now + 150;
+        }
+        if (now >= steps[i].until) continue;
+        if (buttons[b].mask) g->wButtons |= buttons[b].mask;
+        else if (!strcmp(buttons[b].name, "LT")) g->bLeftTrigger = 255;
+        else g->bRightTrigger = 255;
+    }
+}
+
+static SRWLOCK motor_lock = SRWLOCK_INIT;
+static struct { WORD speed; ULONGLONG until; } motors[4][2];
+
+void input_gamepad_rumble(int pad, int left, int right, int left_ms, int right_ms) {
+    if ((unsigned)pad >= 4 || (!pad && nsteps)) return;
+    ULONGLONG now = GetTickCount64();
+    AcquireSRWLockExclusive(&motor_lock);
+    for (int i = 0; i < 2; i++) {
+        int speed = i ? right : left, ms = i ? right_ms : left_ms;
+        motors[pad][i].speed = min(255, max(0, speed)) * 257;
+        motors[pad][i].until = now + max(0, ms);
+    }
+    ReleaseSRWLockExclusive(&motor_lock);
+}
+
+static void update_motors(int id, pad_state *p, ULONGLONG now, bool active,
+                          DWORD (WINAPI *set)(DWORD, XINPUT_VIBRATION *)) {
+    if (!set) return;
+    if (!active) input_gamepad_rumble(id, 0, 0, 0, 0);
+    AcquireSRWLockShared(&motor_lock);
+    XINPUT_VIBRATION v = {
+        active && now < motors[id][0].until ? motors[id][0].speed : 0,
+        active && now < motors[id][1].until ? motors[id][1].speed : 0
+    };
+    ReleaseSRWLockShared(&motor_lock);
+    if (memcmp(&v, &p->sent, sizeof v) && set(id, &v) == ERROR_SUCCESS) p->sent = v;
+}
+
+static DWORD WINAPI poll_pads(void *arg) {
+    HMODULE dll = LoadLibraryExW(L"xinput1_4.dll", NULL, LOAD_LIBRARY_SEARCH_SYSTEM32);
+    DWORD (WINAPI *get)(DWORD, XINPUT_STATE *) = dll ? (void *)GetProcAddress(dll, "XInputGetState") : NULL;
+    DWORD (WINAPI *set)(DWORD, XINPUT_VIBRATION *) = dll ? (void *)GetProcAddress(dll, "XInputSetState") : NULL;
+    pad_state pads[4] = {0};
+    bool focused = false;
+    for (;;) {
+        ULONGLONG now = GetTickCount64();
+        bool focus = g_queue_live && window_hwnd() && GetForegroundWindow() == window_hwnd();
+        for (int id = 0; id < 4; id++) {
+            pad_state *p = &pads[id];
+            bool fake = !id && nsteps;
+            if (now < p->next_poll) continue;
+            XINPUT_STATE s = {0};
+            if (!fake && (!get || get(id, &s) != ERROR_SUCCESS)) {
+                if (p->connected) {
+                    pad_events(id, p, (XINPUT_GAMEPAD){0}, true);
+                    update_motors(id, p, now, false, set);
+                    gamepad_disconnect(id);
+                    *p = (pad_state){0};
+                }
+                p->next_poll = now + 1000;
+                continue;
+            }
+            if (!p->connected) {
+                if (!g_queue_live || !gamepad_connect(id)) {
+                    p->next_poll = now + 250;
+                    continue;
+                }
+                p->connected = true;
+                p->ready = GetTickCount64() + 200;
+            }
+            if (!fake) update_motors(id, p, now, focus, set);
+            if (now < p->ready) continue;
+            if (focus) {
+                if (fake) scripted_pad(&s.Gamepad, now);
+                pad_events(id, p, s.Gamepad, false);
+            } else if (focused) pad_events(id, p, (XINPUT_GAMEPAD){0}, true);
+        }
+        focused = focus;
+        Sleep(8);
+    }
+}
+
 // ---- scripted input for tests: --tap SECONDS,X,Y (repeatable) ----
 typedef struct { double t; float x, y; bool done; } tap_step;
 static tap_step g_taps[32];
@@ -195,6 +380,7 @@ void input_script_add(const char *spec) {
     else LOGE("--tap: expected SECONDS,X,Y, got %s", spec);
 }
 void input_script_tick(double elapsed) {
+    if (nsteps) InterlockedExchange(&script_ms, (LONG)(elapsed * 1000));
     for (int i = 0; i < g_ntaps; i++)
         if (!g_taps[i].done && elapsed >= g_taps[i].t) {
             g_taps[i].done = true;
@@ -210,6 +396,15 @@ static SYSV void sh_AInputQueue_attachLooper(in_queue *q, void *looper, int iden
     input_queue();
     android_looper_add_fd(looper, q->fd, ident, cb, data);
     InterlockedExchange(&g_queue_live, 1);
+    static LONG started;
+    if (!InterlockedCompareExchange(&started, 1, 0)) {
+        HANDLE thread = CreateThread(NULL, 4 << 20, poll_pads, NULL, 0, NULL);
+        if (thread) CloseHandle(thread);
+        else {
+            InterlockedExchange(&started, 0);
+            LOGE("input: cannot start XInput polling");
+        }
+    }
     LOGI("input: queue attached to the engine's looper (ident %d)", ident);
 }
 static SYSV void sh_AInputQueue_detachLooper(in_queue *q) {
@@ -267,6 +462,7 @@ static SYSV float sh_AMotionEvent_getRawY(const in_event *e, size_t i) { return 
 static SYSV float sh_AMotionEvent_getPressure(const in_event *e, size_t i) { return 1.0f; }
 static SYSV float sh_AMotionEvent_getSize(const in_event *e, size_t i) { return 0.1f; }
 static SYSV float sh_AMotionEvent_getAxisValue(const in_event *e, int32_t axis, size_t i) {
+    if (e->source == JOYSTICK) return !i && (unsigned)axis < 19 ? e->axes[axis] : 0;
     switch (axis) {
     case 0: return i < MAX_PTRS ? e->x[i] : 0;  // AXIS_X
     case 1: return i < MAX_PTRS ? e->y[i] : 0;  // AXIS_Y
