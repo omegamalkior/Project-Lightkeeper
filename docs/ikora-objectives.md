@@ -62,10 +62,28 @@ on the target build. Keep game files and generated tables outside the repo.
    replacements, seasonal level, capacity and existing ownership. Commit
    the roster, items, receipt and progress together. The receipt has to
    survive a reconnect. Existing ownership needs a separate conversion rule.
-6. Use `preparation` for the remaining handbook targets and chapter claim.
-   The client's hint and a jump link to a quest cannot establish completion.
-   Verify chapter credit, the actual finish event and the next quest. Restart
-   both before and after the final objective and confirm no second payout.
+6. Use `preparation` for the chapter hint. Use `chapter_review` with trusted
+   sets of completed and claimed target IDs, the current handbook level and
+   the set of chapters still awaiting a reward. Its output lists incomplete
+   targets, completed targets awaiting a claim and the separate chapter state.
+   Verify the actual finish event and the next quest. Restart both before and
+   after the final objective and confirm no second payout.
+
+## Avoid a circular chapter wait
+
+The local target listener links chapter credit to the successful join step.
+Waiting for the whole quest to finish before crediting that target could
+block the final preparation objective. A second listener checks a separate
+tutorial's debrief. Equipment checks distinguish the general weapon from
+the role-specific one. The strike condition requires multiple successes.
+
+`HandBookComponent.GetMustTaskAllFinished` checks unfinished targets.
+`GetChapterRewardCanReceive` separately checks each required target's claim.
+`GetChapterRewardReceived` checks advancement beyond that chapter and the
+absence of a pending chapter award. Keep those three states distinct.
+Optional entries never block this checklist. Each required target has a
+separate control in the reviewed data. Do not invent a claim control for
+the chapter reward or infer eligibility from a UI jump.
 
 ## Checks
 

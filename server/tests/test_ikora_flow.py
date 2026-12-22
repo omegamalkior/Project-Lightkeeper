@@ -5,8 +5,8 @@ import sys
 import unittest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from ikora_flow import (active_step, arrival_target, join_bundle, preparation, route,
-                        stage_preview, talk_objective)
+from ikora_flow import (active_step, arrival_target, chapter_review, join_bundle,
+                        preparation, route, stage_preview, talk_objective)
 from ikora_world import PREVIOUS, ROLE, TASK, Conversation, Objective
 from mission_route import BaseItem, Unresolved
 
@@ -227,6 +227,70 @@ class FlowTests(unittest.TestCase):
         self.nodes["prepare"]["Param"]["achievementType"] = 4
         with self.assertRaises(Unresolved):
             preparation(data, self.flow, chapters, {11, 12}, {7})
+
+
+class ChapterTests(unittest.TestCase):
+    def setUp(self):
+        self.chapter = {7: {"id": 7, "mustTargets": [10, 11, 12, 13],
+                            "optionTargets": [14], "chapterReward": "chapter"}}
+        self.listeners, self.controls = {}, {}
+        for key, event, condition in (
+                (10, "TaskStepSuccess", {"taskID": TASK, "stepIdx": 7}),
+                (11, "EquipCondWeaponNum", {"equipLv": 5}),
+                (12, "EquipCondWeaponNum", {"equipLv": 6, "roleID": "example"}),
+                (13, "GamePlaySucceed", {"gamePlayId": 123})):
+            source = f"goal-{key}"
+            counter = "maxCover" if "equipLv" in condition else "addOne"
+            self.listeners[key] = dict(id=key, condition=condition, isSub=False, judgeType=">=",
+                                       targetValue=2 if key == 13 else 1, listenEvent=event,
+                                       handleType=counter, targetReward=source)
+            self.controls[key] = {source: dict(number=source, controlId=key, controlNum=1,
+                                               limit=1, refreshType=0)}
+        self.all = {10, 11, 12, 13}
+
+    def inspect(self, **progress):
+        state = dict(completed=self.all, claimed=self.all, chapter_level=8, pending_chapters=set())
+        return chapter_review(book("prepare", [2, 7]), quest(), self.chapter,
+                              self.listeners, self.controls, **dict(state, **progress))
+
+    def test_join_step_counts_before_the_quest_finishes(self):
+        result = self.inspect(completed={10, 11}, claimed={10}, chapter_level=7)
+        self.assertEqual(result.incomplete, (12, 13))
+        self.assertEqual(result.awaiting_claim, (11,))
+        self.assertFalse(result.chapter_received)
+        self.assertEqual(dict(result.goals[0].conditions), {"taskID": TASK, "stepIdx": 7})
+        self.assertEqual(dict(result.goals[2].conditions), {"equipLv": 6, "roleID": "example"})
+        self.assertEqual(result.goals[-1].quantity, 2)
+
+    def test_target_and_chapter_receipts_are_independent(self):
+        self.assertFalse(self.inspect(chapter_level=7).chapter_received)
+        self.assertFalse(self.inspect(pending_chapters={7}).chapter_received)
+        result = self.inspect(pending_chapters={9})
+        self.assertTrue(result.chapter_received)
+        self.assertEqual(result.chapter_source, "chapter")
+        self.assertEqual([g.control for g in result.goals], sorted(self.all))
+
+    def test_circular_requirement_or_wrong_step_is_unresolved(self):
+        for index in (3, 17, "7", True):
+            self.listeners[10]["condition"]["stepIdx"] = index
+            with self.subTest(index=index), self.assertRaises(Unresolved):
+                self.inspect()
+
+    def test_claims_require_consistent_target_evidence(self):
+        for progress in ({"completed": {10}}, {"claimed": {10}},
+                         {"claimed": None}, {"pending_chapters": {True}}, {"chapter_level": 6}):
+            with self.subTest(progress=progress), self.assertRaises(Unresolved):
+                self.inspect(**progress)
+
+    def test_rejects_unknown_conditions_and_duplicate_control_references(self):
+        source = self.listeners[13]
+        for change in ({"condition": {"gamePlayId": 123, "mode": "unknown"}},
+                       {"handleType": "maxCover"}, {"listenEvent": "StartActivity"},
+                       {"targetReward": "goal-11"}, {"targetReward": "unlisted"},
+                       {"targetValue": 0}, {"isSub": True}):
+            self.listeners[13] = dict(source, **change)
+            with self.subTest(change=change), self.assertRaises(Unresolved):
+                self.inspect()
 
 
 class RewardTests(unittest.TestCase):

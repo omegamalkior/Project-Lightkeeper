@@ -9,7 +9,7 @@ from math import isfinite
 
 from ikora_world import (PREVIOUS, TASK, Objective, RoleGrant, _current, _text,
                          role_grant, story_grant)
-from mission_route import BaseItem, Unresolved, _direct_item, _row, positive
+from mission_route import BaseItem, Unresolved, _direct_item, _row, claim_control, positive
 
 
 def _one(items):
@@ -201,6 +201,89 @@ def preparation(task_data, flow, chapters, completed_targets, claimed_chapters):
         raise Unresolved("Duplicate chapter requirement")
     missing = tuple(k for k in targets if k not in completed_targets)
     return Preparation(goal, previous, missing, previous in claimed_chapters)
+
+
+@dataclass(frozen=True)
+class Target:
+    target: int
+    event: str
+    conditions: tuple[tuple[str, int | str], ...]
+    quantity: int
+    source: str
+    control: int
+
+
+@dataclass(frozen=True)
+class ChapterReview:
+    """Progress and claims are distinct. The chapter award has its own policy."""
+
+    goals: tuple[Target, ...]
+    incomplete: tuple[int, ...]
+    awaiting_claim: tuple[int, ...]
+    chapter_source: str
+    chapter_received: bool
+
+
+def _target(target_id, listeners, controls):
+    row = _row(listeners, target_id)
+    event, condition = row.get("listenEvent"), _row(row, "condition")
+    if (positive(row.get("id")) != target_id or row.get("judgeType") != ">=" or
+            row.get("isSub") is not False):
+        raise Unresolved("Unsupported target rule")
+    if event == "TaskStepSuccess":
+        keys = {"taskID", "stepIdx"}
+    elif event == "GamePlaySucceed":
+        keys = {"gamePlayId"}
+    elif event == "EquipCondWeaponNum":
+        keys = {"equipLv"}
+        if "roleID" in condition:
+            _text(condition["roleID"])
+            keys.add("roleID")
+    else:
+        raise Unresolved("Unsupported chapter event")
+    expected = "maxCover" if event == "EquipCondWeaponNum" else "addOne"
+    if set(condition) != keys or row.get("handleType") != expected:
+        raise Unresolved("Unknown chapter condition or counter")
+    for key in keys - {"roleID"}:
+        positive(condition[key])
+    source = row.get("targetReward")
+    _text(source)
+    return Target(target_id, event, tuple(sorted(condition.items())),
+                  positive(row.get("targetValue")), source, claim_control(source, controls))
+
+
+def chapter_review(task_data, flow, chapters, listeners, controls, *, completed,
+                   claimed, chapter_level, pending_chapters):
+    """Explain a handbook wait using trusted per-avatar progress and definitions.
+
+    A task jump only opens a page. The step-success listener identifies which
+    event gives credit. Never award an objective or inventory from this report.
+    """
+    state = preparation(task_data, flow, chapters, completed, set())
+    previous = state.previous_chapter
+    chapter = _row(chapters, previous)
+    if positive(chapter_level) < previous:
+        raise Unresolved("Earlier handbook chapter still active")
+    for ids in (claimed, pending_chapters):
+        if not isinstance(ids, (set, frozenset)) or any(type(k) is not int or k <= 0 for k in ids):
+            raise Unresolved("Missing or invalid handbook claims")
+    goals = tuple(_target(t, listeners, controls) for t in chapter["mustTargets"])
+    if len({g.control for g in goals}) != len(goals):
+        raise Unresolved("Repeated chapter target claim")
+    # A dependency on the entire quest would block the final objective forever.
+    local = [dict(g.conditions)["stepIdx"] for g in goals if g.event == "TaskStepSuccess"
+             and dict(g.conditions)["taskID"] == TASK]
+    if len(local) != 1 or local[0] not in task_data[TASK]["finishIdxs"]:
+        raise Unresolved("No distinct earlier quest checkpoint for this chapter")
+    if any(g.target in claimed and g.target not in completed for g in goals):
+        raise Unresolved("Claim without a completed target")
+    waiting = tuple(g.target for g in goals if g.target in completed and g.target not in claimed)
+    received = chapter_level > previous and previous not in pending_chapters
+    if received and (state.outstanding or waiting):
+        raise Unresolved("Chapter claim conflicts with required target history")
+    source = chapter.get("chapterReward")
+    _text(source)
+    return ChapterReview(goals, state.outstanding, waiting, source, received)
 
 
 def _unclaimed(control, claimed_controls):
