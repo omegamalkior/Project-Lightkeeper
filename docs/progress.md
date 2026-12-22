@@ -130,8 +130,10 @@ After completion, another delivery of the final checkpoint leaves the saved
 record unchanged. To change the selection explicitly, use
 `progress.checkpoint.set_reward_equipped(profile, role, definition, enabled)`.
 It edits just the equipment flag and returns whether the choice changed.
-Checkpoint updates retain omitted extension fields. Store independently
-updated state in a separate role section.
+Updates within the same objective retain omitted extension fields. Advancing
+to a different objective starts a new record. Store persistent room flags in
+a separate role section and include related completion changes in the credit
+callback so they commit together.
 
 An older completion can lack a target. To import an already validated record,
 pass `imported_claim=True` if the original award receipt exists or `False` if

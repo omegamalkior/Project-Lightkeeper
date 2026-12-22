@@ -2,6 +2,7 @@
 import json
 import os
 from pathlib import Path
+import subprocess
 import sys
 import tempfile
 from types import SimpleNamespace
@@ -10,7 +11,7 @@ from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from progress import Conflict, InvalidSave
-from progress.checkpoint import set_reward_equipped
+from progress.checkpoint import save_checkpoint, set_reward_equipped
 from progress.game import CharacterStore, GameProfile, METADATA
 from progress.world import Checkpoints
 
@@ -254,6 +255,57 @@ class GameProfileTest(unittest.TestCase):
             self.db.profile.refresh()
         self.assertEqual(self.db.avatars()["11"]["level"], 15)
         self.assertEqual(self.reopen().avatars()["11"]["level"], 4)
+
+    def test_room_objective_and_award_commit_together_across_process_exit(self):
+        self.db.add_avatar({"roleid": "22"})
+        self.db.grant_and_equip_primary(22, 9, "other", 55)
+        self.db.save_mission(11, self.quest, PARTIAL)
+        before = self.file.read_bytes()
+        script = """
+import os, sys
+from pathlib import Path
+sys.path.insert(0, sys.argv[1])
+from test_game_profile import CharacterStore, mission, FINAL, save_checkpoint
+db = CharacterStore(sys.argv[2])
+phase = sys.argv[3]
+replace = os.replace
+def interrupt(source, target):
+    if Path(target) == db.profile.path and phase == "before":
+        os._exit(72)
+    replace(source, target)
+    if Path(target) == db.profile.path:
+        os._exit(73)
+def credit(draft):
+    draft.system("rooms")["demo"] = {"open": True}
+    if phase == "edit":
+        os._exit(71)
+    draft.system("payouts")["demo"] = 1
+    return True
+os.replace = interrupt
+save_checkpoint(db.profile, 11, mission(), FINAL, credit)
+"""
+        for phase, code in (("edit", 71), ("before", 72), ("after", 73)):
+            with self.subTest(phase=phase):
+                result = subprocess.run(
+                    [sys.executable, "-IB", "-c", script, str(Path(__file__).resolve().parent),
+                     str(self.file), phase], capture_output=True, text=True,
+                    creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+                self.assertEqual(result.returncode, code, result.stderr)
+                db = self.reopen()
+                self.assertEqual(db.primary_weapon(22, 9), ("other", 55))
+                self.assertEqual(db.profile.read(22).system("rooms"), {})
+                if phase != "after":
+                    self.assertEqual(self.file.read_bytes(), before)
+                    continue
+                saved = db.profile.read(11)
+                self.assertEqual(saved.system("missions")["demo"], FINAL)
+                self.assertTrue(saved.system("rooms")["demo"]["open"])
+                self.assertTrue(saved.claimed("missions", "demo"))
+                self.assertEqual(saved.system("payouts")["demo"], 1)
+                self.assertFalse(save_checkpoint(db.profile, 11, self.quest, FINAL,
+                                                 lambda draft: self.fail("Duplicate award")))
+        recovered = GameProfile.recover_to(self.file, self.folder / "prior.json")
+        self.assertEqual(recovered.path.read_bytes(), before)
 
     def test_profile_and_character_file_recovery_are_the_same_generation(self):
         self.db.award_team_xp(11, "first", 60)

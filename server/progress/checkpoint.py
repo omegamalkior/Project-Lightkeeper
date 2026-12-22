@@ -71,16 +71,17 @@ def save_checkpoint(profile, role, definition, record, credit, *, imported_claim
             check(delta in (0, 1), "Cannot skip or rewind an objective")
             if old and not delta:
                 check(saved.get("line", 0) >= old.get("line", 0), "Cannot rewind dialogue")
+                # Preserve this objective's extras on partial updates. A new
+                # objective must not inherit the last room's transient flags.
+                for field, value in old.items():
+                    if field not in _CHECKPOINT_FIELDS:
+                        saved.setdefault(field, value)
         # Replaying a completion must not restore an old equipment choice,
         # position or extension field after a later edit.
         if done and draft.claimed("missions", key):
             check(old is not None and validate_checkpoint(definition, old),
                   "Completion receipt has no valid checkpoint")
             return False
-        if old:
-            for field, value in old.items():
-                if field not in _CHECKPOINT_FIELDS:
-                    saved.setdefault(field, value)
         missions[key] = saved
         if done and draft.claim("missions", key) and imported_claim is not True:
             check(credit(draft) is True, "Completion credit did not succeed")
