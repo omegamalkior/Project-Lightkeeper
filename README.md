@@ -69,6 +69,11 @@ python -I server\drserver.py --port 47000
 Useful options: `--run-seconds N`, `--capture-frame N`, `--tap SEC,X,Y`, `--log-level 3`, `--debug`.
 Do not press **"Repair Game"** in the launcher: it would delete the game's resources.
 
+## Offline practice target
+
+[Test a single practice target](docs/practice.md) with a local layout, independently of the
+launcher. The test range runs in memory. It does not spawn an object in the Android client.
+
 ## Contributing
 
 Contributions are welcome, including AI-assisted ones. Start with [`CONTRIBUTING.md`](CONTRIBUTING.md) (setup and open tasks) and read [`AGENTS.md`](AGENTS.md): it has
