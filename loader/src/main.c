@@ -22,7 +22,7 @@ static void usage(void) {
     fprintf(stderr,
             "drloader --lib-dir <dir> --data-root <dir> [--dump-root <dir>] [--apk base.apk] [--strict] [--trace-fs]\n"
             "         [--log-level 0-4] [--no-init] [--no-run] [--run-seconds N (0 = until closed)]\n"
-            "         [--width W] [--height H] [lib.so ...]\n"
+            "         [--width W] [--height H] [--silent-audio] [lib.so ...]\n"
             "  default libraries: libNgSocialNet.so libGame.so (dependencies first)\n");
 }
 
@@ -38,7 +38,7 @@ int main(int argc, char **argv) {
         }
     const char *libs[16];
     int nlibs = 0;
-    bool run_init = true, run_app = true;
+    bool run_init = true, run_app = true, test_audio = false;
     int run_seconds = 30, width = 1280, height = 720;
     const char *break_sym = NULL, *probe_at = NULL;
     const char *trace_at[32]; int ntrace = 0;
@@ -60,7 +60,8 @@ int main(int argc, char **argv) {
         else if (!strcmp(argv[i], "--vk-layers")) { extern bool g_vk_keep_layers; g_vk_keep_layers = true; }
         else if (!strcmp(argv[i], "--trace-vk")) { extern unsigned char g_vk_trace; g_vk_trace = 1; }
         else if (!strcmp(argv[i], "--server") && i + 1 < argc) { extern int g_net_server_port; g_net_server_port = atoi(argv[++i]); }
-        else if (!strcmp(argv[i], "--test-audio")) { int audio_selftest(void); return audio_selftest(); }
+        else if (!strcmp(argv[i], "--silent-audio")) { extern bool g_audio_silent; g_audio_silent = true; }
+        else if (!strcmp(argv[i], "--test-audio")) test_audio = true;
         else if (!strcmp(argv[i], "--tap") && i + 1 < argc) { void input_script_add(const char *); input_script_add(argv[++i]); }
         else if (!strcmp(argv[i], "--run-seconds") && i + 1 < argc) run_seconds = atoi(argv[++i]);
         else if (!strcmp(argv[i], "--break-sym") && i + 1 < argc) break_sym = argv[++i];
@@ -71,6 +72,12 @@ int main(int argc, char **argv) {
         else if (!strcmp(argv[i], "--log-level") && i + 1 < argc) g_log_level = atoi(argv[++i]);
         else if (argv[i][0] != '-' && nlibs < 16) libs[nlibs++] = argv[i];
         else { usage(); return 2; }
+    }
+    // Parse all options first so --silent-audio works in either order.
+    if (test_audio) {
+        int audio_selftest(void);
+        log_init(NULL);
+        return audio_selftest();
     }
     if (!g_opt.lib_dir[0] || !g_opt.data_root[0]) { usage(); return 2; }
     if (!nlibs) { libs[nlibs++] = "libNgSocialNet.so"; libs[nlibs++] = "libGame.so"; }

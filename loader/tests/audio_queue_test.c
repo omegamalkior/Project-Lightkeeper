@@ -14,13 +14,13 @@ static void finish(int n) {
 }
 
 #define waveOutOpen(...) MMSYSERR_NODRIVER
-#define waveOutPrepareHeader(...) ((void)0)
-#define waveOutWrite(device, header, size) (submitted[pending++] = (header))
+#define waveOutPrepareHeader(...) MMSYSERR_NOERROR
+#define waveOutWrite(device, header, size) (submitted[pending++] = (header), MMSYSERR_NOERROR)
 #define waveOutUnprepareHeader(...) ((void)0)
 #define waveOutPause(...) ((void)0)
 #define waveOutRestart(...) ((void)0)
 #define waveOutReset(...) finish(pending)
-#define waveOutClose(...) ((void)0)
+#define waveOutClose(...) MMSYSERR_NOERROR
 #include "../src/audio_sl.c"
 
 int g_log_level;
