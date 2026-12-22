@@ -13,7 +13,17 @@ python -I -B tools/launch_stages.py --launcher launcher.txt --client drloader.lo
 python -I -B tools/tests/test_launch_stages.py
 ```
 
-The first command prints only flags, fixed error numbers and counts. Keep the logs private. An absent observation means the supplied logs did not establish it. If the local HTTP records interleave, the tool counts ambiguous responses as unknown. A response code alone cannot establish that the game recognized a server.
+The first command prints only fixed stage labels, flags, error numbers and counts. Keep the logs private. An absent observation means the supplied logs did not establish it. If the local HTTP records interleave, the tool counts ambiguous responses as unknown. A response code alone cannot establish that the game recognized a server.
+
+## Locate the last observed stage
+
+| Entry evidence | What to check |
+| --- | --- |
+| `no_entry_markers` | Confirm that the local server log covers this attempt and the launcher reached the title. |
+| `directory_request_only` | The server recorded a directory request without recording a game connection. Check for a selectable row and an actual selection at the title. |
+| `connection_opened` | At least one game connection opened in this run. Verify entry separately with a rendered scene and controllable character. |
+
+The game can display the same error number at different stages. The startup banner does not count as an incoming connection. A log spanning multiple attempts cannot establish which connection belongs to a specific error.
 
 ## Findings on an isolated 1.3 client
 

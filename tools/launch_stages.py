@@ -9,6 +9,7 @@ STAMP = r"^(?:\d\d:\d\d:\d\d\.\d+ )?"
 REQUEST = re.compile(STAMP + r"\[[^\]\r\n]+\]\s+HTTPS?\s+GET\s+/viper\.txt(?:\?[^\s]*)?(?:\s|$)")
 HEADER = re.compile(STAMP + r"    [A-Za-z0-9!#$%&'*+.^_`|~-]+: ")
 RESPONSE = re.compile(STAMP + r"\s*->\s+(\d{3})\b")
+GAME_OPEN = re.compile(STAMP + r"\[[^\]\r\n]+\]\s+GATE connection opened\s*$")
 PATCH_TARGET = re.compile(r'["\']update_target["\']\s*:\s*["\']patch["\']')
 PATCH_FAILURE = re.compile(r'["\']error_code["\']\s*:\s*(1028|1029)(?=\s*[,}]|\s*$)')
 MAX_LINE = 256 * 1024
@@ -54,7 +55,10 @@ def summarize(launcher, client, server):
             result["driver_record_missing"] = True
     directory = result["directory"]
     pending = False
+    opened = False
     for line in server:
+        if GAME_OPEN.match(line):
+            opened = True
         # The local server does not label responses with a request ID. Only pair
         # contiguous request, header and response lines. Ignore header values.
         if pending:
@@ -69,6 +73,11 @@ def summarize(launcher, client, server):
         if pending:
             directory["requests"] += 1
     directory["unknown"] += int(pending)
+    result["entry_evidence"] = (
+        "connection_opened" if opened else
+        "directory_request_only" if directory["requests"] else
+        "no_entry_markers"
+    )
     return result
 
 

@@ -26,6 +26,7 @@ class StartupTest(unittest.TestCase):
         self.assertTrue(info["driver_record_missing"])
         self.assertEqual(info["patch_errors"], [1029, 1028])
         self.assertEqual(info["directory"]["requests"], 0)
+        self.assertEqual(info["entry_evidence"], "no_entry_markers")
 
     def test_missing_then_empty_directory(self):
         server = [self.request, "01:02:03.004     Host: example.invalid",
@@ -36,6 +37,23 @@ class StartupTest(unittest.TestCase):
         self.assertNotIn("private", json.dumps(info))
         self.assertNotIn("example.invalid", json.dumps(info))
         self.assertFalse(info["game_start_requested"])
+        self.assertEqual(info["entry_evidence"], "directory_request_only")
+
+    def test_startup_banner_and_response_body_are_not_connections(self):
+        server = ["01:02:03.000 gate: ready", self.request,
+                  "01:02:03.009     -> 200 b'[private] GATE connection opened'"]
+        info = summarize([], [], server)
+        self.assertEqual(info["entry_evidence"], "directory_request_only")
+        self.assertNotIn("private", json.dumps(info))
+
+    def test_opening_breaks_an_unfinished_directory_pair(self):
+        opening = "01:02:03.009 [local.invalid:123] GATE connection opened\n"
+        info = summarize([], [], [self.request, opening, "-> 200"])
+        self.assertEqual(info["entry_evidence"], "connection_opened")
+        self.assertEqual(info["directory"]["unknown"], 1)
+        self.assertEqual(info["directory"]["http_200"], 0)
+        self.assertNotIn("local.invalid", json.dumps(info))
+        self.assertEqual(summarize([], [], [opening])["directory"]["requests"], 0)
 
     def test_interleaved_or_incomplete_request(self):
         server = [self.request, "[other.invalid:443] HTTPS GET /other HTTP/1.1", "-> 200",
