@@ -267,6 +267,7 @@ class MapPatrol:
                                          position=w.enemy.position)
         self.last = time.monotonic()
         self.hit_method = os.environ.get("DRGATE_PATROL_HIT_METHOD")
+        self.direct_hits = patrol.DirectHits()
         session.log("patrol created in avatar space")
 
     def health(self, eid, actor):
@@ -274,13 +275,19 @@ class MapPatrol:
         self.session.call("update_aoi_props", aoi_props(self.session.guids[eid], props))
 
     def weapon_event(self, name, args):
-        # Optional binding for a confirmed target-first event. Never accept a damage amount.
-        if not self.hit_method or name != self.hit_method or not args:
-            return
-        if args[0] not in (self.enemy, self.enemy.decode()):
-            return
         w = self.world
-        if w.take_hit():
+        if self.hit_method and name != self.hit_method:
+            return
+        matched = False
+        for record in self.direct_hits.contacts(args):
+            matched = True
+            if self.direct_hits.accept(record, self.session.avatar_id, w):
+                self.session.log(f"patrol direct contact via {name}")
+                self.health(self.enemy, w.enemy)
+                return
+        # Never let a rejected contact fall through to the optional legacy binding.
+        if (not matched and self.hit_method and isinstance(args, (list, tuple))
+                and args and args[0] in (self.enemy, self.enemy.decode()) and w.take_hit()):
             self.health(self.enemy, w.enemy)
             self.session.log(f"patrol enemy hp={w.enemy.hp:g} shield={w.enemy.shield:g}")
 

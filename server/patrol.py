@@ -3,6 +3,7 @@
 from dataclasses import dataclass, replace
 import json
 import math
+from collections import deque
 
 import mpack
 
@@ -99,6 +100,60 @@ class Actor:
     def props(self):
         return dict(hp=self.hp, maxhp=100.0,
                     shield=self.shield, maxshield=25.0)
+
+
+class DirectHits:
+    """Recognize direct contact records from the client when sent as named fields."""
+    required = frozenset(("attackerID", "bulletuid", "bulletID", "harmID", "harmType",
+                          "groupID", "startPos", "harmPos", "direction", "emitTime",
+                          "hitSwordDefendShield", "crossShields"))
+
+    def __init__(self):
+        self.recent = deque(maxlen=512)
+
+    @classmethod
+    def contacts(cls, args):
+        # The outer method and argument order have not been observed in gameplay.
+        # Inspect one record, direct arguments or one shallow contact batch.
+        if isinstance(args, dict):
+            args = [args]
+        if not isinstance(args, (list, tuple)):
+            return
+        for item in args[:32]:
+            batch = item if isinstance(item, (list, tuple)) else (item,)
+            for entry in batch[:32]:
+                if isinstance(entry, dict) and cls.required.issubset(entry):
+                    yield entry
+
+    def accept(self, data, avatar, world):
+        if world.over or data["attackerID"] not in (avatar, avatar.decode()):
+            return False
+        uid = data["bulletuid"]
+        if not isinstance(uid, (bytes, str)) or not 0 < len(uid) <= 128:
+            return False
+        if isinstance(uid, str):
+            uid = uid.encode()
+        if uid in self.recent or data["hitSwordDefendShield"] not in (False, 0):
+            return False
+        if data["crossShields"] not in (None, [], (), {}):
+            return False
+        try:
+            start = point(data["startPos"])
+            contact = point(data["harmPos"])
+            direction = point(data["direction"])
+            number(data["emitTime"])
+        except (ValueError, OverflowError):
+            return False
+        # Single-target test geometry in world units. No client damage amount is used.
+        if math.dist(start, world.player.position) > 3:
+            return False
+        if sum((c - s) * d for c, s, d in zip(contact, start, direction)) <= 0:
+            return False
+        x, y, z = world.enemy.position
+        if math.dist(contact, (x, min(y + 1.4, max(y, contact[1])), z)) > .85:
+            return False
+        self.recent.append(uid)
+        return world.take_hit()
 
 
 class Encounter:

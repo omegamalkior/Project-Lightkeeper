@@ -60,6 +60,46 @@ class MapTest(unittest.TestCase):
         msg = field(1, who) + field(3, field(1, name)) + field(11, mpack.pack([target, 999]))
         self.s.on_game_entity_method(parse(msg))
 
+    def contact(self):
+        os.environ.pop("DRGATE_PATROL_HIT_METHOD")
+        self.send_position((30, 4, 10))
+        w = self.s.battle.world
+        return dict(attackerID=self.s.avatar_id.decode(), bulletuid="sample-1",
+                    bulletID=7, harmID="sample", harmType=1, groupID=2, emitTime=1.,
+                    startPos=list(w.player.position), harmPos=list(w.enemy.position),
+                    direction=[-1, 0, 0], crossShields=[], hitSwordDefendShield=False)
+
+    def test_direct_hit_and_repeat(self):
+        record = self.contact()
+        s, b = self.s, self.s.battle
+        record["damage"] = 99999
+        self.weapon(s.avatar_id, [record, record], b"Fixture.Contact")
+        self.assertEqual(self.events[-1][0], "update_aoi_props")
+        self.assertEqual(self.events[-1][1][1], [s.guids[b.enemy]])
+        self.assertEqual(b.world.enemy.hp, 95)
+        for _ in range(4):
+            b.tick(b.last + .101)
+        record["harmPos"] = list(b.world.enemy.position)
+        self.weapon(s.avatar_id, record)
+        self.assertEqual(b.world.last_shot, 1)
+        self.weapon(s.avatar_id, dict(record, bulletuid="sample-2"))
+        self.assertEqual(b.world.enemy.hp, 65)
+
+    def test_unrelated_contacts(self):
+        record = self.contact()
+        s, b = self.s, self.s.battle
+        explosion = dict(record)
+        for key in ("direction", "emitTime", "hitSwordDefendShield"):
+            del explosion[key]
+        self.weapon(s.avatar_id, explosion)
+        self.weapon(b.enemy, record)
+        for change in (dict(attackerID="other"), dict(harmPos=[100, 1, 1]),
+                       dict(startPos=[0, 0, 0]), dict(direction=[1, 0, 0]),
+                       dict(crossShields=[1]), dict(hitSwordDefendShield=True),
+                       dict(harmPos=[0, None, 0]), dict(bulletuid="")):
+            self.weapon(s.avatar_id, dict(record, **change))
+        self.assertEqual(b.world.last_shot, 0)
+
     def test_default_off(self):
         os.environ.pop("DRGATE_PATROL_LAYOUT")
         self.s.avatar_login(1)
