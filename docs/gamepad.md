@@ -173,3 +173,16 @@ the modifier, both taps and all releases. In a playable scene, record the
 sprint trigger, sprint mode, hold-to-double-jump and independent slide
 settings before comparing behavior. Input order alone cannot verify a
 landing, a sprint transition or a slide.
+
+## Input event storage and mixed releases
+
+On Windows x64 the continuous-stick flag fits in the padding before the
+timestamp. The event size is 192 bytes with Clang, down from 200. This saves
+4 KiB of event payload at 512 queued events. Allocator overhead and game
+memory are outside this measurement.
+
+The device-free queue test also covers the PC controls release sequence.
+Hold W, start a drag, send 511 moves and release both inputs in either order.
+Each press must receive one release in order, with no unread event signals.
+When integrating the window handler, use the explicit capture-loss callback.
+Negative coordinates are valid for a real release outside the window.

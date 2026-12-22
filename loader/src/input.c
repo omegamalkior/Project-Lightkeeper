@@ -20,8 +20,8 @@ typedef struct in_event {
     int32_t npointers, ids[MAX_PTRS], button_state;
     float x[MAX_PTRS], y[MAX_PTRS], vscroll, hscroll;
     float axes[19];
+    bool stick_update; // before time_ns to use its alignment padding
     int64_t time_ns;
-    bool stick_update; // continuous stick motion, no discrete transitions
 } in_event;
 
 typedef struct {

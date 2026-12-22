@@ -408,6 +408,32 @@ static void check_movement_combo(in_queue *q, bool drag, bool consumed) {
 }
 
 
+// PC controls regression: movement and touch may end in either order.
+static void check_mixed_releases(in_queue *q) {
+    for (int touch_first = 0; touch_first < 2; ++touch_first) {
+        input_key(51, true, 0);
+        input_touch(0, 1, 2);
+        for (int i = 0; i < 511; ++i) input_touch(2, i, 20);
+        if (touch_first) input_touch(1, 510, 20);
+        input_key(51, false, 0);
+        if (!touch_first) input_touch(1, 510, 20);
+        CHECK(tokens <= 512);
+        int downs = 0, ups = 0;
+        in_event *e;
+        while (sh_AInputQueue_getEvent(q, &e) == 0) {
+            if (e->action == 0) downs++;
+            if (e->action == 1) {
+                int touch = e->type == 2;
+                CHECK(touch == (ups == 0 ? touch_first : !touch_first));
+                CHECK(touch ? e->x[0] == 510 && e->y[0] == 20 : e->keycode == 51);
+                ups++;
+            }
+            sh_AInputQueue_finishEvent(q, e, 1);
+        }
+        CHECK(downs == 2 && ups == 2 && !tokens && !sh_AInputQueue_hasEvents(q));
+    }
+}
+
 int main(void) {
     in_queue *q = input_queue();
     InterlockedExchange(&g_queue_live, 1); // attachLooper would poll physical devices
@@ -415,6 +441,7 @@ int main(void) {
         check_movement_combo(q, drag, false);
         check_movement_combo(q, drag, true);
     }
+    check_mixed_releases(q);
     check_steering(q);
     check_steering_boundaries(q);
     check_drag(q);
