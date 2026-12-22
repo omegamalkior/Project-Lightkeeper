@@ -20,6 +20,17 @@ jobs:
       - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
         with:
           python-version: '3.14'
+      - name: Run offline archive tests
+        shell: python -I -B {0}
+        run: |
+          import unittest
+
+          suite = unittest.defaultTestLoader.discover("tools/tests", pattern="test_verify_patch_copies.py")
+          result = unittest.TextTestRunner(verbosity=2).run(suite)
+          if not result.wasSuccessful() or result.skipped or result.expectedFailures:
+              raise SystemExit("All archive tests must pass without skips or expected failures.")
+          if result.testsRun < 4:
+              raise SystemExit(f"Expected at least 4 archive tests, ran {result.testsRun}.")
       - name: Get Vulkan headers only
         uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
         with:
