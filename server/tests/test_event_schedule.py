@@ -207,8 +207,9 @@ class BoardTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(b.busy, 0)
         self.assertIn("South", b.output.read_text(encoding="utf-8"))
 
-    async def test_sdk_clock_and_optional_query(self):
-        # Import the real route without starting the server or loading any saved characters.
+    @staticmethod
+    def load_server():
+        # Exercise display and route code without launching any services.
         import importlib.util
         import types
         spec = importlib.util.spec_from_file_location("event_test_server",
@@ -220,6 +221,48 @@ class BoardTests(unittest.IsolatedAsyncioTestCase):
                 spec.loader.exec_module(server)
         finally:
             sys.path[:] = old_path
+        return server
+
+    async def test_display_is_optional_and_restores_the_previous_logger(self):
+        server = self.load_server()
+        original = self.lines.append
+        server.gate.LOGF = original
+        server.gate.rpc_index = None
+        async with server.event_display(None, self.folder):
+            self.assertIsNone(server.EVENTS)
+            self.assertIs(server.gate.LOGF, original)
+
+        calendar = self.folder / "calendar.json"
+        runtime = self.folder / "display"
+        runtime.mkdir()
+        with patch("event_schedule.time.time", return_value=T):
+            with self.assertRaisesRegex(RuntimeError, "panel stopped"):
+                async with server.event_display(calendar, runtime):
+                    board = server.EVENTS
+                    self.assertTrue(board.output.is_file())
+                    server.gate.LOGF("unrelated diagnostic")
+                    self.assertEqual(self.lines[-1], "unrelated diagnostic")
+                    raise RuntimeError("panel stopped")
+        self.assertIsNone(server.EVENTS)
+        self.assertIs(server.gate.LOGF, original)
+        self.assertTrue(board.handle.cancelled())
+        self.assertFalse(board.output.exists())
+
+    async def test_display_teardown_preserves_a_newer_logger(self):
+        server = self.load_server()
+        server.gate.LOGF = self.lines.append
+        server.gate.rpc_index = None
+        newer = [].append
+        runtime = self.folder / "display"
+        runtime.mkdir()
+        with patch("event_schedule.time.time", return_value=T):
+            async with server.event_display(self.folder / "calendar.json", runtime):
+                server.gate.LOGF = newer
+        self.assertIs(server.gate.LOGF, newer)
+        self.assertIsNone(server.EVENTS)
+
+    async def test_sdk_clock_and_optional_query(self):
+        server = self.load_server()
 
         def request(path, host="drloader.local"):
             return server.route(host, "GET", path, {}, b"")

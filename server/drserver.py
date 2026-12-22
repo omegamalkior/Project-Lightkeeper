@@ -12,6 +12,7 @@ Run: tools\\venv\\Scripts\\python.exe -I server\\drserver.py [--port 47000] [--l
 """
 import argparse
 import asyncio
+from contextlib import asynccontextmanager
 import datetime
 import os
 from pathlib import Path
@@ -25,7 +26,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))  # -I leaves the 
 import gate  # noqa: E402
 
 LOG = None
-EVENTS = None  # optional local calendar, owned by main()
+EVENTS = None  # optional local calendar, owned by event_display()
 PKI = None  # set in main()
 
 
@@ -332,16 +333,39 @@ async def gate_session(host, port, reader, writer):
         log(f"[{host}:{port}] GATE: client silent for 60 s after {total} bytes (it waits for the server)")
 
 
+@asynccontextmanager
+async def event_display(calendar, directory):
+    """Keep the optional display independent of other server tasks."""
+    global EVENTS
+    if calendar is None:
+        yield
+        return
+    from event_schedule import EventBoard
+    previous = gate.LOGF
+    board = EventBoard(calendar, directory, previous, gate.rpc_index)
+    hook = board.gate_log
+    EVENTS = board
+    gate.LOGF = hook
+    try:
+        board.tick("startup")
+        yield
+    finally:
+        if gate.LOGF is hook:
+            gate.LOGF = previous
+        EVENTS = None
+        board.close()
+
+
 async def main():
-    global LOG, EVENTS
+    global LOG
     ap = argparse.ArgumentParser()
+    ap.add_argument("--events", type=Path, help="opt in to a local JSON calendar")
     ap.add_argument("--port", type=int, default=47000)
     ap.add_argument("--log", default="runtime/server.log")
-    ap.add_argument("--events", type=Path, help="opt in to a local JSON calendar")
     a = ap.parse_args()
+    global PKI
     directory = Path(a.log).resolve().parent
     directory.mkdir(parents=True, exist_ok=True)
-    global PKI
     LOG = open(a.log, "a", encoding="utf-8")
     PKI = Pki(os.path.join(os.path.dirname(os.path.abspath(a.log)), "server_pki"))
     # The game's OpenSSL reads the default CA file /usr/local/ssl/cert.pem, which drloader maps to
@@ -355,20 +379,8 @@ async def main():
     gate.LOGF = log
     gate.LOGIN_KEY = gate.LoginKey(PKI.dir, PKI.openssl)
     await loop.create_datagram_endpoint(gate.GateUdp, local_addr=("127.0.0.1", a.port))
-    async with srv:
-        if a.events is not None:
-            from event_schedule import EventBoard
-            EVENTS = EventBoard(a.events, directory, log, gate.rpc_index)
-            gate.LOGF = EVENTS.gate_log
-        try:
-            if EVENTS is not None:
-                EVENTS.tick("startup")
-            await srv.serve_forever()
-        finally:
-            if EVENTS is not None:
-                gate.LOGF = log
-                EVENTS.close()
-                EVENTS = None
+    async with srv, event_display(a.events, directory):
+        await srv.serve_forever()
 
 
 if __name__ == "__main__":

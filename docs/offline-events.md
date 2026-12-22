@@ -112,6 +112,22 @@ The database transaction records an entry only. Do not treat it as an atomic
 inventory payout. Other modules must handle their own grants and retries.
 The sample does not automatically bind an activity or payment to a slot.
 
+## Sharing the window and server with other panels
+
+Some map handlers consume movement updates without logging them. In that
+case the current destination can return to preview while the player is still
+in the map. Clock requests never extend map presence. Verify the destination
+independently before recording an entry.
+
+The loader registers a separate timer callback for the event title. The
+window's message switch stays available for other panels. Check that a panel
+still refreshes with the calendar both enabled and disabled.
+
+Keep one call to `srv.serve_forever()` inside the server and `event_display`
+contexts. Other panels can start and stop their own tasks inside that block.
+On exit, the calendar removes its caption, cancels its pending update and
+restores the previous logger if its own hook is still installed.
+
 ## Persistence and checks
 
 The server keeps a clock high-water mark and accepted entries in

@@ -47,9 +47,9 @@ int main(int argc, char **argv) {
         else if (!strcmp(argv[i], "--data-root") && i + 1 < argc) snprintf(g_opt.data_root, sizeof g_opt.data_root, "%s", argv[++i]);
         else if (!strcmp(argv[i], "--dump-root") && i + 1 < argc) snprintf(g_opt.dump_root, sizeof g_opt.dump_root, "%s", argv[++i]);
         else if (!strcmp(argv[i], "--apk") && i + 1 < argc) snprintf(g_opt.apk_path, sizeof g_opt.apk_path, "%s", argv[++i]);
-        else if (!strcmp(argv[i], "--show-events")) { extern bool g_show_events; g_show_events = true; }
         else if (!strcmp(argv[i], "--strict")) g_opt.strict = true;
         else if (!strcmp(argv[i], "--trace-fs")) g_opt.trace_fs = true;
+        else if (!strcmp(argv[i], "--show-events")) { extern bool g_show_events; g_show_events = true; }
         else if (!strcmp(argv[i], "--no-init")) run_init = false;
         else if (!strcmp(argv[i], "--no-run")) run_app = false;
         else if (!strcmp(argv[i], "--capture-at") && i + 1 < argc) {

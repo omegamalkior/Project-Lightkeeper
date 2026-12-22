@@ -1,11 +1,11 @@
 // The game window: a Win32 HWND owned by its own thread (message pump). It backs the ANativeWindow
 // the engine receives, and the Vulkan bridge turns it into a VkSurfaceKHR.
 #include "common.h"
-#include <windows.h>
-#include <windowsx.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <time.h>
+#include <windows.h>
+#include <windowsx.h>
 
 void input_touch(int action, float x, float y);
 void input_scroll(float x, float y, float vscroll);
@@ -21,7 +21,7 @@ static int g_req_w = 1280, g_req_h = 720;
 // Optional drserver caption. Only use the local runtime, never the game files.
 bool g_show_events;
 static const wchar_t title[] = L"Destiny Rising (drloader)";
-enum { EVENT_TIMER = 1 };
+enum { EVENT_TIMER = 0x4556 };
 
 static bool event_label(wchar_t *label, int capacity) {
     char path[1100], data[1024];
@@ -57,14 +57,14 @@ static void update_events(HWND window) {
         SetWindowTextW(window, wanted);
 }
 
+// DispatchMessage calls this only for the caption timer. Other panels own
+// their window messages and don't have to share a WM_TIMER case with us.
+static void CALLBACK event_timer(HWND h, UINT msg, UINT_PTR id, DWORD tick) {
+    if (g_show_events && id == EVENT_TIMER) update_events(h);
+}
+
 static LRESULT CALLBACK wndproc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
     switch (msg) {
-    case WM_TIMER:
-        if (g_show_events && wp == EVENT_TIMER) {
-            update_events(h);
-            return 0;
-        }
-        break;
     case WM_SIZE:
         if (wp == SIZE_MINIMIZED || !LOWORD(lp) || !HIWORD(lp)) return 0;  // keep the last real size
         InterlockedExchange(&g_cw, LOWORD(lp));
@@ -127,9 +127,8 @@ static DWORD WINAPI window_thread(void *p) {
                              r.right - r.left, r.bottom - r.top, NULL, NULL, wc.hInstance, NULL);
     if (g_hwnd) {
         RECT c;
-        if (g_show_events) {
+        if (g_show_events && SetTimer(g_hwnd, EVENT_TIMER, 1000, event_timer)) {
             update_events(g_hwnd);
-            SetTimer(g_hwnd, EVENT_TIMER, 1000, NULL);
         }
         GetClientRect(g_hwnd, &c);
         g_cw = c.right; g_ch = c.bottom;
