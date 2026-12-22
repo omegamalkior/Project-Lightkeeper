@@ -72,12 +72,14 @@ Use a stable receipt unique across the role's completion events. A successful
 update stores the receipt and all changed sections together. A no-op does not
 consume a new receipt. After a conflict, reopen and revalidate before retry.
 
-To run the compatibility check, make the published server/progress package
-available beside completion_profile.py in a disposable checkout, then run
+This branch includes the shared library. From the repository root, run
 
     python -I -B server/tests/test_shared_completion.py -v
 
-The test skips without that dependency. The published library passed the
-isolated check for atomic updates, failure rollback, stale writers, detached
-reads, role isolation and receipt replay in a fresh process. These branches
-are separate. The runtime does not call this adapter or display its values.
+The combined storage suite passed 22 checks. Two checks skipped because
+they require the experimental player_state module or the older transactional
+character store. The shared library passed atomic updates, failure rollback,
+stale writers, detached reads, role isolation and receipt replay in a fresh
+Python process. The legacy replacement hazard is still reproducible in the
+separate character store. The game runtime does not call this adapter or
+display its values. No game restart was tested.
