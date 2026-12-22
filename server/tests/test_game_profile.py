@@ -269,6 +269,44 @@ class GameProfileTest(unittest.TestCase):
         self.assertEqual(out.read_bytes(), previous)
         self.assertEqual(self.file.read_bytes(), b'{"avatars":')
 
+    def test_saved_team_costs_and_surplus_survive_restart_and_replay(self):
+        self.legacy["avatars"]["11"]["pub_info"] = {"teamLevel": 1}
+        team = {"xp_costs": [5, 10], "xp": 1, "xp_per_level": 5, "receipts": {"first": 1}}
+        self.legacy["team_progress"] = {"11": team}
+        self.file.write_text(json.dumps(self.legacy), encoding="utf8")
+        db = self.reopen()
+        db.add_avatar({"roleid": "22"})
+        db.award_team_xp(22, "same", 12)
+        for event, amount, level, xp, rate in (("same", 12, 2, 8, 10), ("cap", 2, 3, 0, None),
+                                               ("extra", 15, 3, 15, None)):
+            with self.subTest(event=event):
+                self.assertTrue(self.reopen().award_team_xp(11, event, amount))
+                before = self.file.read_bytes()
+                fresh = self.reopen()
+                self.assertFalse(fresh.award_team_xp(11, event, amount))
+                self.assertEqual(before, self.file.read_bytes())
+                self.assertEqual(fresh.avatars()["11"]["pub_info"]["teamLevel"], level)
+                current = fresh.data["team_progress"]["11"]
+                self.assertEqual(current["xp_costs"], [5, 10])
+                self.assertEqual((current["xp"], current["xp_per_level"]), (xp, rate))
+                self.assertEqual(fresh.data["team_progress"]["22"]["xp_per_level"], 100)
+        fresh.save_mission(11, self.quest, PARTIAL)
+        fresh.save_mission(11, self.quest, FINAL)
+        self.assertEqual(self.reopen().data["team_progress"]["11"]["xp"], 115)
+
+    def test_inconsistent_costs_cannot_be_repriced_on_load(self):
+        self.legacy["avatars"]["11"]["pub_info"] = {"teamLevel": 1}
+        for costs, rate in (([], None), ([True], 1), ([1], True), ([5], 6), ([1, 0], 1),
+                            ([5], None), (None, 5)):
+            with self.subTest(costs=costs, rate=rate):
+                team = {"xp_costs": costs, "xp": 0, "xp_per_level": rate, "receipts": {}}
+                self.legacy["team_progress"] = {"11": team}
+                raw = json.dumps(self.legacy).encode()
+                self.file.write_bytes(raw)
+                with self.assertRaises(InvalidSave):
+                    self.reopen()
+                self.assertEqual(self.file.read_bytes(), raw)
+
     def test_incompatible_inputs_are_preserved(self):
         for record in ({}, {"avatars": []}, {"avatars": {"11": {"roleid": "22"}}},
                        {**self.legacy, METADATA: None},

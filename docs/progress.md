@@ -51,7 +51,10 @@ dialogue controls and native presentation remain separate.
 Trial credits retain the fork's provisional defaults of 100 XP per mission
 and 100 XP per team level. `DRGATE_MISSION_XP` and
 `DRGATE_TEAM_XP_PER_LEVEL` configure positive amounts. A saved rate remains
-in effect. A matching, validated legacy completion is credited only when its
+in effect. For roles already carrying `xp_costs` from Team XP, each transition
+uses its own saved cost. At the final level the rate is null and surplus XP
+remains on that role. Choosing a curve for a new role belongs to Team XP.
+A matching, validated legacy completion is credited only when its
 receipt is absent. If an old build already credited a partial checkpoint,
 the server only clears the premature unlock when the receipt, objective
 position, target and unlock all match. It keeps the prior credit and lets

@@ -47,11 +47,21 @@ def _validate_game(game):
         check(all(type(key) is str and key in weapons for key in slots.values()),
               "Equipped weapon is missing from the bag")
     for role, team in game.get("team_progress", {}).items():
+        level = avatars[role].get("pub_info", {}).get("teamLevel")
+        check(_positive(level), "Invalid team level")
         rate, xp, receipts = team.get("xp_per_level"), team.get("xp"), team.get("receipts")
-        check(_positive(rate) and type(xp) is int and 0 <= xp < rate, "Invalid saved XP")
+        if "xp_costs" in team:
+            costs = team["xp_costs"]
+            check(type(costs) is list and costs and all(map(_positive, costs))
+                  and level <= len(costs) + 1, "Invalid saved XP costs")
+            expected = costs[level - 1] if level <= len(costs) else None
+            check("xp_per_level" in team and type(rate) is type(expected) and rate == expected,
+                  "Saved XP rate disagrees with the team level")
+        else:
+            check(_positive(rate), "Invalid saved XP rate")
+        check(type(xp) is int and xp >= 0 and (rate is None or xp < rate), "Invalid saved XP")
         check(type(receipts) is dict and all(k.strip() and _positive(v) for k, v in receipts.items()),
               "Invalid XP receipt")
-        check(_positive(avatars[role].get("pub_info", {}).get("teamLevel")), "Invalid team level")
 
 
 def _validate_play(role):
@@ -211,7 +221,7 @@ class GameProfile(Profile):
 
 
 def _credit(draft, event, amount):
-    """Preserve the fork's existing Team XP rate and per-role receipts."""
+    """Use the role's stored costs, including the progression producer's final level."""
     check(type(event) is str and event.strip() and _positive(amount), "Invalid team credit")
     team = draft.system("team")
     receipts = team.setdefault("receipts", {})
@@ -219,14 +229,26 @@ def _credit(draft, event, amount):
         return False
     info = draft.system("avatar").setdefault("pub_info", {})
     level = info.get("teamLevel", 1)
-    rate = team.get("xp_per_level")
-    if rate is None:
-        rate = int(os.environ.get("DRGATE_TEAM_XP_PER_LEVEL", "100"))
-    check(_positive(level) and _positive(rate), "Invalid team progression")
-    gained, remainder = divmod(team.get("xp", 0) + amount, rate)
-    check(_positive(level + gained), "Team level overflow")
-    info["teamLevel"] = level + gained
-    team.update(xp=remainder, xp_per_level=rate)
+    check(_positive(level), "Invalid team level")
+    xp = team.get("xp", 0) + amount
+    if "xp_costs" in team:
+        costs = team["xp_costs"]
+        while level <= len(costs) and xp >= costs[level - 1]:
+            xp -= costs[level - 1]
+            level += 1
+        # A capped role keeps its surplus. Null is a saved state here, not
+        # an instruction to switch back to the default rate.
+        rate = costs[level - 1] if level <= len(costs) else None
+    else:
+        rate = team.get("xp_per_level")
+        if rate is None:
+            rate = int(os.environ.get("DRGATE_TEAM_XP_PER_LEVEL", "100"))
+        check(_positive(rate), "Invalid team XP rate")
+        gained, xp = divmod(xp, rate)
+        level += gained
+    check(_positive(level), "Team level overflow")
+    info["teamLevel"] = level
+    team.update(xp=xp, xp_per_level=rate)
     receipts[event] = amount
     return True
 
