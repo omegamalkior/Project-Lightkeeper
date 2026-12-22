@@ -108,3 +108,125 @@ class PlaybackCheckTests(unittest.TestCase):
             b"2.100 I 7 loader echo video: CCLive.OnNotify not exported",
         ]
         self.assertEqual(summarize(lines), summarize([]))
+
+
+class PlaybackEventTests(unittest.TestCase):
+    @staticmethod
+    def event(kind, ms, **fields):
+        return dict(event=kind, ms=ms, run=1, **fields)
+
+    def check_events(self, *events):
+        from playback_check import summarize_events
+        result = summarize_events(json.dumps(item).encode() for item in events)
+        self.assertEqual(result["video_presentation"], "unverified")
+        return result
+
+    def started(self, **fields):
+        return [
+            self.event("start", 100, **fields),
+            self.event("frame", 102, pts_ms=0),
+            self.event("frame", 112, pts_ms=10),
+        ]
+
+    def test_trigger_file_and_notice_cannot_start_or_complete(self):
+        r = self.check_events(self.event("trigger", 1), self.event("file", 2, name="example.mp4"),
+                              self.event("notice", 3), self.event("notice", 4))
+        self.assertFalse(r["started"])
+        self.assertIsNone(r["terminal"])
+        self.assertFalse(r["returned"])
+        self.assertEqual(r["sequence"], "incomplete")
+        self.assertNotIn("example.mp4", json.dumps(r))
+
+    def test_start_is_distinct_from_completion_and_return(self):
+        a = self.check_events(*self.started())
+        b = self.check_events(*self.started(), self.event("complete", 130))
+        self.assertTrue(a["started"])
+        self.assertIsNone(a["terminal"])
+        self.assertEqual(b["terminal"], "complete")
+        self.assertFalse(b["returned"])
+        self.assertEqual(b["sequence"], "incomplete")
+
+    def test_natural_end_requires_advancing_samples(self):
+        for samples in ([], [self.event("frame", 101, pts_ms=4), self.event("frame", 102, pts_ms=4)]):
+            r = self.check_events(self.event("start", 100), *samples,
+                                  self.event("complete", 130), self.event("return", 131))
+            self.assertIn("no_frame_progress", r["issues"])
+            self.assertEqual(r["sequence"], "inconsistent")
+
+    def test_first_terminal_is_preserved_and_duplicates_are_flagged(self):
+        for first in ("complete", "skip"):
+            for second in ("complete", "skip"):
+                with self.subTest(first=first, second=second):
+                    r = self.check_events(*self.started(), self.event(first, 130),
+                                          self.event(second, 131), self.event("return", 140))
+                    self.assertEqual(r["terminal"], first)
+                    key = "duplicate_terminal" if first == second else "conflicting_terminal"
+                    self.assertEqual(r["issues"], {key: 1})
+                    self.assertEqual(r["sequence"], "inconsistent")
+
+    def test_caption_offsets_are_relative_to_start(self):
+        r = self.check_events(*self.started(captions_ms=[15, 25, 40]),
+                              self.event("caption", 115, cue=0), self.event("caption", 123, cue=1),
+                              self.event("caption", 149, cue=2), self.event("complete", 160),
+                              self.event("return", 165))
+        self.assertEqual(r["sequence"], "consistent")
+        self.assertEqual(r["captions"], {"observed": 3, "missing": 0, "early": 1,
+                                         "late": 1, "max_abs_ms": 9})
+        self.assertTrue(r["returned"])
+
+    def test_skipping_exempts_only_future_cues(self):
+        for ms, missing in ((110, 0), (120, 0), (130, 1)):
+            r = self.check_events(self.event("start", 100, captions_ms=[20, 60]),
+                                  self.event("skip", ms), self.event("return", 170))
+            self.assertEqual(r["terminal"], "skip")
+            self.assertEqual(r["captions"]["missing"], missing)
+            self.assertEqual(r["sequence"], "inconsistent" if missing else "consistent")
+
+    def test_early_finish_and_late_or_repeated_caption(self):
+        r = self.check_events(*self.started(captions_ms=[15, 90]),
+                              self.event("caption", 115, cue=0), self.event("caption", 116, cue=0),
+                              self.event("complete", 170), self.event("caption", 190, cue=1),
+                              self.event("return", 200))
+        self.assertEqual(r["captions"]["missing"], 1)
+        self.assertEqual(r["captions"]["observed"], 1)
+        self.assertEqual(r["issues"], {"duplicate_caption": 1, "after_terminal": 1,
+                                       "missing_caption": 1})
+
+    def test_orphan_and_repeated_events_cannot_repair_a_sequence(self):
+        r = self.check_events(self.event("complete", 5), self.event("return", 6))
+        self.assertIsNone(r["terminal"])
+        self.assertFalse(r["returned"])
+        self.assertEqual(r["issues"], {"before_start": 2})
+        r = self.check_events(*self.started(), self.event("start", 119), self.event("return", 120),
+                              self.event("skip", 121), self.event("return", 130), self.event("return", 131))
+        self.assertEqual(r["issues"], {"duplicate_start": 1, "early_return": 1, "duplicate_return": 1})
+
+    def test_bad_clock_mixed_attempt_and_malformed_records_are_rejected(self):
+        for item in (dict(event="return", run=2, ms=120), self.event("skip", 90),
+                     self.event("frame", 101, pts_ms=False), self.event("caption", 102, cue=-1),
+                     self.event("skip", "100"), self.event("unexpected", 105)):
+            with self.subTest(event=item["event"]), self.assertRaises(ValueError):
+                self.check_events(self.event("start", 100), item)
+
+    def test_ambiguous_file_or_trigger_cannot_become_a_finish(self):
+        from playback_check import summarize_events
+        for hint in (b"file", b"trigger"):
+            rows = [json.dumps(item).encode() for item in self.started()]
+            rows.append(b'{"run":1,"event":"' + hint + b'","event":"complete","ms":130}')
+            rows.append(b'{"run":1,"event":"return","ms":140}')
+            with self.subTest(hint=hint), self.assertRaises(ValueError):
+                summarize_events(rows)
+
+    def test_missing_plan_differs_from_a_confirmed_empty_plan(self):
+        for fields, missing in (({}, None), ({"captions_ms": []}, 0)):
+            r = self.check_events(*self.started(**fields), self.event("complete", 130),
+                                  self.event("return", 140))
+            self.assertEqual(r["captions"]["missing"], missing)
+            self.assertIsNone(r["captions"]["max_abs_ms"])
+
+    def test_frame_regression_and_unknown_caption(self):
+        r = self.check_events(*self.started(captions_ms=[20]), self.event("frame", 114, pts_ms=5),
+                              self.event("caption", 115, cue=1), self.event("skip", 116),
+                              self.event("return", 117))
+        self.assertEqual(r["issues"], {"frame_regression": 1, "unknown_caption": 1})
+        self.assertEqual(r["sequence"], "inconsistent")

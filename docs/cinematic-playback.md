@@ -64,6 +64,51 @@ These tests use synthetic byte strings only and require no game installation.
 python -I -B -m unittest discover -s tools -p test_playback_check.py
 ```
 
+## Check an explicit event sequence
+
+Use `--events` with one JSON object per line for one attempt. This is a
+separate diagnostic format. The loader log above does not produce these
+records. For a synthetic example, save the following as `trace.jsonl`.
+
+```jsonl
+{"run":1,"event":"start","ms":100,"captions_ms":[15]}
+{"run":1,"event":"frame","ms":102,"pts_ms":0}
+{"run":1,"event":"frame","ms":112,"pts_ms":10}
+{"run":1,"event":"caption","ms":115,"cue":0}
+{"run":1,"event":"complete","ms":130}
+{"run":1,"event":"return","ms":140}
+```
+
+```powershell
+python -I -B tools/playback_check.py --events trace.jsonl
+```
+
+Use a constant integer `run` and a nondecreasing observation clock `ms`.
+All numbers are nonnegative integers. Use only timing and event fields.
+Keep filenames, account information, caption text and source logs out.
+
+- `trigger`, `file` and `notice` do not establish a start or a finish. A
+  `start` opens the attempt. A natural `complete` requires at least two
+  increasing presentation timestamps (`frame` with `pts_ms`).
+- `caption` identifies a zero-based `cue` in the start's optional
+  `captions_ms` list. Each target is an offset from start. The report
+  counts early and late onsets and shows the largest absolute difference.
+  A missing plan leaves coverage unknown. An empty plan specifies no cues.
+- The first `complete` or `skip` ends the attempt. Repeats and conflicts
+  are errors. A skip can precede the first frame. For a skip, only captions
+  due strictly before it are required. A natural finish requires all cues.
+- Record `return` separately when control resumes. Inserting a second
+  `complete` at 131 ms in the example flags `duplicate_terminal`. Removing
+  the return leaves the sequence incomplete. Moving the caption to 124 ms
+  reports a 9 ms delay.
+
+Exit 0 means consistent event order and required observations. Exit 1
+means incomplete or inconsistent evidence, or a file read error. Exit 2
+means invalid input such as repeated fields or mixed attempts. Timing
+differences are measurements with no assumed tolerance. This check cannot
+establish display output, sound, synchronization or saved progress.
+`video_presentation` remains `unverified` even for a consistent sequence.
+
 ## Local update checks before a story test
 
 With `--server` omitted, the launcher now reads two installed records through

@@ -1,4 +1,4 @@
-"""Count video lookup, start and completion markers in a local loader log."""
+"""Count loader markers or audit a single explicit playback event stream."""
 
 import argparse
 import json
@@ -80,18 +80,134 @@ def summarize(lines):
     return result
 
 
+def _unique_fields(pairs):
+    fields = dict(pairs)
+    if len(fields) != len(pairs):
+        raise ValueError("duplicate event field")
+    return fields
+
+
+def _nonnegative_int(value):
+    if type(value) is not int or value < 0:
+        raise ValueError("expected a nonnegative integer")
+    return value
+
+
+def summarize_events(lines):
+    """Audit one explicitly recorded attempt. Never infer playback from a loader log."""
+    run = start = terminal = ended = plan = last_pts = None
+    last_ms = -1
+    returned = False
+    advances = 0
+    seen = set()
+    issues = {}
+    captions = {"observed": 0, "missing": None, "early": 0, "late": 0, "max_abs_ms": None}
+
+    def flag(key, count=1):
+        issues[key] = issues.get(key, 0) + count
+
+    for line in lines:
+        row = json.loads(line, object_pairs_hook=_unique_fields)
+        if not isinstance(row, dict):
+            raise ValueError("expected an event object")
+        attempt = _nonnegative_int(row.get("run"))
+        ms = _nonnegative_int(row.get("ms"))
+        if (run is not None and run != attempt) or ms < last_ms:
+            raise ValueError("mixed attempts or clock regression")
+        run, last_ms = attempt, ms
+        kind = row.get("event")
+        if kind in ("trigger", "file", "notice"):
+            continue
+        if kind == "start":
+            if start is not None:
+                flag("duplicate_start")
+                continue
+            start = ms
+            plan = row.get("captions_ms")
+            if plan is not None:
+                if not isinstance(plan, list):
+                    raise ValueError("invalid caption plan")
+                for due in plan:
+                    _nonnegative_int(due)
+            continue
+        if kind not in ("frame", "caption", "complete", "skip", "return"):
+            raise ValueError("unrecognized event")
+        if start is None:
+            flag("before_start")
+        elif kind in ("complete", "skip"):
+            if terminal is None:
+                terminal, ended = kind, ms
+            else:
+                flag("duplicate_terminal" if terminal == kind else "conflicting_terminal")
+        elif kind == "return":
+            if terminal is None:
+                flag("early_return")
+            elif returned:
+                flag("duplicate_return")
+            else:
+                returned = True
+        elif terminal is not None:
+            flag("after_terminal")
+        elif kind == "frame":
+            pts = _nonnegative_int(row.get("pts_ms"))
+            if last_pts is None or pts > last_pts:
+                last_pts = pts
+                advances += 1
+            elif pts < last_pts:
+                flag("frame_regression")
+        elif kind == "caption":
+            cue = _nonnegative_int(row.get("cue"))
+            if plan is None or cue >= len(plan):
+                flag("unknown_caption")
+            elif cue in seen:
+                flag("duplicate_caption")
+            else:
+                seen.add(cue)
+                drift = ms - start - plan[cue]
+                captions["early"] += int(drift < 0)
+                captions["late"] += int(drift > 0)
+                captions["max_abs_ms"] = max(captions["max_abs_ms"] or 0, abs(drift))
+
+    # A skip can happen before the first frame. Only earlier captions were due.
+    if terminal == "complete" and advances < 2:
+        flag("no_frame_progress")
+    captions["observed"] = len(seen)
+    if plan is not None and terminal is not None:
+        missing = sum(i not in seen and (terminal == "complete" or due < ended - start)
+                      for i, due in enumerate(plan))
+        captions["missing"] = missing
+        if missing:
+            flag("missing_caption", missing)
+    sequence = "consistent" if returned else "incomplete"
+    return {
+        "sequence": "inconsistent" if issues else sequence,
+        "started": start is not None,
+        "terminal": terminal,
+        "returned": returned,
+        "advancing_samples": advances,
+        "captions": captions,
+        "issues": issues,
+        "video_presentation": "unverified",
+    }
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("log", help="local drloader log to read")
+    parser.add_argument("--events", action="store_true", help="audit one normalized JSONL attempt")
+    parser.add_argument("log", help="local loader log or event file to read")
     args = parser.parse_args()
     try:
         with open(args.log, "rb") as lines:
-            report = summarize(lines)
+            report = summarize_events(lines) if args.events else summarize(lines)
+    except (ValueError, RecursionError):
+        print("Invalid event record, attempt ID or clock.", file=sys.stderr)
+        return 2
     except OSError:
-        print("Unable to read the loader log.", file=sys.stderr)
+        print("Unable to read the event file." if args.events else "Unable to read the loader log.",
+              file=sys.stderr)
         return 1
     print(json.dumps(report, indent=2))
-    return 0
+    return int(args.events and report["sequence"] != "consistent")
 
 
 if __name__ == "__main__":
