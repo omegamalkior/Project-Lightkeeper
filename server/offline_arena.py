@@ -15,6 +15,12 @@ class OfflineSeat:
         self.name = name
         self._joined = False
         self._reply = None
+        self._combat = None
+
+    def bind_combat(self, combat):
+        if combat.match is not self.arena or not self._joined or self._combat is not None:
+            raise ValueError("expected this seat's active combat host")
+        self._combat = combat
 
     def log(self, message):
         pass
@@ -40,7 +46,14 @@ class OfflineSeat:
         if self._joined and eid == self.name.encode():
             self._reply = mpack.pack(self.arena.snapshot())
 
+    def cs_Trial__Results(self, eid):
+        if self._joined and eid == self.name.encode() and self._combat is not None:
+            final = self._combat.result()
+            if final is not None:
+                self._reply = mpack.pack(final)
+
     def cs_Trial__Leave(self, eid):
         if self._joined and eid == self.name.encode() and self.arena.leave(self.name):
             self._joined = False
+            self._combat = None
             self._reply = mpack.pack({"left": True})

@@ -20,3 +20,30 @@ The host calls start on a full lobby, advances a monotonic clock in integer tick
 Twelve synthetic seats call Join, Read and Leave through GateSession.on_game_entity_method. The adapter returns snapshots through the existing MessagePack implementation. The host supplies scripted defeats. All seats observe the same final score and individual totals. The test checks duplicate admission, return timing, no late scoring and cleanup.
 
 The six-per-side fixture uses a target of 100, 600 ticks, two ticks to return and one credit per defeat. These are configurable test inputs. This is an in-process tool. The normal server has no registration for the synthetic Trial methods. It cannot receive game client requests, choose maps, simulate opponents, determine valid combat hits or drive a results screen. Connecting a real client would need a separately verified client interface, a host clock, validated combat events and a delivery path for each participant's state.
+
+## Combat and final results
+
+After admission and start, create one CombatBridge with the match and a distinct actor per player. Each actor exposes hp, shield and hurt(amount). Bind each OfflineSeat to the same bridge with bind_combat. Have the host call bridge.advance before each group of hits and bridge.hit once per accepted damage event. Use unique event IDs across the entire match. From that point on, let the bridge own all health, clock and credit changes. Applying the same damage separately would count it twice.
+
+The bridge ignores friendly hits, duplicates and defeated participants. It only credits a transition to zero health. Returns restore initial health and shield. The synthetic Results request yields a detached snapshot after completion until that seat leaves. The host retains a copy for diagnostics after all exits.
+
+The default suite uses an independent dummy actor. For an optional cross-check, use Python 3.14 from the repository root with a separate trusted checkout of the fork's feature/in-game-patrol branch at 38e73fc. Substitute its server directory in the following snippet. The test uses a disposable database path and imports only the actor implementation from that checkout.
+
+```python
+import os, sys, tempfile
+from pathlib import Path
+
+sys.path.insert(0, str(Path("server/tests").resolve()))
+from test_arena_combat import full_match
+sys.path.append("/path/to/patrol-checkout/server")
+from patrol import Actor
+
+with tempfile.TemporaryDirectory() as tmp:
+    os.environ["DRGATE_DB"] = str(Path(tmp) / "unused.json")
+    views, host = full_match(lambda: Actor((0, 0, 0)))
+    assert views == [host.result()] * 12
+    assert host.result()["score"] == {"Red": 100, "Blue": 99}
+    assert host.match.phase == "closed"
+```
+
+This checks the damage calculation with scripted hits. The patrol's enemy contacts cannot establish the identities of two opposing players. There is no binding here from a weapon input to a player target or from a results snapshot to a native UI.
