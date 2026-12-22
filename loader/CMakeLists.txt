@@ -31,6 +31,7 @@ add_executable(drloader
   src/shim_android.c
   src/shim_net.c
   src/window.c
+  src/haven.c
   src/vulkan.c
   src/debugger.c
   src/jni.c

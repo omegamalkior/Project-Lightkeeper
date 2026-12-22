@@ -4,6 +4,10 @@
 #include <windows.h>
 #include <windowsx.h>
 
+void haven_open(HWND owner);
+void haven_tick(HWND owner);
+bool haven_key(bool first_down);
+
 void input_touch(int action, float x, float y);
 void input_scroll(float x, float y, float vscroll);
 void input_key(int keycode, bool down, int repeat);
@@ -17,6 +21,9 @@ static int g_req_w = 1280, g_req_h = 720;
 
 static LRESULT CALLBACK wndproc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
     switch (msg) {
+    case WM_TIMER:
+        if (wp == 817) { haven_tick(h); return 0; }
+        break;
     case WM_SIZE:
         if (wp == SIZE_MINIMIZED || !LOWORD(lp) || !HIWORD(lp)) return 0;  // keep the last real size
         InterlockedExchange(&g_cw, LOWORD(lp));
@@ -52,6 +59,7 @@ static LRESULT CALLBACK wndproc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
     case WM_KEYDOWN: case WM_SYSKEYDOWN:
     case WM_KEYUP: case WM_SYSKEYUP: {
         bool down = msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN;
+        if (wp == VK_F8 && haven_key(down && !(lp & (1 << 30)))) return 0;
         if (wp == VK_F4 && (GetKeyState(VK_MENU) & 0x8000)) break;  // keep Alt+F4
         input_key(input_keycode_from_vk((unsigned)wp), down, down && (lp & (1 << 30)) ? 1 : 0);
         return 0;
@@ -78,6 +86,7 @@ static DWORD WINAPI window_thread(void *p) {
     g_hwnd = CreateWindowExW(0, wc.lpszClassName, L"Destiny Rising (drloader)", style, CW_USEDEFAULT, CW_USEDEFAULT,
                              r.right - r.left, r.bottom - r.top, NULL, NULL, wc.hInstance, NULL);
     if (g_hwnd) {
+        haven_open(g_hwnd);
         RECT c;
         GetClientRect(g_hwnd, &c);
         g_cw = c.right; g_ch = c.bottom;

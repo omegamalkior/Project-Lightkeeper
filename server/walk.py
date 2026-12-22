@@ -1,77 +1,107 @@
-"""Optional local server mode. Only map positions can advance the trial. -AA"""
+"""Opt-in, single-player Haven dialogue. The server owns every checkpoint. -AA"""
 import math
 import os
 from pathlib import Path
+import secrets
 import time
 
 from mission import load_archive, session_class
 
 
 def prepare(server_dir):
-    # This mode uses an isolated test account database, even in a checkout with other saves.
-    if os.getenv("DRGATE_SPACENO","100101") != "100101":
-        raise ValueError("The Haven trial requires the normal Tower map.")
-    if os.getenv("DRGATE_AVATAR","1") != "1" or os.getenv("DRGATE_AVATAR_CLASS","PlayerAvatar") != "PlayerAvatar":
-        raise ValueError("Use the default player entity for this trial.")
-    if os.getenv("DRGATE_RELIQUARY","108") != "108" or os.getenv("DRGATE_TELEPORT","OnTeleportIn") != "OnTeleportIn":
-        raise ValueError("Use the standard starting character and map entry for this trial.")
-    folder = Path(server_dir).resolve().parent / "runtime" / "haven-trial"
+    for key, expected in (("SPACENO", "100101"), ("AVATAR", "1"), ("AVATAR_CLASS", "PlayerAvatar"),
+                          ("RELIQUARY", "108"), ("TELEPORT", "OnTeleportIn")):
+        if os.getenv("DRGATE_" + key, expected) != expected:
+            raise ValueError("Use the default Haven map and player settings.")
+    folder = Path(server_dir).resolve().parent / "runtime" / "haven-dialogue"
     folder.mkdir(parents=True, exist_ok=True)
-    os.environ["DRGATE_DB"] = str(folder / "trial-avatars.json")
+    os.environ["DRGATE_DB"] = str(folder / "avatars.json")
 
 
 def install(gate, archive):
-    """Install before the server creates its first player."""
     mission = load_archive(archive)
+    folder = Path(gate.DB.path).parent
+    display, action = folder / "panel.txt", folder / "advance.txt"
+    display.unlink(missing_ok=True)
+    action.unlink(missing_ok=True)
+    active = None
 
-    class WalkingSession(session_class(gate, mission)):
-        # Short dwell times stand in for unverified original interaction callbacks.
-        entered = None
-        warned = False
-
+    class DialogueSession(session_class(gate, mission)):
         def avatar_login(self, roleid):
-            self.entered = None
-            self.warned = False
+            nonlocal active
             super().avatar_login(roleid)
-            self.hint()
+            active = self
+            self.token = None
+            self.last_panel = None
+            self.last_write = 0
+            self.panel_tick()
 
-        def hint(self):
-            n = self.progress().get("step", 0)
-            if n == len(mission.steps):
-                self.log("Haven trial complete. Companion unlocked. Selection applies at login.")
-            else:
-                self.log(f"Haven trial {n+1}/5: {mission.steps[n]}  {mission.points[n].xyz}")
-
-        def on_game_update_pos_info(self, fields):
-            if self.role is None or fields.get(1) != [self.avatar_id]:
-                return
-            self.position = None
-            super().on_game_update_pos_info(fields)
+        def prompt(self):
+            state = self.progress()
+            step, line = state.get("step", 0), state.get("line", 0)
+            if step == len(mission.steps):
+                selected = mission.name if state["equipped"] else "starting character"
+                return ("equip", state["equipped"]), (
+                    f"{mission.title}  |  Complete\n{mission.name} unlocked  |  Next login: {selected}"
+                    "\nF8  Switch next login character")
+            marker = mission.points[step]
+            header = f"{step+1}/{len(mission.steps)}   {mission.steps[step]}"
             if self.position is None:
-                self.entered = None
-                if not self.warned:
-                    self.log("Haven trial needs absolute XYZ positions. Waiting for a supported update.")
-                    self.warned = True
-                return
-            n = self.progress().get("step", 0)
-            if n >= len(mission.steps):
-                return
-            marker = mission.points[n]
-            # Avoid accidental progress where two radar circles overlap in the hall.
-            radius = min(marker.radius, 1.65) if n in (1, 2) else marker.radius
-            if math.dist(self.position, marker.xyz) > radius:
-                self.entered = None
+                return None, header + "\nMove in Haven to locate the objective."
+            distance = math.dist(self.position, marker.xyz)
+            radius = min(marker.radius, 1.65) if step in (1, 2) else marker.radius
+            if distance > radius:
+                delta = tuple(b-a for a, b in zip(self.position, marker.xyz))
+                return None, (f"{header}\n{marker.name}  |  {distance:.1f} away"
+                              f"  |  X {delta[0]:+.1f}   Y {delta[1]:+.1f}   Z {delta[2]:+.1f}")
+            scene = mission.conversations[step]
+            if line:
+                actor, speech = scene[line-1]
+                header += f"\n{actor}  |  {speech}"
+            if line < len(scene):
+                verb = "Next" if line else "Listen" if step == 1 else "Talk"
+            elif step == len(mission.steps)-1:
+                verb = f"Recruit {mission.name}"
+            else:
+                verb = "Continue"
+            return (step, line), f"{header}\nF8  {verb}"
+
+        def panel_tick(self):
+            if self is not active or time.monotonic() - self.last_seen > 10:
                 return
             now = time.monotonic()
-            if self.entered is None or self.entered[0] != n or now-self.entered[2] > 4.0:
-                self.entered = (n, now, now)
-                return
-            self.entered = (n, self.entered[1], now)
-            if now-self.entered[1] >= (1,3,2,2,3)[n] and self.interact(n):
-                self.entered = None
-                self.hint()
+            try:
+                expected, _ = self.prompt()
+                if action.exists():
+                    with action.open("rb") as f:
+                        ticket = f.read(33)
+                    action.unlink()
+                    if (self.token and expected is not None and self.key == expected
+                            and ticket == self.token):
+                        self.token = None
+                        if expected[0] == "equip":
+                            self.equip(not expected[1])
+                        else:
+                            self.interact(expected[0])
+                key, text = self.prompt()
+                if text == self.last_panel and self.token and now - self.last_write < 1:
+                    return
+                if key != getattr(self, "key", None) or not self.token:
+                    self.token = secrets.token_hex(16).encode("ascii")
+                self.key = key
+                tmp = display.with_suffix(".tmp")
+                tmp.write_bytes(self.token + b"\n" + text.encode("utf-8"))
+                tmp.replace(display)
+                self.last_panel, self.last_write = text, now
+            except (OSError, ValueError) as error:
+                self.token = None
+                if not getattr(self, "reported", False):
+                    self.log(f"Haven panel or checkpoint unavailable: {type(error).__name__}")
+                    self.reported = True
 
-        on_update_pos_info = on_game_update_pos_info
+        def keepalive(self):
+            super().keepalive()
+            self.panel_tick()
 
-    gate.GateSession = WalkingSession
+    gate.GateSession = DialogueSession
     return mission

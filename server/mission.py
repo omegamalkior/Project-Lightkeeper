@@ -156,7 +156,7 @@ def session_class(gate, mission):
                 raise ValueError("Invalid conversation checkpoint. The save was left alone.")
             if done != (record.get("unlocked") == mission.reward) or (
                     done and (type(record.get("equipped")) is not bool or
-                              record.get("target", mission.target) != mission.target)) or (
+                              record.get("target") != mission.target)) or (
                     not done and any(k in record for k in ("unlocked", "equipped", "target"))):
                 raise ValueError("Inconsistent reward record. The save was left alone.")
             if step or line:
@@ -203,7 +203,7 @@ def session_class(gate, mission):
                 gate.DB.data = previous
                 raise
 
-        def interact(self, step, *, read_line=False):
+        def interact(self, step):
             record = self.progress()
             if type(step) is not int or not 0 <= step < len(mission.steps) or step != record.get("step", 0):
                 return False
@@ -211,7 +211,7 @@ def session_class(gate, mission):
             if self.position is None or math.dist(self.position, target.xyz) > target.radius:
                 return False
             record.update(position=list(self.position))
-            if read_line and record.get("line", 0) < len(mission.conversations[step]):
+            if record.get("line", 0) < len(mission.conversations[step]):
                 record["line"] = record.get("line", 0)+1
                 self._commit(record)
                 return True
