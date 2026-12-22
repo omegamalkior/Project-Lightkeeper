@@ -73,3 +73,12 @@ class CombatBridge:
     def result(self):
         """A detached final scoreboard, still available after the last departure."""
         return deepcopy(self._result)
+
+    def standing(self, name):
+        """Participant perspective. Do not choose a tie policy for an unresolved clock."""
+        if self._result is None or name not in self._result["players"]:
+            return None
+        team = self._result["players"][name]["team"]
+        winner = self._result["winner"]
+        outcome = "unresolved" if winner is None else ("win" if team == winner else "loss")
+        return {"team": team, "outcome": outcome, "score": self._result["score"].copy()}

@@ -47,3 +47,23 @@ with tempfile.TemporaryDirectory() as tmp:
 ```
 
 This checks the damage calculation with scripted hits. The patrol's enemy contacts cannot establish the identities of two opposing players. There is no binding here from a weapon input to a player target or from a results snapshot to a native UI.
+
+## Checking contacts against the roster
+
+ContactRouter uses the optional patrol module's contact validator with a roster of positioned actors. Its caller must supply the shooter slot, an already authorized shot and the host's damage amount. It accepts a single matching opposing actor at the reported contact. Ambiguous overlaps, friendly targets, replayed shots and invalid geometry must leave health unchanged. This is a geometry check only. It does not validate line of sight, ammunition, firing cadence, world positions or a live client method.
+
+CombatBridge.standing returns the final outcome from one participant's perspective. A tied clock stays unresolved. The client graph's per-player outcome branches select end music. That observation does not identify the results screen's entry point or establish a client message format.
+
+To include the optional geometry tests, run this with Python 3.14 from the repository root after substituting a trusted patrol checkout's server directory. The standalone suite skips the geometry cases when the patrol module is absent.
+
+```python
+from pathlib import Path
+import sys, unittest
+
+sys.path.insert(0, str(Path("server").resolve()))
+sys.path.insert(1, "/path/to/patrol-checkout/server")
+suite = unittest.defaultTestLoader.discover("server/tests")
+result = unittest.TextTestRunner().run(suite)
+if result.skipped or not result.wasSuccessful():
+    raise SystemExit(1)
+```
