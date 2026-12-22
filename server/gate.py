@@ -483,7 +483,9 @@ class GateSession:
         # a str in the character list (LoginManager.OnAvatarDataPushed: strRoleid = v["roleid"]);
         # ten digits (Account._IsTenDigitNumber).
         roleid = random.randrange(10 ** 9, 10 ** 10)
-        avatar = dict(param, roleid=str(roleid), name=name, prefabID=prefab_id, login_step=LOGIN_STEP_DONE,
+        # Opt in until the client-side completion messages are verified.
+        step = LOGIN_STEP_M1 if os.getenv("DRGATE_TUTORIAL") == "1" else LOGIN_STEP_DONE
+        avatar = dict(param, roleid=str(roleid), name=name, prefabID=prefab_id, login_step=step,
                       tutorial_complete=False, first_game=True, createTime=int(time.time()))
         DB.add_avatar(avatar)
         self.entity_call("OnCreateAvatarResult", 0, roleid)
@@ -497,8 +499,13 @@ class GateSession:
 
     def avatar_login(self, roleid):
         """Experimental: create the player's entity (PlayerAvatar). DRGATE_AVATAR=0 turns it off."""
+        avatar = DB.avatars().get(str(roleid), {})
+        # OnUnDoneAvatarLogin consumes the role list. A normal world teleport
+        # here would race that flow. Never advance just because login retried.
+        if avatar.get("login_step") in NEXT_STEP and os.getenv("DRGATE_SKIP_INTRO") != "1":
+            self.send_tutorial_step(roleid, avatar)
+            return
         if os.environ.get("DRGATE_AVATAR", "1") == "1":
-            avatar = DB.avatars().get(str(roleid), {})
             props = {"charid": avatar.get("prefabID", ""), "name": avatar.get("name", ""),
                      "uid": int(roleid), "aid": 1,
                      "bodyType": avatar.get("bodyType", 0), "voice": avatar.get("voice", 0),
@@ -514,6 +521,20 @@ class GateSession:
                 # pitchAngle, exData, checkSpace) loads a map on the client.
                 self.entity_call(os.environ.get("DRGATE_TELEPORT", "OnTeleportIn"), spaceno, base64.b64encode(object_id()).decode(), SPAWN, 0.0, 0.0, {},
                                  eid=self.avatar_id)
+
+    def send_tutorial_step(self, roleid, avatar):
+        # Re-sending the list for every login request can cause a request loop.
+        marker = (str(roleid), avatar["login_step"])
+        if getattr(self, "_tutorial_sent", None) != marker:
+            self.entity_call("GameDBAvatarsRet", DB.avatars(), "local")
+            self._tutorial_sent = marker
+
+    def tutorial_stage_confirmed(self, roleid, stage):
+        """Server-side hook for a verified objective or role-screen completion."""
+        if not DB.complete_tutorial_stage(roleid, stage):
+            return False
+        self.avatar_login(roleid)
+        return True
 
     # ---- server-side PlayerAvatar ----
     def cs_System__ClientPing(self, eid, ts, *rest):
@@ -644,7 +665,10 @@ class GateSession:
         # aid is an int (AccountManager.OnServerLogin stores it with SetPropInt); a str fails the
         # client's native argument conversion (ConvertError ... [OnLogin]).
         self.entity_call("OnLogin", "local", "local", 1)
-        self.entity_call("GameDBAvatarsRet", DB.avatars(), "local")
+        roles = DB.avatars()
+        if os.getenv("DRGATE_SKIP_INTRO") == "1":
+            roles = {key: dict(role, login_step=LOGIN_STEP_DONE) for key, role in roles.items()}
+        self.entity_call("GameDBAvatarsRet", roles, "local")
 
 
 _oid_counter = random.randrange(1 << 24)
@@ -710,9 +734,13 @@ def prop_item(v, top=True):
 # ground of space 100101.
 SPAWN = [float(v) for v in os.environ.get("DRGATE_SPAWN", "-31,6,110").split(",")]
 
-# UConst.AvatarLoginStep: M1 10, M2 20, M2Done 29 (opens the role screen), Done 30. The tutorial
-# steps are not emulated: characters start as Done.
+# UConst.AvatarLoginStep. These are coarse account stages, not mission objectives.
+LOGIN_STEP_M1 = 10
+LOGIN_STEP_M2 = 20
+LOGIN_STEP_ROLE = 29
 LOGIN_STEP_DONE = 30
+NEXT_STEP = {LOGIN_STEP_M1: LOGIN_STEP_M2, LOGIN_STEP_M2: LOGIN_STEP_ROLE,
+             LOGIN_STEP_ROLE: LOGIN_STEP_DONE}
 
 
 class GateDb:
@@ -721,7 +749,8 @@ class GateDb:
         self.path = path
         self.data = {"avatars": {}}
         if os.path.exists(path):
-            self.data = json.load(open(path, encoding="utf-8"))
+            with open(path, encoding="utf-8") as f:
+                self.data = json.load(f)
 
     def save(self):
         tmp = self.path + ".tmp"
@@ -736,9 +765,30 @@ class GateDb:
                                       "lastOnline": int(time.time())})
             a.setdefault("region", 0)
             # LoginManager.OnUnDoneAvatarLogin: 0 is not a step ("UnKnown AvatarLoginStep")
-            if not a.get("login_step"):
+            # Preserve explicit Done on legacy characters, even when older
+            # builds also wrote first_game=True. Never reset a returning player.
+            if a.get("tutorial_complete") is True:
                 a["login_step"] = LOGIN_STEP_DONE
+            elif not a.get("login_step"):
+                a["login_step"] = LOGIN_STEP_M1 if a.get("first_game") else LOGIN_STEP_DONE
         return self.data["avatars"]
+
+    def complete_tutorial_stage(self, roleid, stage):
+        """Commit a confirmed stage once. Never infer completion from a login."""
+        roles = self.avatars()
+        key = str(roleid)
+        old = roles.get(key)
+        if old is None or stage not in NEXT_STEP or old["login_step"] != stage:
+            return False
+        step = NEXT_STEP[stage]
+        done = step == LOGIN_STEP_DONE
+        roles[key] = dict(old, login_step=step, first_game=not done, tutorial_complete=done)
+        try:
+            self.save()
+        except Exception:
+            roles[key] = old
+            raise
+        return True
 
     def add_avatar(self, avatar):
         self.data["avatars"][avatar["roleid"]] = avatar

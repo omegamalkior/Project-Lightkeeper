@@ -369,7 +369,19 @@ With `run.ps1 --run-seconds 90 --capture-frame 4500` the engine draws the full l
       audio components).
     - **Login step**: `LoginManager.OnUnDoneAvatarLogin` reads the list's `login_step`
       (`UConst.AvatarLoginStep`: M1 10, M2 20, M2Done 29 = role screen, Done 30); 0 is logged as
-      unknown. The emulator stores characters as Done (the tutorial steps are not emulated).
+      unknown. Normal creation still uses Done while tutorial playback is unverified.
+      Set `DRGATE_TUTORIAL=1` before creating a disposable character to test M1.
+      Pending roles advertise the saved stage via the role list and suppress the normal
+      world teleport. Existing Done characters keep their progress. For recovery,
+      `DRGATE_SKIP_INTRO=1` temporarily advertises Done without overwriting the checkpoint.
+
+      The server hook `GateSession.tutorial_stage_confirmed(roleid, stage)` accepts
+      the current stage once, saves the next stage before dispatch and enters the world
+      after the role screen. No verified client completion event is wired yet. Expect
+      the experimental route to stall if the client does not start the lesson.
+      Do not treat login, movement or teleport acknowledgements as objective completion.
+      Resume is stage-level only. Run `python -I -B server/test_tutorial.py` on Python 3.14
+      to exercise synthetic creation, retries, interrupted writes and reloads offline.
     - **Entering a map** (`DRGATE_SPACENO`, default 100101, the Tower; 0 = stay at the
       character list): the server calls `PlayerAvatar.OnTeleportIn(spaceno, spaceid, position,
       direction, pitchAngle, exData)`; `spaceid` must be an entity id (base64 ObjectId),
