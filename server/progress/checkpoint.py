@@ -5,7 +5,7 @@ import math
 from .store import check
 
 
-def _validate(definition, record):
+def validate_checkpoint(definition, record):
     """The producer supplies its own mission definition. It is never serialized."""
     count = len(definition.steps)
     check(count > 0 and len(definition.points) == len(definition.conversations) == count,
@@ -51,16 +51,17 @@ def save_checkpoint(profile, role, definition, record, credit, *, imported_claim
         # Early trial completions lacked the target. Still require the final
         # objective, location, reward and flag to match the selected definition.
         saved.setdefault("target", definition.target)
-    done = _validate(definition, saved)
+    done = validate_checkpoint(definition, saved)
     check(imported_claim is None or done, "Only a completion can import a claim")
 
     def write(draft):
         missions = draft.system("missions")
         old = missions.get(key)
         if old is not None:
-            _validate(definition, old)
             if imported_claim is not None:
-                check(old == saved, "An import cannot replace existing progress")
+                check(old == saved or old == record, "An import cannot replace existing progress")
+            else:
+                validate_checkpoint(definition, old)
         if imported_claim is None:
             step = old["step"] if old else 0
             delta = saved["step"] - step

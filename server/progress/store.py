@@ -62,17 +62,26 @@ def validate(data, validate_role):
         validate_role(state)
 
 
-def decode(raw, validate_role):
-    if raw is None:
-        return {"format": FORMAT, "version": VERSION, "revision": 0, "roles": {}, "settings": {}}
+def parse(raw):
     try:
-        state = json.loads(raw, object_pairs_hook=_object)
-        validate(state, validate_role)
-        return state
+        return json.loads(raw, object_pairs_hook=_object)
     except InvalidSave:
         raise
     except (ValueError, RecursionError) as error:
         raise InvalidSave("Unreadable progress. Keep the file and inspect the previous generation.") from error
+
+
+def decode(raw, validate_role):
+    if raw is None:
+        return {"format": FORMAT, "version": VERSION, "revision": 0, "roles": {}, "settings": {}}
+    state = parse(raw)
+    validate(state, validate_role)
+    return state
+
+
+def sidecar(path, suffix):
+    # Custom character files can have different extensions in the same directory.
+    return path.with_suffix(suffix) if path.name == FILENAME else Path(str(path) + suffix)
 
 
 def read(path):
@@ -81,7 +90,7 @@ def read(path):
     except FileNotFoundError:
         # Never silently start over after an interrupted first save or a missing primary.
         prefix = path.name + ".pending-"
-        if (path.with_suffix(".previous").exists() or path.with_suffix(".json.tmp").exists()
+        if (sidecar(path, ".previous").exists() or Path(str(path) + ".tmp").exists()
                 or (path.parent.is_dir() and any(p.name.startswith(prefix) for p in path.parent.iterdir()))):
             raise InvalidSave("Missing progress file. Inspect previous and pending files first.")
         return None
@@ -92,7 +101,7 @@ def exclusive(path):
     # The OS releases the lock if this process exits. Keep the sidecar in place
     # so concurrent writers cannot accidentally lock two different files.
     path.parent.mkdir(parents=True, exist_ok=True)
-    with path.with_suffix(".lock").open("a+b") as lock:
+    with sidecar(path, ".lock").open("a+b") as lock:
         try:
             if os.name == "nt":
                 import msvcrt
@@ -119,42 +128,43 @@ def _replace(path, payload):
         raise
 
 
-def commit(path, snapshot, draft, validate_role):
+def commit(path, snapshot, draft, load, encode):
     """Validate, compare and replace. Return only after the primary has changed."""
-    validate(draft, validate_role)
-    previous = decode(snapshot, validate_role)
+    try:
+        _json_value(draft)
+    except RecursionError as error:
+        raise InvalidSave("Cyclic or excessively deep progress data") from error
+    previous = load(snapshot)
     # Compare JSON, since Python considers True and 1 equal. A repeat save
     # should leave both the revision and the previous generation untouched.
     same = json.dumps(draft, sort_keys=True) == json.dumps(previous, sort_keys=True)
     # The serial number also detects an intervening save followed by a change back.
     if not same:
         draft["revision"] = previous["revision"] + 1
-        raw = json.dumps(draft, indent=1, allow_nan=False).encode("utf-8")
+        raw = json.dumps(encode(draft), indent=1, allow_nan=False).encode("utf-8")
         # Materialize the exact reload result before replacing anything. A
         # deepcopy would preserve aliases between sections sharing a default.
-        published = decode(raw, validate_role)
+        published = load(raw)
     with exclusive(path):
         if read(path) != snapshot:
             raise Conflict("Progress changed on disk. Reopen and retry the action.")
         if same:
             return snapshot, previous
         if snapshot is not None:
-            _replace(path.with_suffix(".previous"), snapshot)
+            _replace(sidecar(path, ".previous"), snapshot)
         _replace(path, raw)
     return raw, published
 
 
-def recover_to(source, destination, validate_role):
+def recover_file(path, out, load):
     """Copy one known-good generation to a new profile without repairing in place."""
-    path = Path(source).resolve() / FILENAME
-    out = Path(destination).resolve() / FILENAME
-    if path == out:
+    if path == out or out in (sidecar(path, ".previous"), sidecar(path, ".lock")):
         raise FileExistsError("Choose a new directory for recovered progress")
     if not path.parent.is_dir():
         raise FileNotFoundError("No progress directory to recover")
     with exclusive(path):
-        raw = path.with_suffix(".previous").read_bytes()
-        decode(raw, validate_role)
+        raw = sidecar(path, ".previous").read_bytes()
+        load(raw)
     with exclusive(out):
         if read(out) is not None:
             raise FileExistsError("Recovery destination already has progress")

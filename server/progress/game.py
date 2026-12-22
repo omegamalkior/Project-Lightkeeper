@@ -1,0 +1,348 @@
+"""Bind the shared progress API to the gate's existing character file."""
+import copy
+import json
+import os
+from pathlib import Path
+
+from . import Changes, Profile, _id, _validate_role, store
+from .checkpoint import save_checkpoint, validate_checkpoint
+from .store import check
+from .world import position
+
+
+METADATA = "lightkeeper_progress"
+# Keep the original locations used by existing offline handlers. Each field
+# has exactly one physical copy and shares the same file replacement.
+SECTIONS = {"avatar": "avatars", "missions": "local_missions",
+            "team": "team_progress", "equipment": "equipment_v1"}
+
+
+def _role():
+    return {"systems": {}, "characters": {}, "receipts": {}}
+
+
+def _positive(value):
+    return type(value) is int and 0 < value <= 0x7fffffff
+
+
+def _validate_game(game):
+    check(type(game) is dict and type(game.get("avatars")) is dict, "Invalid character database")
+    avatars = game["avatars"]
+    for key, avatar in avatars.items():
+        check(type(avatar) is dict and avatar.get("roleid") == key and key.strip(),
+              "Mismatched character ID")
+        check(type(avatar.get("pub_info", {})) is dict, "Invalid public character information")
+    for section in ("local_missions", "team_progress", "equipment_v1"):
+        entries = game.get(section, {})
+        check(type(entries) is dict, "Invalid saved section")
+        for role, entry in entries.items():
+            check(role in avatars and type(entry) is dict, "Unowned or invalid saved section")
+    for records in game.get("local_missions", {}).values():
+        check(all(type(record) is dict for record in records.values()), "Invalid mission record")
+    for state in game.get("equipment_v1", {}).values():
+        weapons, slots = state.get("weapons"), state.get("primary")
+        check(type(weapons) is dict and type(slots) is dict, "Invalid equipment record")
+        check(all(key.strip() and _positive(value) for key, value in weapons.items()),
+              "Invalid weapon definition")
+        check(all(type(key) is str and key in weapons for key in slots.values()),
+              "Equipped weapon is missing from the bag")
+    for role, team in game.get("team_progress", {}).items():
+        rate, xp, receipts = team.get("xp_per_level"), team.get("xp"), team.get("receipts")
+        check(_positive(rate) and type(xp) is int and 0 <= xp < rate, "Invalid saved XP")
+        check(type(receipts) is dict and all(k.strip() and _positive(v) for k, v in receipts.items()),
+              "Invalid XP receipt")
+        check(_positive(avatars[role].get("pub_info", {}).get("teamLevel")), "Invalid team level")
+
+
+def _validate_play(role):
+    world = role["systems"].get("world", {})
+    positions = world.get("positions", {})
+    check(type(positions) is dict, "Invalid map checkpoints")
+    for key, xyz in positions.items():
+        check(key.isascii() and key.isdecimal() and _positive(int(key)), "Invalid map ID")
+        try:
+            position(xyz)
+        except ValueError as error:
+            raise store.InvalidSave("Invalid map checkpoint") from error
+    if "space" in world:
+        check(_positive(world["space"]) and str(world["space"]) in positions,
+              "Active map has no checkpoint")
+    play = role["systems"].get("play", {})
+    if "character" in play:
+        check(_positive(play["character"]), "Invalid selected character")
+    for slot in role["characters"].values():
+        if "vitals" in slot:
+            values = slot["vitals"]
+            check(type(values) is dict and set(values) == {"hp", "maxhp", "shield", "maxshield"}
+                  and all(type(v) in (int, float) and 0 <= v <= 3.4028234663852886e38
+                          for v in values.values())
+                  and 0 < values["hp"] <= values["maxhp"]
+                  and values["shield"] <= values["maxshield"] and values["maxshield"] > 0,
+                  "Invalid saved health and shield")
+
+
+class _GameChanges(Changes):
+    def __init__(self, data, key):
+        super().__init__(data["settings"], data["roles"][key])
+        self._game = data["_game"]
+        self._key = key
+
+    def system(self, name):
+        if name in SECTIONS:
+            return self._game.setdefault(SECTIONS[name], {}).setdefault(self._key, {})
+        return super().system(name)
+
+
+class GameProfile(Profile):
+    """A single file serves the public Profile API and legacy gameplay handlers."""
+
+    def __init__(self, path):
+        self._open(Path(path).resolve())
+
+    def _publish(self, raw, updated):
+        # Older gate handlers retain the roster and individual avatars between
+        # actions. Refresh those handles from the validated, reloaded values,
+        # never from a draft that a callback can still modify.
+        roster = self._data["_game"].get("avatars")
+        incoming = updated["_game"]["avatars"]
+        if type(roster) is dict:
+            for key, saved in incoming.items():
+                handle = roster.get(key)
+                if type(handle) is dict and handle.get("roleid") == key:
+                    handle.clear()
+                    handle.update(saved)
+                    incoming[key] = handle
+            roster.clear()
+            roster.update(incoming)
+            updated["_game"]["avatars"] = roster
+        super()._publish(raw, updated)
+
+    def refresh(self):
+        """Reopen a newer complete snapshot at a login boundary, never mid-edit."""
+        with self._lock:
+            if self._editing:
+                raise store.Conflict("Cannot reload while editing")
+            raw = store.read(self.path)
+            if raw == self._snapshot:
+                return False
+            check(raw is not None, "Previously saved character file is missing")
+            initial = self._decode(self._snapshot)
+            if json.dumps(self._data, sort_keys=True) != json.dumps(initial, sort_keys=True):
+                raise store.Conflict("Unsaved edits cannot be replaced during login")
+            updated = self._decode(raw)
+            self._publish(raw, updated)
+            return True
+
+    @staticmethod
+    def _decode(raw):
+        game = {"avatars": {}} if raw is None else store.parse(raw)
+        _validate_game(game)
+        if METADATA in game:
+            # Legacy readers expect data to mirror the whole JSON document.
+            # Share the nested settings and role sections with the Profile view.
+            metadata = game[METADATA]
+            check(type(metadata) is dict and "_game" not in metadata, "Invalid progress metadata")
+            data = metadata.copy()
+        else:
+            # No migration writes during import or login. The first actual
+            # change carries the metadata and keeps the original as .previous.
+            data = store.decode(None, _validate_role)
+            data["roles"] = {role: _role() for role in game["avatars"]}
+        data["_game"] = game
+        store.validate(data, _validate_role)
+        check(data["roles"].keys() == game["avatars"].keys(), "Progress and roster disagree")
+        for role in data["roles"].values():
+            check(not SECTIONS.keys() & role["systems"].keys(), "Duplicate gameplay section")
+            _validate_play(role)
+        return data
+
+    @staticmethod
+    def _encode(data):
+        game = data["_game"]
+        if METADATA in game:
+            existing = game[METADATA]
+            check(type(existing) is dict and existing.get("roles") is data["roles"]
+                  and existing.get("settings") is data["settings"]
+                  and existing.get("format") == store.FORMAT
+                  and type(existing.get("version")) is int
+                  and existing.get("version") == store.VERSION
+                  and type(existing.get("revision")) is int
+                  and existing.get("revision") == data["revision"] - 1,
+                  "Use the profile API to edit progress metadata")
+        else:
+            check(data["revision"] == 1, "Cannot remove progress metadata")
+        metadata = {k: v for k, v in data.items() if k != "_game"}
+        return {**game, METADATA: metadata}
+
+    @staticmethod
+    def _view(data, role):
+        return _GameChanges(data, _id(role))
+
+    def read(self, role):
+        # Return only the selected role's detached data, including its legacy
+        # fields. Looking at an absent section must never create it on disk.
+        key = _id(role)
+        with self._lock:
+            saved = copy.deepcopy(self._data["roles"][key])
+            for name, section in SECTIONS.items():
+                records = self._data["_game"].get(section, {})
+                if key in records:
+                    saved["systems"][name] = copy.deepcopy(records[key])
+            return Changes(copy.deepcopy(self._data["settings"]), saved)
+
+    def register(self, role, *, avatar=None):
+        key = _id(role)
+        if type(avatar) is not dict or avatar.get("roleid") != key:
+            raise ValueError("Register an existing avatar with its matching role ID")
+
+        def add(data):
+            if key in data["roles"]:
+                raise ValueError("Duplicate avatar ID")
+            data["roles"][key] = _role()
+            data["_game"]["avatars"][key] = avatar
+            return True
+
+        return self._write(add)
+
+    @staticmethod
+    def recover_to(source, destination):
+        store.recover_file(Path(source).resolve(), Path(destination).resolve(), GameProfile._decode)
+        return GameProfile(destination)
+
+
+def _credit(draft, event, amount):
+    """Preserve the fork's existing Team XP rate and per-role receipts."""
+    check(type(event) is str and event.strip() and _positive(amount), "Invalid team credit")
+    team = draft.system("team")
+    receipts = team.setdefault("receipts", {})
+    if event in receipts:
+        return False
+    info = draft.system("avatar").setdefault("pub_info", {})
+    level = info.get("teamLevel", 1)
+    rate = team.get("xp_per_level")
+    if rate is None:
+        rate = int(os.environ.get("DRGATE_TEAM_XP_PER_LEVEL", "100"))
+    check(_positive(level) and _positive(rate), "Invalid team progression")
+    gained, remainder = divmod(team.get("xp", 0) + amount, rate)
+    check(_positive(level + gained), "Team level overflow")
+    info["teamLevel"] = level + gained
+    team.update(xp=remainder, xp_per_level=rate)
+    receipts[event] = amount
+    return True
+
+
+class CharacterStore:
+    """Legacy database access plus a Profile for new feature handlers."""
+
+    def __init__(self, path):
+        self.profile = GameProfile(path)
+        self.path = os.fspath(self.profile.path)
+
+    @property
+    def data(self):
+        return self.profile._data["_game"]
+
+    def avatars(self):
+        return self.data["avatars"]
+
+    def add_avatar(self, avatar):
+        saved = copy.deepcopy(avatar)
+        saved.setdefault("pub_info", {}).setdefault("teamLevel", 1)
+        return self.profile.register(saved["roleid"], avatar=saved)
+
+    def transact(self, change):
+        """Legacy handlers receive a private copy in the original format."""
+        return self.profile._write(lambda draft: change(draft["_game"]))
+
+    def save(self):
+        """Compatibility for older code that edits data and then calls save."""
+        with self.profile._lock:
+            try:
+                return self.transact(lambda draft: True)
+            except BaseException:
+                raw = self.profile._snapshot
+                self.profile._publish(raw, self.profile._decode(raw))
+                raise
+
+    def award_team_xp(self, role, event, amount):
+        return self.profile.transact(role, lambda draft: _credit(draft, event, amount))
+
+    def primary_weapon(self, role, character):
+        equipment = self.data.get("equipment_v1", {}).get(_id(role), {})
+        copy_id = equipment.get("primary", {}).get(_id(character))
+        if copy_id is not None:
+            return copy_id, equipment["weapons"][copy_id]
+
+    def grant_and_equip_primary(self, role, character, copy_id, definition):
+        """Persistence adapter for the fork's trusted equipment handler."""
+        check(_positive(definition), "Invalid primary definition")
+        return self._select_primary(role, character, copy_id, definition)
+
+    def equip_primary(self, role, character, copy_id):
+        return self._select_primary(role, character, copy_id, None)
+
+    def _select_primary(self, role, character, copy_id, definition):
+        check(_id(role) in self.avatars() and _positive(character), "Unknown role or character")
+        check(type(copy_id) is str and copy_id.strip(), "Invalid primary copy")
+
+        def select(draft):
+            state = draft.system("equipment")
+            weapons = state.setdefault("weapons", {})
+            if definition is None:
+                check(copy_id in weapons, "Primary not owned by this role")
+            elif copy_id in weapons:
+                check(weapons[copy_id] == definition, "Conflicting primary receipt")
+                return False  # Retrying a grant must not undo a later swap.
+            else:
+                weapons[copy_id] = definition
+            state.setdefault("primary", {})[str(character)] = copy_id
+            return True
+
+        return self.profile.transact(role, select)
+
+    def save_mission(self, role, definition, record, *, imported_claim=None):
+        event = "mission:" + definition.key
+
+        def credit(draft):
+            # Historical builds could credit an unfinished objective. Once
+            # the actual final marker validates, close the journal without a
+            # second payout or a permanent failure on the existing receipt.
+            if event in draft.system("team").get("receipts", {}):
+                return True
+            amount = int(os.environ.get("DRGATE_MISSION_XP", "100"))
+            return _credit(draft, event, amount)
+
+        return save_checkpoint(self.profile, role, definition, record, credit,
+                               imported_claim=imported_claim)
+
+    def resume_mission(self, role, definition):
+        """Reconcile an existing validated completion once, never on unrelated saves."""
+        saved = self.profile.read(role)
+        record = saved.system("missions").get(definition.key)
+        if record is None:
+            return {}
+        paid = "mission:" + definition.key in saved.system("team").get("receipts", {})
+        step = record.get("step")
+        if (paid and type(step) is int and 0 < step < len(definition.steps)
+                and not saved.claimed("missions", definition.key)
+                and type(record.get("equipped")) is bool
+                and type(record.get("target")) is int and record["target"] == definition.target
+                and type(record.get("unlocked")) is int and record["unlocked"] == definition.reward):
+            # Only the exact paid-early shape can be repaired. Keep the paid
+            # receipt and the validated location, but withhold the unlock.
+            partial = {k: v for k, v in record.items() if k not in ("target", "equipped", "unlocked")}
+            validate_checkpoint(definition, partial)
+
+            def repair(draft):
+                records = draft.system("missions")
+                check(records.get(definition.key) == record, "Checkpoint changed during repair")
+                records[definition.key] = partial
+                return True
+
+            self.profile.transact(role, repair)
+            return partial
+        if record.get("step") == len(definition.steps) and not saved.claimed("missions", definition.key):
+            self.save_mission(role, definition, record, imported_claim=paid)
+            record = self.profile.read(role).system("missions")[definition.key]
+        validate_checkpoint(definition, record)
+        return record

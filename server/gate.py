@@ -30,6 +30,8 @@ import json
 from compression import zstd
 
 import mpack
+from progress import Conflict, InvalidSave, world
+from progress.game import CharacterStore
 
 LOGF = print  # replaced by drserver.log
 
@@ -483,37 +485,100 @@ class GateSession:
         # a str in the character list (LoginManager.OnAvatarDataPushed: strRoleid = v["roleid"]);
         # ten digits (Account._IsTenDigitNumber).
         roleid = random.randrange(10 ** 9, 10 ** 10)
-        avatar = dict(param, roleid=str(roleid), name=name, prefabID=prefab_id, login_step=LOGIN_STEP_DONE,
+        avatar = dict(param, roleid=str(roleid), name=name, prefabID=prefab_id, level=1, login_step=LOGIN_STEP_DONE,
                       tutorial_complete=False, first_game=True, createTime=int(time.time()))
-        DB.add_avatar(avatar)
+        # Creation supplies appearance. Only trusted gameplay handlers write progression.
+        for key in ("pub_info", "fishing", "team_progress", "local_missions", "equipment_v1"):
+            avatar.pop(key, None)
+        try:
+            DB.add_avatar(avatar)
+        except (ValueError, OSError, Conflict):
+            self.entity_call("OnCreateAvatarResult", 1, 0)
+            return
         self.entity_call("OnCreateAvatarResult", 0, roleid)
         self.avatar_login(roleid)
 
     def cs_ReqAvatarLogin(self, eid, uid, *rest):
         """Log in with an existing character: Account.OnLoginAvatarResult(erroCode, roleId,
         detailStr), 0 = LoginAvatarDefines.LOGIN_AVATAR_SUCC (assumed)."""
+        try:
+            DB.profile.refresh()
+        except (OSError, InvalidSave, Conflict):
+            self.entity_call("OnLoginAvatarResult", 1, 0, "Local progress unavailable")
+            return
+        role = str(uid)
+        if (type(uid) not in (int, str) or role not in DB.avatars() or not role.isascii()
+                or not role.isdecimal() or len(role) > 19 or not 0 < int(role) <= 0x7fffffffffffffff
+                or str(int(role)) != role):
+            self.entity_call("OnLoginAvatarResult", 1, 0, "Unknown local character")
+            return
+        try:
+            self.prepare_progress(role)
+        except (ValueError, OSError, Conflict):
+            self.entity_call("OnLoginAvatarResult", 1, 0, "Local progress unavailable")
+            return
         self.entity_call("OnLoginAvatarResult", 0, int(uid), "")
         self.avatar_login(int(uid))
 
+    def prepare_progress(self, role):
+        """Trial handlers can validate a checkpoint before announcing success."""
+
+    def playable_character(self, saved):
+        return saved.system("play").get("character") or int(os.environ.get("DRGATE_RELIQUARY", "108"))
+
     def avatar_login(self, roleid):
         """Experimental: create the player's entity (PlayerAvatar). DRGATE_AVATAR=0 turns it off."""
+        role = str(roleid)
+        if role not in DB.avatars():
+            raise ValueError("Unknown local character")
+        saved = DB.profile.read(role)
+        self.primary_weapon = None
+        self._checkpoints = None
         if os.environ.get("DRGATE_AVATAR", "1") == "1":
-            avatar = DB.avatars().get(str(roleid), {})
+            avatar = saved.system("avatar")
+            level = avatar.get("level")
+            if type(level) is not int or not 0 < level <= 0x7fffffff:
+                level = 1
+            character = self.playable_character(saved)
             props = {"charid": avatar.get("prefabID", ""), "name": avatar.get("name", ""),
                      "uid": int(roleid), "aid": 1,
                      "bodyType": avatar.get("bodyType", 0), "voice": avatar.get("voice", 0),
-                     "pronoun": avatar.get("pronoun", 0), "level": 1,
+                     "pronoun": avatar.get("pronoun", 0), "level": level,
                      # MainBloodNewUI.SetHpProgress divides by maxhp
                      "hp": 100.0, "maxhp": 100.0, "shield": 100.0, "maxshield": 100.0,
                      # the playable character (ReliquaryData key); skills and jumps come from it
-                     "Reliquary_nowReliquaryID": int(os.environ.get("DRGATE_RELIQUARY", "108"))}
+                     "Reliquary_nowReliquaryID": character}
+            # Resolve both against the final selection, including a mission unlock.
+            props.update(saved.character(character).get("vitals", {}))
+            self.primary_weapon = DB.primary_weapon(role, character)
             self.avatar_id = self.area_create(os.environ.get("DRGATE_AVATAR_CLASS", "PlayerAvatar"), props)
-            spaceno = int(os.environ.get("DRGATE_SPACENO", "100101"))
-            if spaceno:
-                # Experimental: PlayerAvatar.TeleportIn(spaceno, spaceid, position, direction,
-                # pitchAngle, exData, checkSpace) loads a map on the client.
-                self.entity_call(os.environ.get("DRGATE_TELEPORT", "OnTeleportIn"), spaceno, base64.b64encode(object_id()).decode(), SPAWN, 0.0, 0.0, {},
-                                 eid=self.avatar_id)
+            location = saved.system("world")
+            try:
+                spaceno = int(os.environ.get("DRGATE_SPACENO", location.get("space", 100101)))
+                if not spaceno:
+                    return
+                start = world.spawn_position(spaceno, location)
+            except ValueError:
+                self.log("Map entry skipped. Check the configured space and spawn.")
+                return
+            self._checkpoints = world.Checkpoints(DB.profile, role, spaceno, start)
+            self.entity_call(os.environ.get("DRGATE_TELEPORT", "OnTeleportIn"), spaceno,
+                             base64.b64encode(object_id()).decode(), start, 0.0, 0.0, {},
+                             eid=self.avatar_id)
+
+    def on_game_update_pos_info(self, fields):
+        tracker = getattr(self, "_checkpoints", None)
+        if tracker is None:
+            return
+        xyz = world.read_position(pb_parse, fields, self.avatar_id)
+        try:
+            tracker.observe(xyz)
+        except (Conflict, InvalidSave):
+            self.log("Map checkpoint paused. Reopen the changed profile.")
+        except OSError:
+            self.log("Map checkpoint failed. The previous position is still saved.")
+
+    on_update_pos_info = on_game_update_pos_info
 
     # ---- server-side PlayerAvatar ----
     def cs_System__ClientPing(self, eid, ts, *rest):
@@ -644,7 +709,7 @@ class GateSession:
         # aid is an int (AccountManager.OnServerLogin stores it with SetPropInt); a str fails the
         # client's native argument conversion (ConvertError ... [OnLogin]).
         self.entity_call("OnLogin", "local", "local", 1)
-        self.entity_call("GameDBAvatarsRet", DB.avatars(), "local")
+        self.entity_call("GameDBAvatarsRet", DB.roster(), "local")
 
 
 _oid_counter = random.randrange(1 << 24)
@@ -706,43 +771,31 @@ def prop_item(v, top=True):
     return pb_field(3, prop_value(v))  # (top: unused for now)
 
 
-# Where the player appears with DRGATE_SPACENO (x, y, z; y is up). The default is a spot on the
-# ground of space 100101.
-SPAWN = [float(v) for v in os.environ.get("DRGATE_SPAWN", "-31,6,110").split(",")]
-
 # UConst.AvatarLoginStep: M1 10, M2 20, M2Done 29 (opens the role screen), Done 30. The tutorial
 # steps are not emulated: characters start as Done.
 LOGIN_STEP_DONE = 30
 
 
-class GateDb:
-    """The emulator's saved state (characters), a JSON file in runtime/."""
-    def __init__(self, path):
-        self.path = path
-        self.data = {"avatars": {}}
-        if os.path.exists(path):
-            self.data = json.load(open(path, encoding="utf-8"))
-
-    def save(self):
-        tmp = self.path + ".tmp"
-        with open(tmp, "w", encoding="utf-8") as f:
-            json.dump(self.data, f, indent=1)
-        os.replace(tmp, self.path)
-
-    def avatars(self):
-        for a in self.data["avatars"].values():
-            # LoginManager.UploadLoginInfo reads pub_info["teamLevel"/"region"/"name"/"lastOnline"]
-            a.setdefault("pub_info", {"teamLevel": 1, "region": 0, "name": a.get("name", ""),
-                                      "lastOnline": int(time.time())})
+class GateDb(CharacterStore):
+    def roster(self):
+        """Project only public fields. Do not send inventories, claims or settings."""
+        self.profile.refresh()
+        fields = ("name", "roleid", "prefabID", "bodyType", "voice", "pronoun", "region",
+                  "level", "login_step", "tutorial_complete", "first_game", "createTime")
+        result = {}
+        for key, avatar in self.avatars().items():
+            a = {k: avatar[k] for k in fields if k in avatar}
+            if type(a.get("level")) is not int or not 0 < a["level"] <= 0x7fffffff:
+                a["level"] = 1
+            info = {"teamLevel": 1, "region": 0, "name": a.get("name", ""),
+                    "lastOnline": int(time.time())}
+            a["pub_info"] = {k: avatar.get("pub_info", {}).get(k, default) for k, default in info.items()}
             a.setdefault("region", 0)
             # LoginManager.OnUnDoneAvatarLogin: 0 is not a step ("UnKnown AvatarLoginStep")
             if not a.get("login_step"):
                 a["login_step"] = LOGIN_STEP_DONE
-        return self.data["avatars"]
-
-    def add_avatar(self, avatar):
-        self.data["avatars"][avatar["roleid"]] = avatar
-        self.save()
+            result[key] = a
+        return result
 
 
 DB = GateDb(os.environ.get("DRGATE_DB", os.path.join(os.path.dirname(os.path.abspath(__file__)), "..",

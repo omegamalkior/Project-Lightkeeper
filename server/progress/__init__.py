@@ -60,11 +60,26 @@ class Profile:
     """A snapshot of a single progress directory. Reopen after a Conflict."""
 
     def __init__(self, directory):
-        self.path = Path(directory).resolve() / store.FILENAME
+        self._open(Path(directory).resolve() / store.FILENAME)
+
+    def _open(self, path):
+        self.path = path
         self._snapshot = store.read(self.path)
-        self._data = store.decode(self._snapshot, _validate_role)
+        self._data = self._decode(self._snapshot)
         self._lock = threading.RLock()
         self._editing = False
+
+    @staticmethod
+    def _decode(raw):
+        return store.decode(raw, _validate_role)
+
+    @staticmethod
+    def _encode(data):
+        return data
+
+    @staticmethod
+    def _view(data, role):
+        return Changes(data["settings"], data["roles"][_id(role)])
 
     @property
     def revision(self):
@@ -78,9 +93,7 @@ class Profile:
     def read(self, role):
         """Return detached settings, role sections and character sections."""
         with self._lock:
-            data = self._data
-            saved = data["roles"][_id(role)]
-            return Changes(copy.deepcopy(data["settings"]), copy.deepcopy(saved))
+            return copy.deepcopy(self._view(self._data, role))
 
     def register(self, role):
         """Register an existing role ID. Never overwrite an existing role."""
@@ -101,7 +114,7 @@ class Profile:
         example, announcing a reward) outside the callback and after success.
         """
         def apply(data):
-            return change(Changes(data["settings"], data["roles"][_id(role)]))
+            return change(self._view(data, role))
 
         return self._write(apply)
 
@@ -112,6 +125,9 @@ class Profile:
 
         return self.transact(role, apply)
 
+    def _publish(self, raw, updated):
+        self._snapshot, self._data = raw, updated
+
     def _write(self, edit):
         with self._lock:
             if self._editing:
@@ -119,17 +135,17 @@ class Profile:
             self._editing = True
             try:
                 if store.read(self.path) != self._snapshot:
-                    raise Conflict("Reopen the profile before editing newer progress")
+                    raise Conflict("Reload the profile before editing newer progress")
                 draft = copy.deepcopy(self._data)
                 accepted = edit(draft)
                 if type(accepted) is not bool:
                     raise TypeError("The transaction must return True or False")
                 if not accepted:
                     return False
-                raw, updated = store.commit(self.path, self._snapshot, draft, _validate_role)
+                raw, updated = store.commit(self.path, self._snapshot, draft, self._decode, self._encode)
                 if raw == self._snapshot:
                     return False
-                self._snapshot, self._data = raw, updated
+                self._publish(raw, updated)
                 return True
             finally:
                 self._editing = False
@@ -137,5 +153,6 @@ class Profile:
     @staticmethod
     def recover_to(source, destination):
         """Export the last valid previous generation into a new directory."""
-        store.recover_to(source, destination, _validate_role)
+        store.recover_file(Path(source).resolve() / store.FILENAME,
+                           Path(destination).resolve() / store.FILENAME, Profile._decode)
         return Profile(destination)

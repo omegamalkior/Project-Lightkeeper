@@ -1,0 +1,295 @@
+"""Real progress backend, legacy gate files and synthetic gameplay records."""
+import json
+import os
+from pathlib import Path
+import sys
+import tempfile
+from types import SimpleNamespace
+import unittest
+from unittest.mock import patch
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from progress import Conflict, InvalidSave
+from progress.game import CharacterStore, GameProfile, METADATA
+from progress.world import Checkpoints
+
+
+def mission():
+    points = [SimpleNamespace(xyz=(1, 2, 3), radius=1), SimpleNamespace(xyz=(4, 5, 6), radius=1)]
+    return SimpleNamespace(key="demo", steps=(1, 2), points=points, conversations=((), (1, 2)),
+                           reward=20, target=90)
+
+
+PARTIAL = {"step": 1, "position": [1, 2, 3]}
+FINAL = dict(step=2, position=[4, 5, 6], unlocked=20, equipped=True, target=90)
+
+
+class GameProfileTest(unittest.TestCase):
+    def setUp(self):
+        self.folder = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.file = self.folder / "characters.json"
+        self.enterContext(patch.dict(os.environ, DRGATE_DB=str(self.file), DRGATE_TEAM_XP_PER_LEVEL="100",
+                                    DRGATE_MISSION_XP="100"))
+        self.legacy = {"avatars": {"11": {"roleid": "11", "level": 4, "name": "one"}},
+                       "unrelated": {"opaque": [11, False]}}
+        self.file.write_text(json.dumps(self.legacy), encoding="utf8")
+        self.before = self.file.read_bytes()
+        self.db = CharacterStore(self.file)
+        self.quest = mission()
+
+    def reopen(self):
+        return CharacterStore(self.file)
+
+    def test_legacy_reads_are_lazy_and_first_write_keeps_original(self):
+        self.assertEqual(self.db.profile.read(11).system("avatar")["level"], 4)
+        self.assertFalse(self.db.save())
+        self.assertEqual(self.before, self.file.read_bytes())
+        self.assertFalse(Path(str(self.file) + ".previous").exists())
+        self.db.add_avatar({"roleid": "22"})
+        raw = json.loads(self.file.read_bytes())
+        self.assertEqual(raw["unrelated"], self.legacy["unrelated"])
+        self.assertEqual(raw["avatars"]["11"], self.legacy["avatars"]["11"])
+        self.assertEqual(set(raw[METADATA]["roles"]), {"11", "22"})
+        self.assertEqual(self.before, Path(str(self.file) + ".previous").read_bytes())
+        self.assertFalse((self.folder / "lightkeeper-progress.json").exists())
+
+    def test_equipment_handler_cannot_erase_newer_claims_or_reselect_old_copy(self):
+        stale = self.reopen()
+        self.db.award_team_xp(11, "demo", 55)
+        with self.assertRaises(Conflict):
+            stale.grant_and_equip_primary(11, 108, "a", 101)
+        fresh = self.reopen()
+        fresh.grant_and_equip_primary(11, 108, "a", 101)
+        fresh.grant_and_equip_primary(11, 108, "b", 102)
+        self.assertFalse(fresh.grant_and_equip_primary(11, 108, "a", 101))
+        self.assertEqual(self.reopen().primary_weapon(11, 108), ("b", 102))
+        self.assertEqual(self.reopen().profile.read(11).system("team")["receipts"], {"demo": 55})
+        self.assertTrue(fresh.equip_primary(11, 108, "a"))
+        self.assertEqual(self.reopen().primary_weapon(11, 108), ("a", 101))
+
+    def test_one_writer_for_new_and_legacy_callbacks(self):
+        def update(draft):
+            draft.system("avatar")["level"] = 7
+            draft.character(9)["extension"] = {"step": 3}
+            draft.settings["captions"] = True
+            return True
+
+        def legacy_update(game):
+            game["avatars"]["11"]["legacy_flag"] = True
+            return True
+
+        self.db.profile.apply_once(11, "example", "complete", update)
+        self.db.transact(legacy_update)
+        self.db.add_avatar({"roleid": "22"})
+        reopened = self.reopen()
+        view = reopened.profile.read(11)
+        self.assertEqual(view.system("avatar")["level"], 7)
+        self.assertTrue(view.system("avatar")["legacy_flag"])
+        self.assertTrue(view.claimed("example", "complete"))
+        self.assertEqual(view.character(9)["extension"], {"step": 3})
+        self.assertTrue(reopened.profile.read(22).settings["captions"])
+        self.assertEqual(reopened.profile.read(22).character(9), {})
+        self.assertFalse(reopened.profile.apply_once(11, "example", "complete", update))
+        self.assertNotIn("avatar", json.loads(self.file.read_bytes())[METADATA]["roles"]["11"]["systems"])
+
+    def test_role_collision_and_stale_callbacks(self):
+        other = self.reopen()
+        self.db.add_avatar({"roleid": "22"})
+        with self.assertRaises(Conflict):
+            other.award_team_xp(11, "example", 40)
+        with self.assertRaises(Conflict):
+            other.transact(lambda game: True)
+        with self.assertRaises(ValueError):
+            self.db.add_avatar({"roleid": "11"})
+        with self.assertRaises(KeyError):
+            self.db.profile.transact("unknown", lambda draft: True)
+        self.assertEqual(self.reopen().profile.roles(), ("11", "22"))
+        self.assertNotIn("team_progress", self.reopen().data)
+
+    def test_legacy_editor_can_save_the_same_avatar_repeatedly(self):
+        avatar = self.db.avatars()["11"]
+        for level in (7, 1, 6):
+            avatar["level"] = level
+            self.assertTrue(self.db.save())
+            self.assertEqual(self.reopen().avatars()["11"]["level"], level)
+            self.assertEqual(self.db.data, json.loads(self.file.read_bytes()))
+        self.assertFalse(self.db.save())
+        with patch.object(os, "replace", side_effect=OSError("write failed")):
+            avatar["level"] = 8
+            with self.assertRaises(OSError):
+                self.db.save()
+        self.assertEqual(self.db.data, json.loads(self.file.read_bytes()))
+        self.assertEqual(self.db.avatars()["11"]["level"], 6)
+        self.assertEqual(avatar["level"], 6)
+
+    def test_legacy_editor_observes_another_producer_and_a_refresh(self):
+        roster = self.db.avatars()
+        avatar = roster["11"]
+        self.db.award_team_xp(11, "other", 100)
+        self.assertEqual(avatar["pub_info"]["teamLevel"], 2)
+        avatar["level"] = 9
+        self.assertTrue(self.db.save())
+        self.assertEqual(self.reopen().avatars()["11"]["level"], 9)
+        other = self.reopen()
+        other.add_avatar({"roleid": "22"})
+        self.assertTrue(self.db.profile.refresh())
+        self.assertIn("22", roster)
+        avatar["level"] = 10
+        self.assertTrue(self.db.save())
+        self.assertEqual(self.reopen().avatars()["11"]["level"], 10)
+        self.assertEqual(self.reopen().data["team_progress"]["11"]["receipts"], {"other": 100})
+
+    def test_legacy_writer_cannot_replace_unified_metadata(self):
+        self.db.award_team_xp(11, "event", 10)
+        before = self.file.read_bytes()
+        self.db.data[METADATA] = {}
+        with self.assertRaises(InvalidSave):
+            self.db.save()
+        self.assertEqual(self.file.read_bytes(), before)
+        self.assertEqual(self.db.data, json.loads(before))
+
+    def test_failed_character_and_mutable_save_never_leak(self):
+        with patch.object(os, "replace", side_effect=OSError("device unavailable")):
+            with self.assertRaises(OSError):
+                self.db.add_avatar({"roleid": "22"})
+            self.db.data["avatars"]["11"]["level"] = 30
+            with self.assertRaises(OSError):
+                self.db.save()
+        self.assertEqual(self.file.read_bytes(), self.before)
+        self.assertEqual(self.db.data, self.legacy)
+        self.db.add_avatar({"roleid": "33"})
+        self.assertEqual(self.reopen().avatars()["11"]["level"], 4)
+        self.assertEqual(self.reopen().profile.roles(), ("11", "33"))
+
+    def test_validated_action_and_xp_share_one_replacement(self):
+        self.db.save_mission(11, self.quest, {"step": 0})
+        self.db.save_mission(11, self.quest, PARTIAL)
+        with self.assertRaises(InvalidSave):
+            self.db.save_mission(11, self.quest, dict(FINAL, step=1, position=[1, 2, 3]))
+        before = self.file.read_bytes()
+        real = os.replace
+
+        def fail_primary(source, target):
+            if Path(target) == self.file:
+                raise OSError("primary blocked")
+            real(source, target)
+
+        with patch.object(os, "replace", side_effect=fail_primary), self.assertRaises(OSError):
+            self.db.save_mission(11, self.quest, FINAL)
+        self.assertEqual(self.file.read_bytes(), before)
+        self.assertNotIn("team_progress", self.db.data)
+        self.assertEqual(self.reopen().resume_mission(11, self.quest), PARTIAL)
+        revision = self.db.profile.revision
+        self.assertTrue(self.db.save_mission(11, self.quest, FINAL))
+        self.assertEqual(self.db.profile.revision, revision + 1)
+        fresh = self.reopen()
+        self.assertEqual(fresh.resume_mission(11, self.quest), FINAL)
+        self.assertTrue(fresh.profile.read(11).claimed("missions", self.quest.key))
+        self.assertFalse(fresh.save_mission(11, self.quest, FINAL))
+        self.assertTrue(fresh.save_mission(11, self.quest, dict(FINAL, equipped=False)))
+        self.assertEqual(self.reopen().avatars()["11"]["pub_info"]["teamLevel"], 2)
+        self.assertEqual(self.reopen().data["team_progress"]["11"]["receipts"], {"mission:demo": 100})
+
+    def test_import_legacy_completion_with_or_without_existing_credit(self):
+        for paid in (False, True):
+            data = json.loads(self.before)
+            record = FINAL.copy()
+            del record["target"]
+            data["local_missions"] = {"11": {"demo": record}}
+            if paid:
+                data["avatars"]["11"]["pub_info"] = {"teamLevel": 2}
+                data["team_progress"] = {"11": {"xp": 0, "xp_per_level": 100,
+                                                "receipts": {"mission:demo": 100}}}
+            self.file.write_text(json.dumps(data), encoding="utf8")
+            db = self.reopen()
+            self.assertEqual(db.resume_mission(11, self.quest), FINAL)
+            saved = self.file.read_bytes()
+            fresh = self.reopen()
+            self.assertEqual(fresh.resume_mission(11, self.quest), FINAL)
+            self.assertEqual(fresh.avatars()["11"]["pub_info"]["teamLevel"], 2)
+            self.assertEqual(saved, self.file.read_bytes())
+
+    def test_unrelated_save_never_settles_an_incomplete_record(self):
+        wrong = dict(FINAL, step=1, position=[1, 2, 3])
+        self.db.data["local_missions"] = {"11": {"demo": wrong}}
+        self.db.save()
+        self.db.add_avatar({"roleid": "22"})
+        self.assertNotIn("team_progress", self.reopen().data)
+
+    def test_old_early_xp_receipt_cannot_block_a_later_valid_finish(self):
+        premature = dict(FINAL, **PARTIAL)
+        self.db.data["local_missions"] = {"11": {"demo": premature}}
+        self.db.award_team_xp(11, "mission:demo", 100)
+        old = self.file.read_bytes()
+        fresh = self.reopen()
+        self.assertEqual(fresh.resume_mission(11, self.quest), PARTIAL)
+        self.assertEqual(Path(str(self.file) + ".previous").read_bytes(), old)
+        self.assertFalse(fresh.profile.read(11).claimed("missions", "demo"))
+        self.assertTrue(fresh.save_mission(11, self.quest, FINAL))
+        self.assertTrue(fresh.profile.read(11).claimed("missions", "demo"))
+        self.assertEqual(fresh.avatars()["11"]["pub_info"]["teamLevel"], 2)
+        self.assertEqual(self.reopen().resume_mission(11, self.quest), FINAL)
+
+    def test_early_credit_never_repairs_an_unknown_location(self):
+        bad = dict(FINAL, step=1, position=[100, 100, 100])
+        self.db.data["local_missions"] = {"11": {"demo": bad}}
+        self.db.award_team_xp(11, "mission:demo", 100)
+        before = self.file.read_bytes()
+        with self.assertRaises(InvalidSave):
+            self.db.resume_mission(11, self.quest)
+        self.assertEqual(self.file.read_bytes(), before)
+
+    def test_explicit_refresh_never_drops_pending_legacy_edits(self):
+        other = self.reopen()
+        self.db.avatars()["11"]["level"] = 15
+        other.add_avatar({"roleid": "22"})
+        with self.assertRaises(Conflict):
+            self.db.profile.refresh()
+        self.assertEqual(self.db.avatars()["11"]["level"], 15)
+        self.assertEqual(self.reopen().avatars()["11"]["level"], 4)
+
+    def test_profile_and_character_file_recovery_are_the_same_generation(self):
+        self.db.award_team_xp(11, "first", 60)
+        previous = self.file.read_bytes()
+        self.db.add_avatar({"roleid": "22"})
+        self.file.write_bytes(b'{"avatars":')
+        with self.assertRaises(InvalidSave):
+            self.reopen()
+        out = self.folder / "recovered.json"
+        saved = GameProfile.recover_to(self.file, out)
+        self.assertEqual(saved.roles(), ("11",))
+        self.assertEqual(saved.read(11).system("team")["xp"], 60)
+        self.assertEqual(out.read_bytes(), previous)
+        self.assertEqual(self.file.read_bytes(), b'{"avatars":')
+
+    def test_incompatible_inputs_are_preserved(self):
+        for record in ({}, {"avatars": []}, {"avatars": {"11": {"roleid": "22"}}},
+                       {**self.legacy, METADATA: None},
+                       {**self.legacy, METADATA: {"version": 2}},
+                       {**self.legacy, "team_progress": {"22": {}}},
+                       {**self.legacy, "equipment_v1": {"11": {"weapons": {}, "primary": {"9": "lost"}}}}):
+            self.file.write_text(json.dumps(record), encoding="utf8")
+            raw = self.file.read_bytes()
+            with self.assertRaises(InvalidSave):
+                self.reopen()
+            self.assertEqual(self.file.read_bytes(), raw)
+
+    def test_world_checkpoint_throttle_and_reopen(self):
+        tracker = Checkpoints(self.db.profile, "11", 333, [1, 2, 3])
+        with patch("progress.world.time.monotonic", side_effect=[0, .3, .8, 1.1, 1.4, 2.7, 3, 13, 14]):
+            self.assertFalse(tracker.observe([5, 5, 5]))
+            self.assertFalse(tracker.observe([5, 5, 5]))
+            self.assertFalse(tracker.observe(None))
+            self.assertFalse(tracker.observe([7, 8, 9]))
+            self.assertFalse(tracker.observe([7, 8, 9]))
+            self.assertTrue(tracker.observe([7, 8, 9]))
+            self.assertFalse(tracker.observe([9, 8, 7]))
+            self.assertFalse(tracker.observe([9, 8, 7]))
+            self.assertTrue(tracker.observe([9, 8, 7]))
+        self.assertEqual(self.reopen().profile.read(11).system("world"),
+                         {"space": 333, "positions": {"333": [9, 8, 7]}})
+        self.assertEqual(self.db.profile.revision, 2)
+
+
+if __name__ == "__main__":
+    unittest.main()
