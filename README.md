@@ -67,6 +67,7 @@ python -I server\drserver.py --port 47000
 ```
 
 Useful options: `--run-seconds N`, `--capture-frame N`, `--tap SEC,X,Y`, `--log-level 3`, `--debug`.
+If the update screen stalls with a mixed installation, see [matching a local package](docs/package-selection.md).
 Do not press **"Repair Game"** in the launcher: it would delete the game's resources.
 
 ## Contributing
