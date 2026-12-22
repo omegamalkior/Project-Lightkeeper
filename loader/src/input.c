@@ -21,6 +21,7 @@ typedef struct in_event {
     float x[MAX_PTRS], y[MAX_PTRS], vscroll, hscroll;
     float axes[19];
     int64_t time_ns;
+    bool stick_update; // continuous stick motion, no discrete transitions
 } in_event;
 
 typedef struct {
@@ -105,6 +106,17 @@ static bool enqueue(in_event *e, int pad_delta) {
     if (!g_queue_live && pad_delta >= 0) { free(e); return false; }
     e->time_ns = now_ns();
     AcquireSRWLockExclusive(&g_queue.lock);
+    // Leave room for discrete controls during long steering sweeps. At
+    // normal depth keep every sample. Under load replace only consecutive
+    // continuous updates from this pad. The tail already owns a token.
+    in_event *last = g_queue.tail;
+    if (e->stick_update && g_queue.pending >= QUEUE_LIMIT / 2 && last &&
+        last->stick_update && last->device == e->device) {
+        *last = *e;
+        ReleaseSRWLockExclusive(&g_queue.lock);
+        free(e);
+        return true;
+    }
     if (!admit_event(e, pad_delta)) {
         // A long drag can fill the queue before reaching its target. Replace
         // only an adjacent move from the same contact, never a press or key.
@@ -255,6 +267,11 @@ static float trigger(BYTE value) {
     return value > dead ? (value - dead) / (255.0f - dead) : 0;
 }
 
+static bool full_stick(float x, float y) {
+    // Normalization can round the squared radius slightly below one.
+    return x * x + y * y >= 0.999999f;
+}
+
 static bool send_axes(int id, pad_state *p, const float *a, int delta) {
     in_event *e = calloc(1, sizeof *e);
     if (!e) return false;
@@ -266,6 +283,17 @@ static bool send_axes(int id, pad_state *p, const float *a, int delta) {
     e->x[0] = a[0];
     e->y[0] = a[1];
     memcpy(e->axes, a, sizeof e->axes);
+    // Preserve center crossings, reversals, full deflection, and every
+    // trigger and D-pad change even when the stick is moving too.
+    e->stick_update = delta == 0 &&
+        full_stick(a[0], a[1]) == full_stick(p->axes[0], p->axes[1]) &&
+        full_stick(a[11], a[14]) == full_stick(p->axes[11], p->axes[14]);
+    for (size_t i = 0; i < _countof(e->axes) && e->stick_update; ++i) {
+        float old = p->axes[i], next = a[i];
+        if (old == next) continue;
+        if (i >= 15 || old * next <= 0)
+            e->stick_update = false;
+    }
     if (!enqueue(e, delta)) return false;
     memcpy(p->axes, a, sizeof p->axes);
     return true;

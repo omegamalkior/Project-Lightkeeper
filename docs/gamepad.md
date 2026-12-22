@@ -140,3 +140,20 @@ the last known position. The queue test covers both paths, including a second
 capture notification after a real release. It checks event delivery without
 a game window. Confirm sprint and vehicle summoning separately with an active
 touch layout in a playable scene.
+
+## Steering during a stalled frame
+
+A long series of stick updates could fill the queue and crowd out a turn,
+a brief button hold and a trigger change. Once the queue is half full, the
+loader combines adjacent continuous stick updates from the same controller.
+It keeps the latest sample and time in the existing queue slot. Center
+crossings, direction reversals, changes into or out of full travel, trigger
+changes and D-pad changes remain separate. Full travel uses stick radius
+so diagonal input counts too. Bursts of unrelated events can still fill
+the queue.
+
+The device-free queue test includes a steering sweep under constant trigger
+pressure, a reversal, a button hold, a trigger swap and a stop. It also
+checks diagonal travel, separate controllers and normal queue behavior.
+The button and triggers are synthetic examples. Verify acceleration, any
+braking action and dismount bindings in a playable scene before mapping them.

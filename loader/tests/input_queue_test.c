@@ -259,10 +259,117 @@ static void check_drag(in_queue *q) {
     CHECK(!tokens && !reserved_ups);
 }
 
+// A stalled reader can receive hundreds of stick changes before it drains.
+// Keep turns and a held button visible while the throttle stays depressed.
+static void check_steering(in_queue *q) {
+    pad_state pad = {0};
+    XINPUT_GAMEPAD g = {.bRightTrigger = 255};
+    in_event *e;
+    for (int i = 0; i < 800; ++i) {
+        g.sThumbLX = 12000 + i * 20;
+        pad_events(0, &pad, g, false);
+    }
+    float last = pad.axes[0];
+    g.sThumbLX = -24000;
+    pad_events(0, &pad, g, false);
+    g.wButtons = XINPUT_GAMEPAD_B; // synthetic hold, independent of game bindings
+    for (int i = 0; i < 100; ++i) pad_events(0, &pad, g, false);
+    g.wButtons = 0;
+    pad_events(0, &pad, g, false);
+    g.bRightTrigger = 0;
+    g.bLeftTrigger = 220;
+    pad_events(0, &pad, g, false);
+    pad_events(0, &pad, (XINPUT_GAMEPAD){0}, false);
+    int down = 0, up = 0, turns = 0, swap = 0;
+    bool centered = false;
+    float before = 0;
+    CHECK(tokens <= QUEUE_LIMIT && !reserved_ups);
+    while (sh_AInputQueue_getEvent(q, &e) == 0) {
+        if (e->type == 1) {
+            CHECK(e->keycode == 97 && turns == 1);
+            if (e->action == 0) down++;
+            else if (e->action == 1 && down == 1) up++;
+        } else {
+            CHECK(e->source == JOYSTICK && e->axes[0] == e->x[0]);
+            if (e->axes[0] > 0) before = e->axes[0];
+            if (e->axes[0] < 0 && e->axes[18] == 1) turns++;
+            if (e->axes[0] < 0 && !e->axes[18] && e->axes[17] > 0) swap++;
+            centered = !e->axes[0] && !e->axes[17] && !e->axes[18];
+        }
+        sh_AInputQueue_finishEvent(q, e, 1);
+    }
+    CHECK(before == last && before > 0.8f);
+    CHECK(turns == 1);
+    CHECK(down == 1 && up == 1);
+    CHECK(swap == 1);
+    CHECK(centered && !tokens && !reserved_ups);
+}
+
+
+// Preserve device boundaries, sign changes, max travel and trigger changes.
+// Only the last two same-direction updates may share a queue entry.
+static void check_steering_boundaries(in_queue *q) {
+    pad_state pads[2] = {0};
+    for (int i = 0; i < QUEUE_LIMIT / 2; ++i) input_scroll(0, 0, 1);
+    int base = tokens;
+    XINPUT_GAMEPAD g = {.sThumbLX = 15000};
+    for (int id = 0; id < 2; ++id) pad_events(id, &pads[id], g, false);
+    g.sThumbLX = 17000;
+    for (int id = 0; id < 2; ++id) pad_events(id, &pads[id], g, false);
+    CHECK(tokens == base + 4);
+    g.sThumbLX = 32767;
+    pad_events(1, &pads[1], g, false);
+    g.sThumbLX = 26000;
+    pad_events(1, &pads[1], g, false);
+    g.sThumbLX = -20000;
+    pad_events(1, &pads[1], g, false);
+    g.bRightTrigger = 128;
+    pad_events(1, &pads[1], g, false);
+    g.bRightTrigger = 160;
+    pad_events(1, &pads[1], g, false);
+    CHECK(tokens == base + 9);
+    g.sThumbLX = -18000;
+    pad_events(1, &pads[1], g, false);
+    g.sThumbLX = -16000;
+    pad_events(1, &pads[1], g, false);
+    CHECK(tokens == base + 10);
+    for (int id = 0; id < 2; ++id) pad_events(id, &pads[id], (XINPUT_GAMEPAD){0}, false);
+    in_event *e;
+    while (sh_AInputQueue_getEvent(q, &e) == 0) sh_AInputQueue_finishEvent(q, e, 1);
+    CHECK(!tokens && !reserved_ups);
+
+    // Diagonal full travel is a radial boundary even if neither axis is 1.
+    for (int i = 0; i < QUEUE_LIMIT / 2; ++i) input_scroll(0, 0, 1);
+    const SHORT diagonal[] = {12000, 16000, 26000, 16000, 12000};
+    for (size_t i = 0; i < _countof(diagonal); ++i) {
+        g = (XINPUT_GAMEPAD){.sThumbLX = diagonal[i], .sThumbLY = diagonal[i]};
+        pad_events(0, &pads[0], g, false);
+    }
+    pad_events(0, &pads[0], (XINPUT_GAMEPAD){0}, false);
+    int peaks = 0;
+    while (sh_AInputQueue_getEvent(q, &e) == 0) {
+        if (e->source == JOYSTICK && hypotf(e->axes[0], e->axes[1]) > 0.99999f) peaks++;
+        sh_AInputQueue_finishEvent(q, e, 1);
+    }
+    CHECK(peaks == 1 && !tokens && !reserved_ups);
+
+    // A short, healthy queue must retain every steering sample.
+    for (int i = 0; i < 32; ++i) {
+        g = (XINPUT_GAMEPAD){.sThumbLX = 15000 + i};
+        pad_events(0, &pads[0], g, false);
+    }
+    pad_events(0, &pads[0], (XINPUT_GAMEPAD){0}, false);
+    CHECK(tokens == 33);
+    while (sh_AInputQueue_getEvent(q, &e) == 0) sh_AInputQueue_finishEvent(q, e, 1);
+    CHECK(!tokens && !reserved_ups);
+}
+
 
 int main(void) {
     in_queue *q = input_queue();
     InterlockedExchange(&g_queue_live, 1); // attachLooper would poll physical devices
+    check_steering(q);
+    check_steering_boundaries(q);
     check_drag(q);
     check_partial_stops(q);
     check_axis_swap(q);
