@@ -5,6 +5,7 @@
 // Nothing here reuses the phone's identity: the device id is generated locally.
 #include "common.h"
 #include "jni.h"
+#include "orbit_list.h"
 #include <windows.h>
 #include <bcrypt.h>
 #include <stdio.h>
@@ -108,6 +109,30 @@ static long long free_space_bytes(void) {
     return GetDiskFreeSpaceExW(root, &avail, NULL, NULL) ? (long long)avail.QuadPart : 0;
 }
 
+static orbit_entry *orbit_batch(const char *req, const char *list, const char *end, int *count) {
+    const char *close = strchr(list, '}');
+    char root[512], file[512], num[32], offset[32], size[32];
+    if (!close || !json_str(req, end, "rooturl", root, sizeof root) ||
+        !json_str(list, close, "filelist", file, sizeof file) ||
+        !json_str(list, close, "count", num, sizeof num) ||
+        !json_str(list, close, "offset", offset, sizeof offset) ||
+        !json_str(list, close, "size", size, sizeof size) ||
+        strcmp(offset, "0") || strcmp(size, "0") ||
+        strcmp(file, "/storage/emulated/0/Android/data/com.netease.g108na/files/LocalData/Patch/orbit.txt"))
+        return NULL;
+    char *tail;
+    long rows = strtol(num, &tail, 10);
+    if (*tail || rows <= 0 || rows > 4096) return NULL;
+    wchar_t local[2048];
+    if (!vfs_translate(file, local, 2048)) return NULL;
+    FILE *f = _wfopen(local, L"rb");
+    if (!f) return NULL;
+    orbit_entry *batch = orbit_read_list(f, root, (unsigned)rows);
+    fclose(f);
+    if (batch) *count = (int)rows;
+    return batch;
+}
+
 static DWORD WINAPI orbit_task(void *arg) {
     char *req = arg;
     const char *end = req + strlen(req);
@@ -119,20 +144,31 @@ static DWORD WINAPI orbit_task(void *arg) {
     jni_cb_finish on_file = (jni_cb_finish)elf_sym(g_game, "Java_com_netease_messiah_Channel_NativeOnDownloadFinish");
     jni_cb_str on_json = (jni_cb_str)elf_sym(g_game, "Java_com_netease_messiah_Channel_NativeOnDownloadFinishJson");
     const char *files = strstr(req, "\"downfile\"");
+    const char *list = strstr(req, "\"downlist\"");
+    int rows = 0;
+    orbit_entry *batch = list && in_ram ? orbit_batch(req, list, end, &rows) : NULL;
+    if (list && !batch) LOGW("sdk: unsupported or unreadable Orbit list");
+    if (batch) LOGI("sdk: Orbit list with %d files", rows);
     int total = 0, ok = 0;
     long long total_bytes = 0;
-    for (const char *p = files ? strchr(files, '[') : NULL; p && (p = strchr(p, '{')); ) {
-        const char *obj_end = strchr(p, '}');
-        if (!obj_end) break;
+    const char *p = files && !list ? strchr(files, '[') : NULL;
+    while (total < rows || (p && (p = strchr(p, '{')))) {
         char url[1024], filepath[512], esc_path[1100], esc_url[2100];
-        json_str(p, obj_end, "targeturl", url, sizeof url);
-        json_str(p, obj_end, "filepath", filepath, sizeof filepath);
-        p = obj_end + 1;
+        if (batch) {
+            strcpy(url, batch[total].url);
+            strcpy(filepath, batch[total].path);
+        } else {
+            const char *obj_end = strchr(p, '}');
+            if (!obj_end) break;
+            json_str(p, obj_end, "targeturl", url, sizeof url);
+            json_str(p, obj_end, "filepath", filepath, sizeof filepath);
+            p = obj_end + 1;
+        }
         total++;
         char *data = NULL;
         size_t len = 0;
         int status = net_local_http_get(url, &data, &len);
-        int code = status == 200 ? 0 : 11;  // 11: connection error (DownloadListenerProxy.getErrorMessage)
+        int code = status == 200 && len <= INT32_MAX && (!batch || len) ? 0 : 11;
         LOGI("sdk: orbit %s -> HTTP %d, %zu bytes%s", url, status, len, in_ram ? " (in memory)" : "");
         if (!code) { ok++; total_bytes += (long long)len; }
         else { free(data); data = NULL; len = 0; }
@@ -157,12 +193,13 @@ static DWORD WINAPI orbit_task(void *arg) {
         }
         free(data);
     }
+    free(batch);
     char msg[1024];
     snprintf(msg, sizeof msg,
              "{\"type\": \"job\", \"code\": %d, \"finished\": %d, \"size\": %lld, \"bytes\": %lld, \"filename\": \"__DOWNLOAD_END__\", "
              "\"filepath\": \"__DOWNLOAD_END__\", \"error\": \"\", \"sessionid\": \"\", \"downloadid\": \"%s\", "
              "\"orbitid\": \"\", \"freespace\": %lld}",
-             ok == total ? 0 : 11, ok, total_bytes, total_bytes, downloadid, free_space_bytes());
+             total && ok == total ? 0 : 11, ok, total_bytes, total_bytes, downloadid, free_space_bytes());
     // The engine (Channel.NativeOnDownloadFinish -> AccountManager) routes on "type": "task" = one file,
     // "job"/"global" = the whole request, forwarded to the launcher's job callback.
     LOGI("sdk: orbit -> NativeOnDownloadFinish %s", msg);
