@@ -71,6 +71,13 @@ def test(exe, cwd):
         (["--silent-audio", "--test-audio"], 0),
         (["--test-audio", "--invalid-option"], 2),
         (["--test-audio", "--width"], 2),
+        (["--test-audio", "--width", "--silent-audio"], 2),
+        (["--test-audio", "--height", "--silent-audio"], 2),
+        (["--test-audio", "--run-seconds", "--silent-audio"], 2),
+        (["--test-audio", "--log-level", "--silent-audio"], 2),
+        (["--test-audio", "--width", "--silent-mix-stats"], 2),
+        (["--test-audio", "--width", "--invalid-option"], 2),
+        (["--test-audio", "--silent-audio", "--width", "1280"], 0),
         (["--silent-audio"], 2),
     ]
     for args, expected in cases:

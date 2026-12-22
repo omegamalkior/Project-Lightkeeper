@@ -6,6 +6,10 @@ Use `--silent-audio` to run the mixer without opening a Windows sound device.
 The self-test accepts the flag in either order. It parses the full command
 line before starting playback and initializes the log clock without a data folder.
 An invalid option exits with status 2 before the self-test starts.
+If a flag such as `--width` lacks a value, a following `--silent-audio`
+cannot serve as that value. The command exits before opening a device.
+Prefix a relative filename beginning with two hyphens with `.\` to
+distinguish it from a flag.
 
 ```console
 drloader --test-audio --silent-audio
