@@ -84,3 +84,32 @@ buttons:
 | LEFT | Game key 0x7c down (`+0x3cae301`), then up (`+0x3cae2b9`) |
 | RT | Axis message (`+0x3cae4dd`) with the right trigger at 1.0, then 0 |
 | A | Game key 0x59 down, then up (`+0x3cada5f`) |
+
+## Checking movement after the queue fix
+
+Two offline runs with client 1.3.61482375 used the input code at 4736e82.
+The test harness replaced hardware polling with a simulated left stick and
+disabled motor output and audio. It repeated forward, center, right, center
+at two-second intervals. The client displayed controller prompts.
+
+| Title screen test | Reads per stick axis | Forward / right / center events delivered |
+|---|---:|---:|
+| Default local server | 123 | 32 / 31 / 63 |
+| Local viper.txt returned an empty JSON object | 85 | 22 / 22 / 44 |
+
+The first run showed an empty server field. Starting returned error 10050.
+In the second run the request succeeded twice but Switch Server stayed empty.
+An empty response supplied no selectable world. The expected response format
+and the cause of the empty list remain unverified.
+
+These counts measure different stages of input delivery. Neither the event
+counts nor the controller prompts establish that a character moved. The
+standalone queue test covers saturation separately.
+
+For an in-world pass, first confirm a selectable local server and a controllable
+character on level ground. Record the idle position and camera heading.
+Hold forward for two seconds, center for two, then repeat to the right.
+Check displacement relative to the camera and compare both stops with idle
+drift after deceleration. Repeat with a stationary camera and a deliberately
+busy input queue. Record any continued movement after centering separately
+from a missed start. Physical controller behavior still needs a hardware test.
