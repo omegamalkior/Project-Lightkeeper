@@ -483,7 +483,7 @@ class GateSession:
         # a str in the character list (LoginManager.OnAvatarDataPushed: strRoleid = v["roleid"]);
         # ten digits (Account._IsTenDigitNumber).
         roleid = random.randrange(10 ** 9, 10 ** 10)
-        avatar = dict(param, roleid=str(roleid), name=name, prefabID=prefab_id, login_step=LOGIN_STEP_DONE,
+        avatar = dict(param, roleid=str(roleid), name=name, prefabID=prefab_id, level=1, login_step=LOGIN_STEP_DONE,
                       tutorial_complete=False, first_game=True, createTime=int(time.time()))
         DB.add_avatar(avatar)
         self.entity_call("OnCreateAvatarResult", 0, roleid)
@@ -499,10 +499,14 @@ class GateSession:
         """Experimental: create the player's entity (PlayerAvatar). DRGATE_AVATAR=0 turns it off."""
         if os.environ.get("DRGATE_AVATAR", "1") == "1":
             avatar = DB.avatars().get(str(roleid), {})
+            # Older saves have no level. PlayerAvatar expects a positive integer.
+            level = avatar.get("level", 1)
+            if type(level) is not int or level < 1:
+                level = 1
             props = {"charid": avatar.get("prefabID", ""), "name": avatar.get("name", ""),
                      "uid": int(roleid), "aid": 1,
                      "bodyType": avatar.get("bodyType", 0), "voice": avatar.get("voice", 0),
-                     "pronoun": avatar.get("pronoun", 0), "level": 1,
+                     "pronoun": avatar.get("pronoun", 0), "level": level,
                      # MainBloodNewUI.SetHpProgress divides by maxhp
                      "hp": 100.0, "maxhp": 100.0, "shield": 100.0, "maxshield": 100.0,
                      # the playable character (ReliquaryData key); skills and jumps come from it
@@ -721,7 +725,8 @@ class GateDb:
         self.path = path
         self.data = {"avatars": {}}
         if os.path.exists(path):
-            self.data = json.load(open(path, encoding="utf-8"))
+            with open(path, encoding="utf-8") as f:
+                self.data = json.load(f)
 
     def save(self):
         tmp = self.path + ".tmp"
