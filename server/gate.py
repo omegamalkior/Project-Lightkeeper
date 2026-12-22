@@ -511,6 +511,12 @@ class GateSession:
                      "hp": 100.0, "maxhp": 100.0, "shield": 100.0, "maxshield": 100.0,
                      # the playable character (ReliquaryData key); skills and jumps come from it
                      "Reliquary_nowReliquaryID": int(os.environ.get("DRGATE_RELIQUARY", "108"))}
+            # Server-side state only. Do not invent client property names or
+            # leak the private equipment store through the character list.
+            self.primary_weapon = None
+            if avatar:
+                character = props["Reliquary_nowReliquaryID"]
+                self.primary_weapon = DB.primary_weapon(roleid, character)
             self.avatar_id = self.area_create(os.environ.get("DRGATE_AVATAR_CLASS", "PlayerAvatar"), props)
             spaceno = int(os.environ.get("DRGATE_SPACENO", "100101"))
             if spaceno:
@@ -748,6 +754,50 @@ class GateDb:
     def add_avatar(self, avatar):
         self.data["avatars"][avatar["roleid"]] = avatar
         self.save()
+
+    def primary_weapon(self, roleid, character):
+        """Resolve the equipped copy in this role's own bag on every login."""
+        state = self.data.get("equipment_v1", {}).get(str(roleid), {})
+        copy_id = state.get("primary", {}).get(str(character))
+        if copy_id is None:
+            return None
+        definition = state.get("weapons", {}).get(copy_id)
+        if type(definition) is not int or definition <= 0:
+            raise ValueError("Primary slot refers to an invalid weapon")
+        return copy_id, definition
+
+    def grant_and_equip_primary(self, roleid, character, copy_id, definition):
+        """Trusted offline grant. Reuse the copy ID when retrying an award.
+
+        A swap changes the selected copy without consuming the previous one.
+        The caller is responsible for confirming the weapon fits this character.
+        """
+        role = str(roleid)
+        if role not in self.data["avatars"]:
+            raise ValueError("Unknown role")
+        if not isinstance(copy_id, str) or not copy_id.strip():
+            raise ValueError("Missing weapon copy ID")
+        if any(type(i) is not int or i <= 0 for i in (definition, character)):
+            raise ValueError("Expected positive definition and character IDs")
+        store = self.data.get("equipment_v1", {})
+        state = store.get(role, {})
+        weapons = state.get("weapons", {})
+        slots = state.get("primary", {})
+        if copy_id in weapons and weapons[copy_id] != definition:
+            raise ValueError("Weapon copy ID already assigned")
+        if weapons.get(copy_id) == definition and slots.get(str(character)) == copy_id:
+            return
+        updated = {**state, "weapons": {**weapons, copy_id: definition},
+                   "primary": {**slots, str(character): copy_id}}
+        # Commit ownership and selection in the same replacement as the rest
+        # of the save. A failed write must not change the live session.
+        previous = self.data
+        self.data = {**previous, "equipment_v1": {**store, role: updated}}
+        try:
+            self.save()
+        except Exception:
+            self.data = previous
+            raise
 
 
 DB = GateDb(os.environ.get("DRGATE_DB", os.path.join(os.path.dirname(os.path.abspath(__file__)), "..",
