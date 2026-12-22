@@ -55,6 +55,31 @@ class GameProfileTest(unittest.TestCase):
         self.assertEqual(self.before, Path(str(self.file) + ".previous").read_bytes())
         self.assertFalse((self.folder / "lightkeeper-progress.json").exists())
 
+    def test_item_only_inventory_stays_read_only_until_first_equipment_change(self):
+        items = {"sample": 2}
+        self.legacy["equipment_v1"] = {"11": {"items": items, "extra": 3}}
+        before = json.dumps(self.legacy).encode()
+        self.file.write_bytes(before)
+        db = self.reopen()
+        self.assertIsNone(db.primary_weapon(11, 9))
+        with self.assertRaises(InvalidSave):
+            db.equip_primary(11, 9, "absent")
+        self.assertEqual(self.file.read_bytes(), before)
+        self.assertTrue(db.grant_and_equip_primary(11, 9, "first", 55))
+        self.assertEqual(self.reopen().data["equipment_v1"]["11"],
+                         {"items": items, "extra": 3, "weapons": {"first": 55}, "primary": {"9": "first"}})
+
+    def test_item_only_inventory_never_masks_a_partial_or_invalid_weapon_map(self):
+        for state in ({"items": {}, "weapons": {}}, {"items": {}, "primary": {}},
+                      {"items": [], "primary": None}, {"items": {"a": -1}}, {"items": {"a": True}}, {}):
+            with self.subTest(state=state):
+                self.legacy["equipment_v1"] = {"11": state}
+                before = json.dumps(self.legacy).encode()
+                self.file.write_bytes(before)
+                with self.assertRaises(InvalidSave):
+                    self.reopen()
+                self.assertEqual(self.file.read_bytes(), before)
+
     def test_equipment_handler_cannot_erase_newer_claims_or_reselect_old_copy(self):
         stale = self.reopen()
         self.db.award_team_xp(11, "demo", 55)

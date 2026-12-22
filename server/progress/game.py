@@ -40,6 +40,13 @@ def _validate_game(game):
     for records in game.get("local_missions", {}).values():
         check(all(type(record) is dict for record in records.values()), "Invalid mission record")
     for state in game.get("equipment_v1", {}).values():
+        if "weapons" not in state and "primary" not in state:
+            # Earlier inventory writers could save only item stacks. Leave
+            # both weapon maps absent until a producer needs them.
+            items = state.get("items")
+            check(type(items) is dict and all(key.strip() and type(count) is int and count >= 0
+                                              for key, count in items.items()), "Invalid item-only inventory")
+            continue
         weapons, slots = state.get("weapons"), state.get("primary")
         check(type(weapons) is dict and type(slots) is dict, "Invalid equipment record")
         check(all(key.strip() and _positive(value) for key, value in weapons.items()),

@@ -22,6 +22,11 @@ one. A request without a slot still creates a new character. The displayed
 role, equipped weapon and saved vitals all follow the final character
 selection, including a trial reward.
 
+An older inventory can contain item stacks without either weapon map.
+Reading that inventory leaves it unequipped and does not rewrite the file.
+If just one weapon map is missing, loading fails to avoid silently discarding
+an existing selection.
+
 The existing `avatars`, `local_missions`, `team_progress` and `equipment_v1`
 sections appear through `system("avatar")`, `system("missions")`,
 `system("team")` and `system("equipment")` for the selected role. These are
