@@ -109,23 +109,6 @@ sh_longjmp:
     mov rsp, [rdi+48]
     jmp qword ptr [rdi+56]
 
-// long double functions: SysV returns long double in st(0) (x87). We compute a double and load it.
-.macro LD_RETURN name, impl
-.globl \name
-.p2align 4
-\name:
-    sub rsp, 24
-    call \impl
-    movsd [rsp], xmm0
-    fld qword ptr [rsp]
-    add rsp, 24
-    ret
-.endm
-
-LD_RETURN sh_strtold,   shc_strtod
-LD_RETURN sh_strtold_l, shc_strtod
-LD_RETURN sh_wcstold,   shc_wcstod
-
 // ---- SysV -> Microsoft x64 call bridge (Vulkan). Per-function stubs load the real target into rax
 // and jump here. Vulkan passes no structs by value, so every argument is one 8-byte slot: up to 16
 // are forwarded (reading a few extra caller stack slots is harmless). rdi/rsi/xmm6-15 are callee-

@@ -119,6 +119,14 @@ static DWORD WINAPI orbit_task(void *arg) {
     jni_cb_finish on_file = (jni_cb_finish)elf_sym(g_game, "Java_com_netease_messiah_Channel_NativeOnDownloadFinish");
     jni_cb_str on_json = (jni_cb_str)elf_sym(g_game, "Java_com_netease_messiah_Channel_NativeOnDownloadFinishJson");
     const char *files = strstr(req, "\"downfile\"");
+    if (!files) {
+        // The in-game download centre ("type": "patch") sends "downlist" instead: a list of archives that only
+        // NetEase's CDN has. Told that the job is finished, the game finds them missing and asks again at once,
+        // 100 to 300 times a second. Leave the request open, like a download that is still waiting.
+        LOGW("sdk: orbit: resource packs cannot be downloaded offline; request left open");
+        free(req);
+        return 0;
+    }
     int total = 0, ok = 0;
     long long total_bytes = 0;
     for (const char *p = files ? strchr(files, '[') : NULL; p && (p = strchr(p, '{')); ) {
@@ -226,11 +234,35 @@ H(h_login) {
 H(h_hasLogin) { RET_BOOL(g_logged_in ? 1 : 0); }
 H(h_getAuthTypeName) { RET_OBJ(jni_new_string("guest")); }
 
+// ---- word filter ----
+// The game asks the SDK whether a text or a name may be shown. Its text fields wait for the answer, and only
+// one request is under way at a time, so without an answer all later ones wait too. Here, everything passes.
+#define REVIEW_PASS 200  // ReviewWordsResultCode.PASS in the scripts
+typedef SYSV void (*jni_cb_int_str)(void *env, jobj *self, int32_t id, jobj *json);
+static DWORD WINAPI review_task(void *arg) {
+    jni_cb_int_str on_result = (jni_cb_int_str)elf_sym(g_game, "Java_com_netease_messiah_Channel_NativeOnReviewResult");
+    char json[64];
+    snprintf(json, sizeof json, "{\"code\":%d,\"message\":\"\"}", REVIEW_PASS);
+    if (on_result) on_result(g_jni_env, android_singleton("com/netease/messiah/Channel"), (int32_t)(intptr_t)arg, jni_new_string(json));
+    return 0;
+}
+static jval review_pass(int32_t id) {  // the answer comes from another thread, as with the SDK
+    HANDLE t = CreateThread(NULL, 4 << 20, review_task, (void *)(intptr_t)id, 0, NULL);
+    if (t) CloseHandle(t);
+    return (jval){ 0 };
+}
+H(h_reviewWords) { return review_pass(a[3].i); }     // text, level, channel, request id
+H(h_reviewNickName) { return review_pass(a[1].i); }  // name, request id
+
 H(h_extendFunc) {  // generic SDK extension calls: record in full to learn which need an answer
     LOGI("sdk: extendFunc %s", jni_str(a[0].l));
     jval r = { 0 };
     return r;
 }
+
+// Analytics, floating windows and other things of the SDK that have no use here
+H(h_not_needed) { return (jval){ 0 }; }
+H(h_getIMEI) { RET_OBJ(jni_new_string("")); }  // apps get none since Android 10
 
 void sdk_register(void) {
     load_udid();
@@ -242,10 +274,15 @@ void sdk_register(void) {
     jni_register("com/netease/messiah/Channel", "login", "*", h_login);
     jni_register("com/netease/messiah/Channel", "extendFunc", "*", h_extendFunc);
     jni_register("com/netease/messiah/Channel", "hasLogin", "*", h_hasLogin);
+    jni_register("com/netease/messiah/Channel", "reviewWords", "(Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;I)V", h_reviewWords);
+    jni_register("com/netease/messiah/Channel", "reviewNickName", "(Ljava/lang/String;I)V", h_reviewNickName);
     jni_register("com/netease/messiah/Channel", "getAuthTypeName", "*", h_getAuthTypeName);
     jni_register("com/netease/messiah/Channel", "downloadExtendFunc", "*", h_downloadExtendFunc);
     jni_register("com/netease/messiah/Channel", "initOrbit", "*", h_initOrbit);
     jni_register("com/netease/messiah/Dump", "PostInfoWithIdentifier", "*", h_postInfo);
+    static const char *const not_needed[] = { "trackCustomEvent", "uploadUserInfo", "startEnvironment", "showCompactView", "gameSuccessLogin" };
+    for (size_t i = 0; i < sizeof not_needed / sizeof *not_needed; i++) jni_register("com/netease/messiah/Channel", not_needed[i], "*", h_not_needed);
+    jni_register("com/netease/messiah/Channel", "getIMEI", "*", h_getIMEI);
 }
 
 // Called once the activity is running: the Java SDK would now report that it finished initializing.

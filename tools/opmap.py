@@ -15,8 +15,8 @@
 #     named from their handlers in _PyEval_EvalFrameDefault: the computed-goto table
 #     (opcode_targets, 256 relocated pointers into the interpreter) gives each handler, and the
 #     handlers were identified by what they do (strings they use, the type flag they test, the
-#     frame/code fields they touch). HANDLERS below lists them by address in this libGame.so build
-#     (client 1.3.61482375); the numbers themselves are always read from the user's binary.
+#     frame/code fields they touch). HANDLERS below lists them by their distance from the label for
+#     unknown opcodes; the numbers themselves are always read from the user's binary.
 # The result is derived from the user's copy of the game: it stays in runtime/, like the dump.
 import collections, json, os, subprocess, sys
 from elftools.elf.elffile import ELFFile
@@ -26,24 +26,25 @@ args = [a for a in sys.argv[1:] if not a.startswith('--')]
 dump, lib, out = args[:3]
 py311 = sys.argv[sys.argv.index('--py311') + 1]
 
-# handler address (libGame.so) -> opcode, with the evidence
+# Distance of the handler from the label for unknown opcodes, which follows all of them -> opcode, with the evidence.
+# Clients 1.3.61482375 and 1.4.64158322 have the same interpreter at different addresses.
 HANDLERS = {
-    0x2bc5cd1: 'SETUP_ANNOTATIONS',  # frame f_locals, item "__annotations__", creates a dict
-    0x2bc983f: 'MATCH_SEQUENCE',     # test tp_flags & Py_TPFLAGS_SEQUENCE (0x20)
-    0x2bc7a58: 'CHECK_EG_MATCH',     # issubclass checks of the except* type, exception group match
-    0x2bc98a6: 'GET_LEN',            # PyObject_Size + PyLong_FromSsize_t
-    0x2bc97d8: 'MATCH_MAPPING',      # test tp_flags & Py_TPFLAGS_MAPPING (0x40)
-    0x2bc92ed: 'MATCH_KEYS',         # match_keys(): "%.200s is not a mapping"
-    0x2bc3409: 'GET_ANEXT',          # "'async for' requires an iterator with __anext__ method"
-    0x2bc32df: 'GET_AITER',          # "'async for' requires an object with __aiter__ method"
-    0x2bc3f81: 'END_ASYNC_FOR',      # PyErr_GivenExceptionMatches(exc, StopAsyncIteration)
-    0x2bc3ec9: 'PREP_RERAISE_STAR',  # _PyExc_PrepReraiseStar (exceptions.c)
-    0x2bc2c3b: 'PRINT_EXPR',         # "lost sys.displayhook"
-    0x2bc5218: 'DELETE_DEREF',       # cell = localsplus[oparg]; cell->ob_ref = NULL
-    0x2bc52ae: 'LOAD_CLASSDEREF',    # name = co_localsplusnames[oparg], looked up in f_locals
-    0x2bc4a24: 'DELETE_GLOBAL',      # PyDict_DelItem(globals, name)
-    0x2bc5977: 'SET_UPDATE',         # _PySet_Update (setobject.c)
-    0x2bc9363: 'MATCH_CLASS',        # "called match pattern must be a type"
+    0x88e4: 'SETUP_ANNOTATIONS',  # frame f_locals, item "__annotations__", creates a dict
+    0x4d76: 'MATCH_SEQUENCE',     # test tp_flags & Py_TPFLAGS_SEQUENCE (0x20)
+    0x6b5d: 'CHECK_EG_MATCH',     # issubclass checks of the except* type, exception group match
+    0x4d0f: 'GET_LEN',            # PyObject_Size + PyLong_FromSsize_t
+    0x4ddd: 'MATCH_MAPPING',      # test tp_flags & Py_TPFLAGS_MAPPING (0x40)
+    0x52c8: 'MATCH_KEYS',         # match_keys(): "%.200s is not a mapping"
+    0xb1ac: 'GET_ANEXT',          # "'async for' requires an iterator with __anext__ method"
+    0xb2d6: 'GET_AITER',          # "'async for' requires an object with __aiter__ method"
+    0xa634: 'END_ASYNC_FOR',      # PyErr_GivenExceptionMatches(exc, StopAsyncIteration)
+    0xa6ec: 'PREP_RERAISE_STAR',  # _PyExc_PrepReraiseStar (exceptions.c)
+    0xb97a: 'PRINT_EXPR',         # "lost sys.displayhook"
+    0x939d: 'DELETE_DEREF',       # cell = localsplus[oparg]; cell->ob_ref = NULL
+    0x9307: 'LOAD_CLASSDEREF',    # name = co_localsplusnames[oparg], looked up in f_locals
+    0x9b91: 'DELETE_GLOBAL',      # PyDict_DelItem(globals, name)
+    0x8c3e: 'SET_UPDATE',         # _PySet_Update (setobject.c)
+    0x5252: 'MATCH_CLASS',        # "called match pattern must be a type"
 }
 
 # --- 1. alignment (the compiling runs in CPython 3.11) ---
@@ -138,12 +139,12 @@ for off in sorted(rel):
             targets = v; print(f'opcode_targets at {off:#x}', file=sys.stderr); break
 if targets is None: sys.exit('opcode_targets not found')
 for g in range(256):
-    if deopt[g] == g and g not in table and targets[g] in HANDLERS:
-        table[g] = OPMAP[HANDLERS[targets[g]]]
+    if deopt[g] == g and g not in table and unk - targets[g] in HANDLERS:
+        table[g] = OPMAP[HANDLERS[unk - targets[g]]]
 
 base_ops = [g for g in range(256) if deopt[g] == g]
 missing = [g for g in base_ops if g not in table and g != 0]
-if missing: print('base opcodes still unnamed:', [f'{g:#04x} handler {targets[g]:#x}' for g in missing], file=sys.stderr)
+if missing: print('base opcodes still unnamed:', [f'{g:#04x} handler {targets[g]:#x} (distance {unk - targets[g]:#x})' for g in missing], file=sys.stderr)
 names = {}
 for g in range(256):
     b = deopt[g]

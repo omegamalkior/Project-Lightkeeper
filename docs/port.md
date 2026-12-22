@@ -58,15 +58,16 @@ Verified along the way:
 Loader components (`loader/src`):
 - `elf.c`: ELF64 mapping, RELA relocations, symbol resolution (shim → other lib → weak NULL → stub), runtime fs→gs patch, protections.
 - `stubs.c`: dynamically generated thunks that log every call to an unimplemented function (`--strict` aborts).
-- `asm_sysv.S`: SysV variadic entry points (printf/scanf/log), setjmp/longjmp, long double via x87.
+- `asm_sysv.S`: SysV variadic entry points (printf/scanf/log), setjmp/longjmp.
 - `shim_*.c`: bionic on Win32: memory/mmap, strings, stdlib, math, ctype/UTF-32 wchar, printf engine over SysV va_list, stdio, fd/files/directories/stat with Linux layouts, pthreads (bionic sizes and static initializers), time, dl*, syscall (futex, getrandom, open…), properties.
 - `vfs.c`: Android paths → `runtime\{internal,external,obb,sdcard,rootfs}` (overridable in `runtime\vfs.ini`) + synthetic `/proc` and `/sys` files and `/dev/urandom`.
 - `crash.c`: crash handler that symbolizes against the game's exports and scans the stack.
 
 Known simplifications (revisit if they cause trouble):
 - `thread_local` destructors (`__cxa_thread_atexit_impl`) are not run; signals are never delivered.
-- RELRO is not write-protected; `pread` moves the file pointer; errorcheck mutexes behave as recursive.
-- `scanf` delegates to the CRT, collecting up to 24 pointers; `%Lf` is read as double.
+- RELRO is not write-protected; errorcheck mutexes behave as recursive.
+- Creating a file below a missing folder creates the folder: a dump may lack folders that Android creates for every app.
+- `long double` is calculated as `double`: `%Lf` and `strtold` keep 53 bits. On Android x86_64 it is an IEEE binary128 in an SSE register, not an x87 number.
 
 ## M2 status: COMPLETE (2026-12-21)
 
@@ -99,17 +100,22 @@ Added in M2:
     - Static `Build`/`Build$VERSION` fields.
     - `X.getInstance()` singletons.
     - `MessiahNativeActivity.getAppFileDirectory()` → `/storage/emulated/0/Android/data/com.netease.g108na/files`, `getDeviceInfo`, `getDensityDpi`, `obbMpkExists`=false.
+    - `Platform.getBatteryLevel()` (in percent), `isBatteryCharging()`, `isLowPowerMode()`: the PC's own battery.
+    - `Platform.getDeviceInfo()`: `brand#model#Android version`. The scripts split it at `#` and look for the model in their lists of known devices (graphics level, frame rates, notch, tablet layout). The engine keeps the answer in a 256-byte buffer, and while that is empty it asks again every time.
+    - Accepted without effect: analytics, floating windows and similar calls to `Channel`, `Push` and `Dump`.
 - **APK** (`apk.c`): our own ZIP reader plus inflate. `AAssetManager`/`AAsset`/`AAssetDir`; `AAsset_openFileDescriptor64` gives an fd to `/data/app/com.netease.g108na/base.apk` + offset.
 - **Android NDK** (`shim_android.c`):
   - `ALooper` with real fd polling (pipes, eventfd).
   - `AConfiguration` (en/US).
   - Placeholder `ANativeWindow`; sensors absent.
 - **eventfd / epoll / poll** over our fds. Before, a stub `epoll_wait` made the game's event loop spin with 19 million calls.
+  - The game's asio loops register their descriptors edge-triggered (`EPOLLET`). Two threads run one: `io_manager` (the game server's socket) and `MainThread`. Reported as level-triggered, the wake-up eventfd (never read) and a writable socket are always ready, so both threads spun, together with 20 million `epoll_wait` calls in 10 s. `epoll_wait` now reports a change once, and again after the descriptor was used, re-armed or not ready.
+  - asio's timers rely on the timeout of `epoll_wait`, so its deadline must be exact. With `GetTickCount64` (steps of about 15.6 ms), timeouts of 4.5 ms took 8.3 ms and the frames came less evenly.
 - **Network disabled by design** (`shim_net.c`):
   - `socket`/`connect`/`getaddrinfo`/`gethost*` fail and are logged with the host name; address conversions work.
   - So far only `gethostbyname(127.0.0.1)` was observed. In an earlier run, a launcher script tried `GetServerTime` via `urlopen` and failed cleanly.
 - **Diagnostics**:
-  - `crash_dump_threads()`, called at the end of the run window, shows where every thread is.
+  - `crash_dump_threads()`, called at the end of the run window, shows where every thread is. It only copies registers and stack while a thread is suspended and logs after resuming it: the thread may hold the log's lock.
   - The crash handler also dumps the memory below `rsp`; that is how the `"es2"` name came out.
   - New tools: `tools/riprefs.py` (who references a global), `tools/callers.py` (who calls an address), `tools/dis.py` (annotated disassembly).
 
@@ -185,6 +191,8 @@ With `run.ps1 --run-seconds 90 --capture-frame 4500` the engine draws the full l
      - The other fields and the error codes come from the plain (not packed) Java SDK classes (`classes3-6.dex`), in `DownloadListenerProxy`: `code` 0 = success, 11 = connection error.
      - The server serves `g108na.update.easebar.com/pl/Global_<x>` from the dump's copy `LocalData/Patch/<x>`. `runtime/server_content/<host>/<path>` takes precedence. `Global_patch_forbidden.txt` → 404, as it should.
      - Result: **"patchmd5 version equal, skip patch ^_^"** → refresh-repository → shaders → **start-gameplay**.
+     - **The in-game download centre** uses the same call after the title screen when the copy lacks optional packs, but with `"type":"patch"` and, instead of `downfile`, `"downlist":{"filelist":".../LocalData/Patch/orbit.txt", "size":…, "count":…}` and a `rooturl`. The list names archives (`Global/big2_…`) that only the CDN has. Answered as a finished job, the game finds them missing and asks again at once, 100 to 300 times a second (a full log and a busy CPU). `sdk.c` leaves these requests open.
+     - **Optional packs** (voices, text languages, skins, story missions, ...). The game keeps the size of every pack in `LocalData/Patch/DownloadCenterInfo/<patch>/tag_size.txt` and the finished ones in `PackageTags_Has_Down.txt` next to it. Even a copy with everything from the download centre lacks some, and once the official servers close they cannot be downloaded any more (issue #23). `tools/packs.py` lists what your copy lacks.
   7. **Game start.** Script errors arrive through `Dump.PostInfoWithIdentifier` and are now logged in full (`sdk: game report`). Two loader bugs were fixed:
      - `localtime(0)` failed west of UTC (1969), because the CRT rejects dates before 1970. It raised `OSError EINVAL` in `Client/Public/Utils/TimeUtil.py`. `shim_time.c` now uses its own calendar arithmetic with Windows' time-zone rules; it also adds `timegm`.
      - `getFrameRate()` returned 0 (`ZeroDivisionError` in `GameConfig.ApplyFrameLimit`). It now returns the monitor's real refresh rate. `getTotalMemory()` returns RAM in MB.
@@ -200,6 +208,7 @@ With `run.ps1 --run-seconds 90 --capture-frame 4500` the engine draws the full l
      - The game requests `GET https://sm-g108-25he8v5o-prod-ws.nie.easebar.com:12104/xyq_service/login-server/auth?ns=6001&sauth_json=` (the "xyq_service"; `ns` 6001 = NA).
      - `LoginManager.OnXyqServerLogined` reads `sauth`, `token` and `pos` from the reply. With no `pos`, the queue screen appears ("Waiting to enter NA. 1 Lightbearers ahead of you"). With `pos: 0` it goes straight to `DoLoginGameServer2`.
      - The fields come from `tools/pycode.py`, which finds the live Python code objects in memory by their `co_qualname` and lists `co_consts`/`co_names`. It is read-only and does not decompile. In NetEase's build (Python 3.11+) the `str` header is 56 bytes.
+     - **Word filter.** For character names and most text fields, the game calls `Channel.reviewNickName(name, id)` or `Channel.reviewWords(text, level, channel, id)`. It expects the result through `Channel.NativeOnReviewResult(env, ch, id, json)`, with `code` and `message`. The codes are in `ReviewWordsResultCode` (read with `tools/pycode.py --dict`): 200 passed, 201 intercept, 202 shield, 206 replace (by `message`), 207 warning, 100 error. `sdk.c` lets everything pass. The scripts (`EnSDKManager`) send one `reviewWords` request at a time, so a missing answer blocks every later one.
   10. **Gate (next phase).** `GetServerIpPort` takes the game server's IP from the client's server list (34.86.93.193, ports 4502/4504/4505/4506).
       - The client tries **UDP** first (KCP: there are `kcp_*` and `fec_*` options) and then TCP.
       - First TCP message from the client: **6 bytes `02 00 00 00 00 00`**. It then waits ~25 s for a reply and closes.
@@ -299,6 +308,11 @@ With `run.ps1 --run-seconds 90 --capture-frame 4500` the engine draws the full l
     - `tools/pydis.py runtime/pycode_all.json runtime/opmap.json PATTERN [--file]` disassembles
       like `dis` (consts, names, locals, jumps, exception table); specialised instructions show as
       their base opcode with `*`.
+    - `tools/tables.py runtime/pycode_all.json [NAME ...]` prints the game's data tables
+      (`Client/Data/*.py`: spaces, map pins, items, weapons, quests, shops, seasons, ...) as JSON.
+      Each module passes one bytes constant to `taggeddict`; the format is described in the tool.
+      The tables name the ids and fields that the client expects from the server. The game loads
+      some of them only when it needs them. Like the dump, the output stays in `runtime/`.
     Findings so far: `AsioGateClient.connect_reply` only sets `status` (`ST_CONNECTED` when the
     type is `REPLYTYPE_CONNECTED`). `AsioGateClient` has **no Python `create_entity`**: the native
     gate client builds the entity from the classes registered with `asiocore.regist_class(name,
@@ -344,13 +358,19 @@ With `run.ps1 --run-seconds 90 --capture-frame 4500` the engine draws the full l
     - **Account login** follows the client: `AllowLoginNow(timestamp, zone, isFullLogin)` (the
       zone is a pytz name and sets the server time zone; schedule-based components fail without
       it), the client answers `LoginSAuth(...)` with the login server's token, the server replies
-      `OnLogin(sdkUid, token, aid:int)` and `GameDBAvatarsRet({roleid: info}, username)`. An empty
-      dict opens character creation; `AccountName.FetchNames(sex, onlyRandom, lang)` is answered
-      with `RefreshRandomNewName(usedNames, randomNames, registerName)` (our own generator).
+      `OnLogin(sdkUid, token, aid:int)` and `GameDBAvatarsRet({roleid: info}, username)`. A new
+      player gets an unfinished character (`login_step` M2Done), for which the client opens the
+      full role screen (body, face, hair, name). An empty dict does that only in client 1.3: with
+      isFullLogin, 1.4 asks for a character without a name by itself (`'noName': True`), and
+      without isFullLogin it opens only the name screen (issue #29).
+      `AccountName.FetchNames(sex, onlyRandom, lang)` is answered with
+      `RefreshRandomNewName(usedNames, randomNames, registerName)` (our own generator).
     - **Character creation**: `ReqCreateAvatar(prefabID, name, faceData)` ->
       `OnCreateAvatarResult(0, roleId)`; roleId is a ten-digit int in RPCs and a str in the list.
+      With isFullLogin, `faceData["uid"]` is the unfinished character to complete.
       Characters are kept in `runtime/gate_db.json`; the list entries need `pub_info`
-      (`teamLevel`, `region`, `name`, `lastOnline`) and `region`. With a character listed the
+      (`teamLevel`, `region`, `name`, `lastOnline`; for the role screen also `bodyType`, `voice`,
+      `pronoun`) and `region`. With a finished character listed the
       client calls `ReqAvatarLogin(uid)` -> `OnLoginAvatarResult(0, uid, "")`, and waits for the
       player entity: `area_create_entity` of class `PlayerAvatar`. It is created, its components
       start and it calls the server (`System.ClientKeepAlive`, `ClientPing`, privacy, QoS, ...).
@@ -362,14 +382,18 @@ With `run.ps1 --run-seconds 90 --capture-frame 4500` the engine draws the full l
       by `+0x3012f30` before `init_from_dict`; that function switches on `oper`. The assigning
       opers are typed: **6 int, 7 float, 8 str** (an int sent with 8 arrives as a str), 9 an
       `area_list`, 10 an `area_map`; 0 is ignored, 1/2 also create a list/map, 3/4/11 do not
-      store the value. With typed values the player entity initialises with no errors. The schema of `PlayerAvatar` (live dict of property
+      store the value. The elements of a list or map need an oper too (`+0x30201b0`): 34 int, 35
+      float, 36 str, 37 list, 38 map. `IGateClient.update_aoi_props` (`AoiProp`) changes
+      properties later, and the client's listeners run.
+      With typed values the player entity initialises with no errors. The schema of `PlayerAvatar` (live dict of property
       types: `charid`/`name`/`account` PStr, `uid`/`aid`/`level`/`bodyType`/`voice` PInt,
       component properties prefixed `Equip_`, `Weapon_`, ...) shows the character id is `uid`
       and the model is `charid` (a `BaseModel.Data` key; empty -> `KeyError ''` in the dress and
       audio components).
     - **Login step**: `LoginManager.OnUnDoneAvatarLogin` reads the list's `login_step`
       (`UConst.AvatarLoginStep`: M1 10, M2 20, M2Done 29 = role screen, Done 30); 0 is logged as
-      unknown. The emulator stores characters as Done (the tutorial steps are not emulated).
+      unknown. The emulator does not emulate the tutorial steps: a character is M2Done until its
+      creation and Done from then on.
     - **Entering a map** (`DRGATE_SPACENO`, default 100101, the Tower; 0 = stay at the
       character list): the server calls `PlayerAvatar.OnTeleportIn(spaceno, spaceid, position,
       direction, pitchAngle, exData)`; `spaceid` must be an entity id (base64 ObjectId),
@@ -390,6 +414,60 @@ With `run.ps1 --run-seconds 90 --capture-frame 4500` the engine draws the full l
       `MainBloodNewUI.SetHpProgress` divides by `maxhp`) and `Reliquary_nowReliquaryID`
       (`DRGATE_RELIQUARY`, default 108; `NewDoubleJumpAdapterComponent` looks it up in
       `ReliquaryData`).
+    - **Current role**: `Role_roleID`, the `RoleData` key of the playable character: `"h"` plus
+      the reliquary id (`h108` for 108; the `g…` entries are trial roles). Without it the Ghost
+      menu's CHARACTERS button opened the list with `roleID ''` and failed in
+      `CharacterListUI.UpdateCurRoleReliquaryRedDot` (`TypeError 'NoneType' object is not
+      subscriptable`); with it the character screen shows Estela. Weapons still show "Loading"
+      (no inventory yet). The tables were read with `tools/tables.py` (`RoleData`,
+      `ReliquaryData`). `DRGATE_PROPS` (a JSON object) adds or replaces player properties, for
+      experiments like this one.
+    - **Weapons on the character screen**: the screen's two weapon cards read
+      `Equip_weaponUid` (slot -> weapon uid; slots `UConst.EQUIP_SLOT_KINETIC` "kinetic" and
+      `EQUIP_SLOT_ENERGY` "energy"), `Backpack_weaponData` (uid -> weapon record: `uid`, `weaponID`
+      (a `WeaponData` key), `level`, `exp`, `enhanceLevel`, `fixPerk`, `masterWorkPerk`,
+      `catalystPerk`, `gotTime`, `isNew`, `isFocus`, `isSpare`, `equipTime`, `bulletNum`,
+      `bulletNumMask`, `ammoNum`, `score`, `dyeColor`, `perkList`, `canSelectFixPerkList`,
+      `canSelectPerkList`, `enhanceCost`, `moduleDict`, `perkLevel`, `resonancePerk`,
+      `exoticResonance`, `perkEchoLevel`) and `Role_roleData[roleId]` (`roleId`, `primeLevel`,
+      `equips`, `dresses`, `level`, `exp`, `score`, ...; weapons are put on a role with
+      `Backpack.PutOn(uid, roleID)`). These are map properties, which reach the client since the
+      element opers 34-38 (PR #35). `gate.loadout` gives the role the weapons of its trial version in
+      `RoleData` (`g108`: `Slot1Weapon` `aw02b03`, `Slot2Weapon` `aw16b01`; `WeaponData.energyType`
+      1 kinetic, 2 energy), or those two without the user's tables. The screen then shows Estela
+      with a pulse rifle and a machine gun at level 1, and she is listed as owned.
+    - **Season**: `Season_seasonID` (`DRGATE_SEASON`, default 6, Season of Revival). Without it the
+      player stays in the pre-season, whose title picture is missing (a white box; issue #27). The
+      season's start screen comes back after every login and travel while
+      `Season_showedSeasonID` is lower. The client calls `Season.SetShowedSeason` when it opens
+      the screen; the emulator keeps that with the character (`showedSeasonID`) and changes the
+      property in the client.
+    - **Fast travel** (issue #34): a tap on the radar opens the map, and FAST TRAVEL on a pin calls
+      `Map.InteractPin(pin)`, a key of the table `DestinationMapData`. The emulator answers with
+      `OnTeleportIn` to the pin's `transportSpace` and position, which works from any place to any
+      other. It reads them from the user's own table (step 12); without it the button does nothing:
+      `tools/tables.py runtime/pycode_all.json DestinationMapData --out runtime/tables`.
+    - **The people of a place** (issue #36) belong to its level scripts, `serverSpaceEvents` in the
+      table `SpaceData`. Bystanders (`OfflineStaticNpcData`) and sounds are made by the client
+      itself, for every script in the player's map property `joinEtsData` ({script: 1};
+      `OfflineObjMgr.CreateStaticEntity`). Characters (`Ets2Data/NpcEtsExportData`) are entities of
+      the server: `area_create_entity` with class `Npc`, type `CT_ENTITY`, a position and the
+      `spaceid` of the last `OnTeleportIn`, sent after `Space.OnTeleportDone`. Their looks, name and
+      icon are the `Property` of `BasePrefab/NpcPrefab`; without `charid` the client raises
+      `KeyError ''`. `rotation` is [0, degrees, 0], 0 = north. No table says where they look. The
+      client drops them at the next travel.
+      About a second later the client asks for their states (`State.GetStateDataFromClient(id)`).
+      The answer is `State.SyncStateData(player id, state data)` on the character. In the state
+      `Interact`, `showWeapon` and `idleAnim` apply; without it they stand as if they held a rifle.
+      The emulator needs these tables in `runtime/tables`: `DestinationMapData SpaceData
+      BasePrefab/NpcPrefab Ets2Data/NpcEtsExportData`. A dump made in Haven has all four.
+    - **Fresh setups**: client calls arrive by index, so the names of every `cs_*` handler are
+      registered at start-up; before, without `runtime/rpc_names.json`, `LoginSAuth` was never
+      handled and the client showed error 10050 (issue #1).
+    - **Emulator UDP on Windows**: keepalives sent to a client that has exited come back as ICMP
+      port unreachable; with the default `SIO_UDP_CONNRESET` the next receive fails and asyncio's
+      proactor stops reading the socket, so the next run hung at "Loading..." on the title
+      screen. The gate socket now has that report switched off (`gate.udp_socket`).
     - **Pings.** Entity RPCs to a component use the client-side component name: the client
       calls `System.ClientPing(ts, rtt)` and is answered with `PlayerSystem.ClientPong(ts)`
       (`PlayerSystemComponent.IsTimeOut`). Once in a space the client also sends the gate

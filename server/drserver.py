@@ -342,7 +342,7 @@ async def main():
     loop = asyncio.get_running_loop()
     gate.LOGF = log
     gate.LOGIN_KEY = gate.LoginKey(PKI.dir, PKI.openssl)
-    await loop.create_datagram_endpoint(gate.GateUdp, local_addr=("127.0.0.1", a.port))
+    await loop.create_datagram_endpoint(gate.GateUdp, sock=gate.udp_socket("127.0.0.1", a.port))
     async with srv:
         await srv.serve_forever()
 

@@ -45,6 +45,7 @@ void cclive_register(struct elf_lib *game) {
     if (!g_notify) LOGW("video: CCLive.OnNotify not exported");
     jni_register(CCLIVE, "SetEnableMediaCodec", "*", h_nothing);
     jni_register(CCLIVE, "SetLogEnable", "*", h_nothing);
+    jni_register(CCLIVE, "SetVolume", "*", h_nothing);
     jni_register(CCLIVE, "SetLoopCount", "*", h_loops);
     jni_register(CCLIVE, "StartLiveWithLocalVideo", "*", h_start);
     jni_register(CCLIVE, "StopLive", "*", h_stop);

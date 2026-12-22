@@ -77,6 +77,7 @@ static void register_webview(struct elf_lib *game) {
     jni_register(WEBVIEW, "createWebView", "(Ljava/lang/String;)I", h_web_create);
     jni_register(WEBVIEW, "setBackgroundColor", "(II)V", h_web_config);
     jni_register(WEBVIEW, "setVisible", "(IZZ)V", h_web_config);
+    jni_register(WEBVIEW, "removeWebView", "(I)V", h_web_config);
     jni_register(WEBVIEW, "setJavascriptInterfaceScheme", "(ILjava/lang/String;)V", h_web_config);
     jni_register(WEBVIEW, "loadUrl", "(ILjava/lang/String;Z)V", h_web_load);
 }
@@ -180,6 +181,17 @@ H(h_getLanguage) { RET_OBJ(jni_new_string("en")); }
 H(h_getAppFileDirectory) { RET_OBJ(jni_new_string(EXTERNAL_DIR "/files")); }
 H(h_getDensityDpi) { RET_INT(420); }
 H(h_getOsVersion) { RET_OBJ(jni_new_string("14")); }
+// Platform.getDeviceInfo: "brand#model#Android version". The scripts look for the model in lists of known devices.
+H(h_platform_device_info) { RET_OBJ(jni_new_string("DrLoader#DrLoader PC#14")); }
+// The PC's battery. Without one: full and charging.
+static SYSTEM_POWER_STATUS power_status(void) {
+    SYSTEM_POWER_STATUS s = { 0 };
+    if (!GetSystemPowerStatus(&s) || s.BatteryLifePercent > 100) s.ACLineStatus = 1, s.BatteryLifePercent = 100;
+    return s;
+}
+H(h_getBatteryLevel) { return (jval){ .f = power_status().BatteryLifePercent }; }  // in percent
+H(h_isBatteryCharging) { RET_BOOL(power_status().ACLineStatus != 0); }
+H(h_isLowPowerMode) { RET_BOOL(power_status().SystemStatusFlag == 1); }  // battery saver
 H(h_getDeviceInfo_key) {
     const char *k = jni_str(a[0].l);
     const char *v = "";
@@ -241,10 +253,21 @@ static void register_handlers(void) {
     jni_register("com/netease/game/MessiahNativeActivity", "GetBuildId", "*", h_empty_string);
     jni_register("com/netease/messiah/Dump", "getDeviceInfo", "()Ljava/lang/String;", h_dump_device_info);
     jni_register("com/netease/messiah/Dump", "setEntityParam", "*", h_void);  // labels for crash reports
+    jni_register("com/netease/messiah/Dump", "extendFunc", "*", h_void);      // switches ANR reports on
+    jni_register("com/netease/messiah/Push", "bindAccount", "*", h_void);
+    jni_register("com/netease/game/MessiahNativeActivity", "GetEmulatorHostInfo", "*", h_empty_string);
+    jni_register("com/netease/game/MessiahNativeActivity", "setHasGameController", "*", h_void);
     jni_register("com/netease/messiah/Platform", "getIpInfo", "*", h_empty_string);
     // The launcher only looks for test switches in it: never hand over the user's real clipboard.
     jni_register("com/netease/messiah/Platform", "getClipboardText", "*", h_empty_string);
     jni_register("com/netease/messiah/Platform", "getOsVersion", "*", h_getOsVersion);
+    jni_register("com/netease/messiah/SystemInterface", "getOsVersion", "*", h_getOsVersion);
+    // The engine keeps the answer, but asks again every time as long as it is empty.
+    jni_register("com/netease/messiah/Platform", "getDeviceInfo", "()Ljava/lang/String;", h_platform_device_info);
+    jni_register("com/netease/messiah/Platform", "getDisplayCutout", "*", h_empty_string);  // no notch
+    jni_register("com/netease/messiah/Platform", "getBatteryLevel", "()F", h_getBatteryLevel);
+    jni_register("com/netease/messiah/Platform", "isBatteryCharging", "()Z", h_isBatteryCharging);
+    jni_register("com/netease/messiah/Platform", "isLowPowerMode", "()Z", h_isLowPowerMode);
     jni_register("com/netease/messiah/Platform", "isSystemSilent", "*", h_ret_false);
     jni_register("com/netease/game/MessiahNativeActivity", "getAvailableSize", "*", h_getAvailableSize);
     jni_register("com/netease/messiah/Platform", "getNetworkType", "*", h_getNetworkType);

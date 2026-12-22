@@ -5,6 +5,7 @@
 #include <stddef.h>
 #include <stdbool.h>
 #include <string.h>
+#include <emmintrin.h>
 
 // Calling convention of the Android .so files (System V AMD64). Every function the game calls
 // into, and every game function pointer we call, must use it.
@@ -57,6 +58,16 @@ void *shim_realloc(void *p, size_t n);
 void shim_free(void *p);
 char *shim_strdup(const char *s);
 
+// ---- Numbers from text with bionic's rules and errno (shim_stdlib.c) ----
+uint64_t shim_parse_int(const char *s, char **end, int base, bool is_signed);
+double shim_parse_double(const char *s, char **end);
+float shim_parse_float(const char *s, char **end);
+
+// ---- long double ----
+// IEEE binary128 on Android x86_64, passed and returned in an SSE register like __m128i. The shims work with double.
+__m128i shim_double_to_ld(double v);
+double shim_ld_to_double(__m128i v);
+
 // ---- SysV va_list (as passed by the game to vsnprintf & co.) ----
 typedef struct {
     uint32_t gp_offset;
@@ -66,7 +77,7 @@ typedef struct {
 } sysv_va;
 uint64_t sysv_va_gp(sysv_va *va);
 double sysv_va_fp(sysv_va *va);
-double sysv_va_ld(sysv_va *va);  // long double (x87) converted to double
+double sysv_va_ld(sysv_va *va);  // long double converted to double
 
 // printf engine. out() receives chunks; returns total length that would have been produced.
 typedef void (*fmt_sink)(void *ctx, const char *s, size_t n);
@@ -87,6 +98,9 @@ char *vfs_synthetic(const char *android_path, size_t *len);
 // UTF-8 <-> UTF-16 helpers
 int utf8_to_w(const char *s, wchar_t *out, int out_chars);
 int w_to_utf8(const wchar_t *s, char *out, int out_bytes);
+// One character, UTF-8 <-> UTF-32, with the results of mbrtowc and wcrtomb (shim_ctype_wchar.c)
+size_t utf8_decode(uint32_t *out, const char *s, size_t n);
+size_t utf8_encode(char *s, uint32_t c);
 
 // ---- Loaded ELF libraries (used by dl*, crash handler) ----
 struct elf_lib;

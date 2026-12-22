@@ -61,6 +61,26 @@ dump/internal/com.netease.g108na/...      /data/data/com.netease.g108na (app sto
 `dump/internal` holds your login tokens. It is never needed for a pull request and must never be
 shared.
 
+If the game is installed in **MuMu Player** (Windows), this does it for you, without root or adb:
+
+```powershell
+py -3.14 -I tools\mumudump.py
+```
+
+Let the in-game downloads finish and close MuMu first. The tool only reads the emulator's disk image.
+From a Google Play install, which consists of several APK files, it builds the single `base.apk` that
+`drloader` opens. It leaves `dump/internal` out. Run it again after every download or update of the
+game: it copies what changed. `--check` compares the copy with the emulator byte for byte.
+
+**After updating `dump/`** (with this tool or by hand), move or delete
+`runtime\external\files\LocalData\Patch\*.mpkinfo`. The game rewrites those patch indexes, and
+`runtime/` is the upper layer, so old copies there hide the new ones in `dump/`. An index that does
+not match its `.mpk` makes the game read its own files wrongly; the visible result is
+"Failed to acquire server info" (error 10050) on the title screen.
+
+`py -3.14 -I tools\packs.py` then lists the optional packs (voices, languages, skins, ...) that your copy
+lacks. It only reads the game's own lists and downloads nothing.
+
 ### 3.3 Toolchain
 
 Either install clang, CMake and Ninja system-wide, or place them like this and load them per
@@ -134,7 +154,7 @@ Useful options: `--log-level 3|4`, `--trace-fs`, `--trace-vk`, `--tap SEC,X,Y`,
 | `loader/src/window.c`, `input.c`, `vulkan.c`, `audio_sl.c` | Window, mouse/keyboard, graphics, audio |
 | `server/drserver.py` | HTTP/TLS services and login |
 | `server/gate.py` | The game server ("gate"); currently owned by the maintainer, see below |
-| `tools/` | Analysis scripts: disassembly (`dis2.py`), cross-references (`xref.py`, `callers.py`), dex strings (`dexstr.py`), read-only memory search (`memgrep.py`, `pycode.py`) |
+| `tools/` | Copying the game out of MuMu Player (`mumudump.py`), listing missing packs (`packs.py`). Analysis scripts: disassembly (`dis2.py`), cross-references (`xref.py`, `callers.py`), dex strings (`dexstr.py`), read-only memory search (`memgrep.py`, `pycode.py`) |
 | `docs/` | Notes. Every finding goes here |
 
 ## 6. Open tasks you can pick

@@ -42,7 +42,7 @@ rewrite), and `server/drserver.py` emulates the online services locally.
 | `loader/src/` | `drloader`, C17 built with clang. `main.c` options, `elf.c` loader, `shim_*.c` bionic on Win32, `jni.c` fake JVM, `android_app.c` activity lifecycle and Java handlers, `sdk.c` NetEase SDK stand-ins, `gate_key.c` the emulator's gate login key (`--server` only), `vulkan.c`, `window.c`, `input.c`, `audio_sl.c`, `vfs.c`, `crash.c`, `debugger.c` |
 | `loader/run.ps1` | Builds (if needed) and runs the loader against `dump/` with `runtime/` as the writable layer |
 | `server/` | Local emulator. `drserver.py`: TLS with its own CA, HTTP routes (`route()`), patch files from the dump, login server. `gate.py`: the game server (UDP/KCP, handshake, RPC, session key) |
-| `tools/` | Python analysis scripts (disassembly, xrefs, dex strings, read-only memory search, Python code-object dump and disassembler with the rebuilt opcode table, native Python method tables, embedded protobuf descriptors, ETW/pktmon packet extraction, KCP session decoder) |
+| `tools/` | Python analysis scripts (disassembly, xrefs, dex strings, read-only memory search, Python code-object dump and disassembler with the rebuilt opcode table, the game's data tables, native Python method tables, embedded protobuf descriptors, ETW/pktmon packet extraction, KCP session decoder) |
 | `docs/` | Project notes. Update them with every finding |
 
 Local-only folders (ignored): `dump/`, `runtime/`, `build/`, `toolchain/` downloads, `tools/venv/`,
@@ -154,9 +154,9 @@ ids = `md5(name + "0")`, msgpack arguments). The account logs in (`AllowLoginNow
 `LoginSAuth` -> `OnLogin`/`GameDBAvatarsRet`), characters can be created and are saved in
 `runtime/gate_db.json`, and logging in with one creates the `PlayerAvatar` entity. Its
 initial properties are sent (`PropItem.oper` 6 int, 7 float, 8 str) and it initialises cleanly. The player then enters a map (`OnTeleportIn`, the Tower by default) and the game runs in Haven with the HUD, pings answered and no errors (docs/port.md M5 step 14). Next: the world content the server must send (quests, inventory, NPCs, other spaces). The client's scripts can be read: `tools/pydump.py` dumps the
-live code objects, `tools/opmap.py` rebuilds NetEase's opcode numbering (CPython 3.11.2) and
-`tools/pydis.py` disassembles them (docs/port.md, M5 step 12). The dump and the table are generated
-from the user's copy and stay in `runtime/`.
+live code objects, `tools/opmap.py` rebuilds NetEase's opcode numbering (CPython 3.11.2),
+`tools/pydis.py` disassembles them and `tools/tables.py` prints the data tables (docs/port.md, M5
+step 12). The dump and everything made from it are the user's copy and stay in `runtime/`.
 
 Other open items: login video (`CCLive`), text input (`MessiahEditText`), gamepads (paddleboat),
 the announcements WebView, real Wwise audio once in game.

@@ -14,6 +14,8 @@
 #include <stdlib.h>
 
 extern void vk_bridge_int(void), vk_bridge_float(void), vk_bridge_rev(void);
+void *vk_astc_hook(const char *name, void *fn);  // vk_astc.c: ASTC textures on GPUs without ASTC
+void vk_astc_device(VkPhysicalDevice pd, VkDevice dev, VkInstance inst, PFN_vkGetInstanceProcAddr gipa, PFN_vkGetDeviceProcAddr gdpa);
 void *window_hwnd(void);
 
 static HMODULE g_vk;
@@ -84,6 +86,8 @@ static bool float_args(const char *name) {
     return !strcmp(name, "vkCmdSetLineWidth") || !strcmp(name, "vkCmdSetDepthBias") || !strcmp(name, "vkCmdSetDepthBounds");
 }
 static void *wrap(const char *name, PFN_vkVoidFunction f) {
+    void *hook = f ? vk_astc_hook(name, (void *)f) : NULL;
+    if (hook) return hook;
     return make_stub_named((void *)f, float_args(name) ? (void *)vk_bridge_float : (void *)vk_bridge_int, name);
 }
 static void *wrap_callback(void *sysv_fn) {
@@ -198,7 +202,7 @@ static SYSV VkResult vk_CreateDevice(VkPhysicalDevice pd, const VkDeviceCreateIn
     c.enabledExtensionCount = ne; c.ppEnabledExtensionNames = exts;
     c.enabledLayerCount = 0; c.ppEnabledLayerNames = NULL;
     VkResult r = real(pd, &c, NULL, out);
-    if (r == VK_SUCCESS) { g_pd = pd; g_dev = *out; }
+    if (r == VK_SUCCESS) { g_pd = pd; g_dev = *out; vk_astc_device(pd, *out, inst, p_gipa, p_gdpa); }
     // Drivers and implicit layers may install their own first-chance exception handlers; put ours
     // back in front so crashes in game code are still reported.
     void crash_install(void);

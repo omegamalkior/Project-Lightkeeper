@@ -247,7 +247,7 @@ static SYSV void sh_openlog(const char *id, int o, int f) {}
 static SYSV void sh_closelog(void) {}
 
 // Implemented in asm_sysv.S
-extern void sh_setjmp(void), sh_longjmp(void), sh_strtold(void), sh_strtold_l(void), sh_wcstold(void);
+extern void sh_setjmp(void), sh_longjmp(void);
 
 const shim_entry shims_system[] = {
     SHIM(sysconf), SHIM(pathconf), SHIM(fpathconf), SHIM(getauxval), SHIM(uname), SHIM(gethostname),
@@ -276,7 +276,7 @@ const shim_entry shims_system[] = {
     SHIM(__FD_SET_chk), SHIM(__FD_ISSET_chk),
     SHIM(arc4random_buf), SHIM(getentropy), SHIM(syscall), SHIM(prctl), SHIM(__system_property_get),
     SHIM(__assert2), SHIM(android_set_abort_message), SHIM(__stack_chk_fail), SHIM(__get_h_errno), SHIM(__errno),
-    SHIM(openlog), SHIM(closelog), SHIM(setjmp), SHIM(longjmp), SHIM(strtold), SHIM(strtold_l), SHIM(wcstold),
+    SHIM(openlog), SHIM(closelog), SHIM(setjmp), SHIM(longjmp),
     { 0 }
 };
 

@@ -188,28 +188,108 @@ static SYSV int64_t sh_timegm(l_tm *t) {
     fill_tm(r, 0, t, "UTC", 0);
     return r;
 }
-static void from_ltm(const l_tm *in, struct tm *out) {
-    memset(out, 0, sizeof *out);
-    out->tm_sec = in->tm_sec; out->tm_min = in->tm_min; out->tm_hour = in->tm_hour; out->tm_mday = in->tm_mday;
-    out->tm_mon = in->tm_mon; out->tm_year = in->tm_year; out->tm_wday = in->tm_wday; out->tm_yday = in->tm_yday;
-    out->tm_isdst = in->tm_isdst;
+// strftime with bionic's conversions. The CRT's version ends the process on one it does not know (%k, %P, %-d...).
+typedef struct { char *s; size_t max, n; } tm_out;  // n also counts what did not fit
+static void tm_str(tm_out *o, const char *s, char mod) {
+    for (; *s; s++, o->n++) {
+        char c = *s;
+        bool up = c >= 'A' && c <= 'Z', low = c >= 'a' && c <= 'z';
+        if (low && (mod == '^' || mod == '#')) c -= 32;
+        else if (up && mod == '#') c += 32;
+        if (o->n < o->max) o->s[o->n] = c;
+    }
+}
+static void tm_num(tm_out *o, int64_t v, int width, char pad, char mod) {
+    char b[32];
+    if (mod == '-') width = 1;
+    if (mod == '_') pad = ' ';
+    if (mod == '0') pad = '0';
+    snprintf(b, sizeof b, pad == '0' ? "%0*lld" : "%*lld", width, (long long)v);
+    tm_str(o, b, 0);
+}
+// ISO 8601 week (1..53) and the year it belongs to
+static int iso_week(const l_tm *t, int64_t *year) {
+    int week = (t->tm_yday + 10 - (t->tm_wday + 6) % 7) / 7;
+    *year = (int64_t)t->tm_year + 1900;
+    if (week < 1) {  // belongs to the last week of the year before
+        int64_t jan1 = days_from_civil(--*year, 1, 1), len = days_from_civil(*year + 1, 1, 1) - jan1;
+        week = (int)((t->tm_yday + len + 10 - (t->tm_wday + 6) % 7) / 7);
+    } else if (week == 53 && 31 - t->tm_mday < 3 - (t->tm_wday + 6) % 7) {
+        week = 1;
+        ++*year;
+    }
+    return week;
+}
+static SYSV int64_t sh_mktime(l_tm *t);
+static void tm_format(tm_out *o, const char *f, const l_tm *t) {
+    static const char *const day[] = { "Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday" };
+    static const char *const month[] = { "January", "February", "March", "April", "May", "June", "July", "August",
+                                         "September", "October", "November", "December" };
+    const char *d = t->tm_wday >= 0 && t->tm_wday < 7 ? day[t->tm_wday] : "?";
+    const char *m = t->tm_mon >= 0 && t->tm_mon < 12 ? month[t->tm_mon] : "?";
+    int h12 = t->tm_hour % 12 ? t->tm_hour % 12 : 12;
+    int64_t year = (int64_t)t->tm_year + 1900, iso;
+    char b[32];
+    for (; *f; f++) {
+        if (*f != '%') { tm_str(o, (char[]){ *f, 0 }, 0); continue; }
+        char mod = 0;
+        while (*++f && strchr("-_0^#EO", *f)) if (*f != 'E' && *f != 'O') mod = *f;
+        if (!*f) { tm_str(o, (char[]){ f[-1], 0 }, 0); return; }
+        switch (*f) {
+        case 'A': tm_str(o, d, mod); break;
+        case 'a': snprintf(b, sizeof b, "%.3s", d); tm_str(o, b, mod); break;
+        case 'B': tm_str(o, m, mod); break;
+        case 'b': case 'h': snprintf(b, sizeof b, "%.3s", m); tm_str(o, b, mod); break;
+        case 'C': tm_num(o, floor_div(year, 100), 2, '0', mod); break;
+        case 'c': tm_format(o, "%a %b %e %H:%M:%S %Y", t); break;
+        case 'D': case 'x': tm_format(o, "%m/%d/%y", t); break;
+        case 'd': tm_num(o, t->tm_mday, 2, '0', mod); break;
+        case 'e': tm_num(o, t->tm_mday, 2, ' ', mod); break;
+        case 'F': tm_format(o, "%Y-%m-%d", t); break;
+        case 'G': iso_week(t, &iso); tm_num(o, iso, 4, '0', mod); break;
+        case 'g': iso_week(t, &iso); tm_num(o, iso - floor_div(iso, 100) * 100, 2, '0', mod); break;
+        case 'H': tm_num(o, t->tm_hour, 2, '0', mod); break;
+        case 'I': tm_num(o, h12, 2, '0', mod); break;
+        case 'j': tm_num(o, t->tm_yday + 1, 3, '0', mod); break;
+        case 'k': tm_num(o, t->tm_hour, 2, ' ', mod); break;
+        case 'l': tm_num(o, h12, 2, ' ', mod); break;
+        case 'M': tm_num(o, t->tm_min, 2, '0', mod); break;
+        case 'm': tm_num(o, t->tm_mon + 1, 2, '0', mod); break;
+        case 'n': tm_str(o, "\n", 0); break;
+        case 'P': tm_str(o, t->tm_hour >= 12 ? "pm" : "am", 0); break;
+        case 'p': tm_str(o, t->tm_hour >= 12 ? "PM" : "AM", mod); break;
+        case 'R': tm_format(o, "%H:%M", t); break;
+        case 'r': tm_format(o, "%I:%M:%S %p", t); break;
+        case 'S': tm_num(o, t->tm_sec, 2, '0', mod); break;
+        case 's': { l_tm c = *t; tm_num(o, sh_mktime(&c), 1, '0', mod); break; }
+        case 'T': case 'X': tm_format(o, "%H:%M:%S", t); break;
+        case 't': tm_str(o, "\t", 0); break;
+        case 'U': tm_num(o, (t->tm_yday + 7 - t->tm_wday) / 7, 2, '0', mod); break;
+        case 'u': tm_num(o, t->tm_wday ? t->tm_wday : 7, 1, '0', mod); break;
+        case 'V': tm_num(o, iso_week(t, &iso), 2, '0', mod); break;
+        case 'v': tm_format(o, "%e-%b-%Y", t); break;
+        case 'W': tm_num(o, (t->tm_yday + 7 - (t->tm_wday + 6) % 7) / 7, 2, '0', mod); break;
+        case 'w': tm_num(o, t->tm_wday, 1, '0', mod); break;
+        case 'Y': tm_num(o, year, 4, '0', mod); break;
+        case 'y': tm_num(o, year - floor_div(year, 100) * 100, 2, '0', mod); break;
+        case 'Z': tm_str(o, t->tm_zone ? t->tm_zone : "", mod); break;
+        case 'z': {
+            int64_t off = llabs(t->tm_gmtoff);
+            snprintf(b, sizeof b, "%c%02d%02d", t->tm_gmtoff < 0 ? '-' : '+', (int)(off / 3600), (int)(off % 3600 / 60));
+            tm_str(o, b, 0);
+            break;
+        }
+        case '+': tm_format(o, "%a %b %e %H:%M:%S %Z %Y", t); break;
+        default: tm_str(o, (char[]){ *f, 0 }, 0); break;  // also %%
+        }
+    }
 }
 static SYSV size_t sh_strftime(char *s, size_t max, const char *fmt, const l_tm *t) {
-    struct tm tm;
-    from_ltm(t, &tm);
-    // %z/%Z/%s/%k/%l/%P are glibc/bionic extensions the CRT lacks; replace the common ones.
-    char f2[512];
-    size_t o = 0;
-    for (const char *p = fmt; *p && o < sizeof f2 - 16; p++) {
-        if (p[0] == '%' && (p[1] == 'z' || p[1] == 'Z' || p[1] == 's')) {
-            if (p[1] == 'z') o += snprintf(f2 + o, sizeof f2 - o, "%c%02d%02d", t->tm_gmtoff < 0 ? '-' : '+', (int)(llabs(t->tm_gmtoff) / 3600), (int)(llabs(t->tm_gmtoff) % 3600 / 60));
-            else if (p[1] == 'Z') o += snprintf(f2 + o, sizeof f2 - o, "%s", t->tm_zone ? t->tm_zone : "UTC");
-            else o += snprintf(f2 + o, sizeof f2 - o, "%lld", (long long)(tm_to_secs(t) - t->tm_gmtoff));
-            p++;
-        } else f2[o++] = *p;
-    }
-    f2[o] = 0;
-    return strftime(s, max, f2, &tm);
+    tm_out o = { s, max, 0 };
+    tm_format(&o, fmt, t);
+    if (o.n >= max) { SET_ERRNO(L_ERANGE); return 0; }
+    s[o.n] = 0;
+    return o.n;
 }
 static SYSV size_t sh_strftime_l(char *s, size_t max, const char *fmt, const l_tm *t, void *loc) { return sh_strftime(s, max, fmt, t); }
 static SYSV size_t sh_wcsftime(uint32_t *s, size_t max, const uint32_t *fmt, const l_tm *t) {

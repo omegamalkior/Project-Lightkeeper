@@ -4,20 +4,79 @@
 #include <windows.h>
 #include <stdlib.h>
 #include <stdio.h>
+#include <errno.h>
+#include <math.h>
 
-static SYSV int64_t sh_strtol(const char *s, char **e, int b) { return strtoll(s, e, b); }
-static SYSV int64_t sh_strtoll(const char *s, char **e, int b) { return strtoll(s, e, b); }
-static SYSV uint64_t sh_strtoul(const char *s, char **e, int b) { return strtoull(s, e, b); }
-static SYSV uint64_t sh_strtoull(const char *s, char **e, int b) { return strtoull(s, e, b); }
-static SYSV int64_t sh_strtoimax(const char *s, char **e, int b) { return strtoll(s, e, b); }
-static SYSV int64_t sh_strtoll_l(const char *s, char **e, int b, void *l) { return strtoll(s, e, b); }
-static SYSV uint64_t sh_strtoull_l(const char *s, char **e, int b, void *l) { return strtoull(s, e, b); }
-SYSV double shc_strtod(const char *s, char **e) { return strtod(s, e); }
-static SYSV double sh_strtod(const char *s, char **e) { return strtod(s, e); }
-static SYSV float sh_strtof(const char *s, char **e) { return strtof(s, e); }
-static SYSV int sh_atoi(const char *s) { return atoi(s); }
-static SYSV int64_t sh_atoll(const char *s) { return atoll(s); }
-static SYSV double sh_atof(const char *s) { return atof(s); }
+// Integers from text, as bionic reads them. The CRT's functions keep errno to themselves (std::stol and others rely on
+// ERANGE), end the process on an invalid base, and its atoi stops at INT_MAX where Android wraps: "4294967295" is -1.
+static int digit(int c) { return c >= '0' && c <= '9' ? c - '0' : (c | 32) >= 'a' && (c | 32) <= 'z' ? (c | 32) - 'a' + 10 : 99; }
+uint64_t shim_parse_int(const char *s, char **end, int base, bool is_signed) {
+    if (end) *end = (char *)s;
+    if (base < 0 || base == 1 || base > 36) { SET_ERRNO(L_EINVAL); return 0; }
+    const char *p = s;
+    while (*p == ' ' || (*p >= 9 && *p <= 13)) p++;
+    bool neg = *p == '-', any = false, over = false;
+    if (*p == '-' || *p == '+') p++;
+    if ((base == 0 || base == 16) && p[0] == '0' && (p[1] | 32) == 'x' && digit(p[2]) < 16) { p += 2; base = 16; }
+    if (base == 0) base = *p == '0' ? 8 : 10;
+    uint64_t v = 0, m, max = !is_signed ? UINT64_MAX : neg ? 1ull << 63 : INT64_MAX;
+    for (int d; (d = digit(*p)) < base; p++) {
+        any = true;
+        if (over) continue;
+        over = __builtin_mul_overflow(v, (uint64_t)base, &m) || __builtin_add_overflow(m, (uint64_t)d, &m) || m > max;
+        if (!over) v = m;
+    }
+    if (end && any) *end = (char *)p;
+    if (over) { SET_ERRNO(L_ERANGE); return max; }
+    return neg ? 0 - v : v;
+}
+// Unlike the CRT, bionic also reports ERANGE for results that are too small for the full precision.
+double shim_parse_double(const char *s, char **end) {
+    errno = 0;
+    double r = strtod(s, end);
+    if (errno == ERANGE || fpclassify(r) == FP_SUBNORMAL) SET_ERRNO(L_ERANGE);
+    return r;
+}
+float shim_parse_float(const char *s, char **end) {
+    errno = 0;
+    float r = strtof(s, end);
+    if (errno == ERANGE || fpclassify(r) == FP_SUBNORMAL) SET_ERRNO(L_ERANGE);
+    return r;
+}
+static SYSV int64_t sh_strtol(const char *s, char **e, int b) { return (int64_t)shim_parse_int(s, e, b, true); }
+static SYSV int64_t sh_strtoll(const char *s, char **e, int b) { return (int64_t)shim_parse_int(s, e, b, true); }
+static SYSV uint64_t sh_strtoul(const char *s, char **e, int b) { return shim_parse_int(s, e, b, false); }
+static SYSV uint64_t sh_strtoull(const char *s, char **e, int b) { return shim_parse_int(s, e, b, false); }
+static SYSV int64_t sh_strtoimax(const char *s, char **e, int b) { return (int64_t)shim_parse_int(s, e, b, true); }
+static SYSV int64_t sh_strtoll_l(const char *s, char **e, int b, void *l) { return (int64_t)shim_parse_int(s, e, b, true); }
+static SYSV uint64_t sh_strtoull_l(const char *s, char **e, int b, void *l) { return shim_parse_int(s, e, b, false); }
+static SYSV double sh_strtod(const char *s, char **e) { return shim_parse_double(s, e); }
+static SYSV float sh_strtof(const char *s, char **e) { return shim_parse_float(s, e); }
+__m128i shim_double_to_ld(double v) {
+    uint64_t b;
+    memcpy(&b, &v, 8);
+    uint64_t sign = b & 1ull << 63, m = b & 0xfffffffffffffull, e = b >> 52 & 0x7ff;
+    if (e == 0x7ff) e = 0x7fff;
+    else if (e) e += 16383 - 1023;
+    else if (m) {  // subnormal as a double, but not here
+        for (e = 16383 - 1022; !(m >> 52); e--) m <<= 1;
+        m &= 0xfffffffffffffull;
+    }
+    return _mm_set_epi64x((int64_t)(sign | e << 48 | m >> 4), (int64_t)(m << 60));
+}
+double shim_ld_to_double(__m128i v) {
+    uint64_t p[2];
+    memcpy(p, &v, 16);
+    int e = (int)(p[1] >> 48 & 0x7fff);
+    uint64_t m = p[1] << 15 | p[0] >> 49 | (p[0] << 15 != 0);  // the last bit stands for all that follow, for rounding
+    double r = e == 0x7fff ? (m << 1 ? NAN : INFINITY) : e ? ldexp((double)(m | 1ull << 63), e - 16383 - 63) : 0;
+    return copysign(r, (int64_t)p[1] < 0 ? -1.0 : 1.0);
+}
+static SYSV __m128i sh_strtold(const char *s, char **e) { return shim_double_to_ld(shim_parse_double(s, e)); }
+static SYSV __m128i sh_strtold_l(const char *s, char **e, void *l) { return sh_strtold(s, e); }
+static SYSV int sh_atoi(const char *s) { return (int)shim_parse_int(s, NULL, 10, true); }
+static SYSV int64_t sh_atoll(const char *s) { return (int64_t)shim_parse_int(s, NULL, 10, true); }
+static SYSV double sh_atof(const char *s) { return shim_parse_double(s, NULL); }
 
 typedef struct { int quot, rem; } l_div_t;
 static SYSV l_div_t sh_div(int a, int b) { return (l_div_t){ a / b, a % b }; }
@@ -28,13 +87,41 @@ static int __cdecl qsort_adapter(void *ctx, const void *a, const void *b) { retu
 static SYSV void sh_qsort(void *base, size_t n, size_t sz, sysv_cmp cmp) { qsort_s(base, n, sz, qsort_adapter, (void *)cmp); }
 
 // ---- random ----
-static uint64_t g_rand_state = 1;
-static SYSV void sh_srand(unsigned s) { g_rand_state = s; }
-static SYSV int sh_rand(void) {
-    g_rand_state = g_rand_state * 6364136223846793005ULL + 1442695040888963407ULL;
-    return (int)((g_rand_state >> 33) & 0x7fffffff);
+// The generator behind rand() and random() on Android (x**31 + x**3 + 1): a seed gives the same sequence as on a phone.
+static uint32_t g_rand[31];
+static int g_rand_f, g_rand_r;
+static bool g_rand_ready;
+static SRWLOCK g_rand_lock = SRWLOCK_INIT;
+static int rand_next(void) {
+    uint32_t v = g_rand[g_rand_f] += g_rand[g_rand_r];
+    g_rand_f = (g_rand_f + 1) % 31;
+    g_rand_r = (g_rand_r + 1) % 31;
+    return (int)(v >> 1);
 }
-static SYSV void sh_srandom(unsigned s) { g_rand_state = s; }
+static void rand_seed(uint32_t seed) {
+    g_rand[0] = seed;
+    for (int i = 1; i < 31; i++) {  // 16807 * x mod (2**31 - 1), without overflow
+        int32_t x = (int32_t)g_rand[i - 1], t = 16807 * (x % 127773) - 2836 * (x / 127773);
+        g_rand[i] = (uint32_t)(t <= 0 ? t + 0x7fffffff : t);
+    }
+    g_rand_f = 3;
+    g_rand_r = 0;
+    for (int i = 0; i < 310; i++) rand_next();
+    g_rand_ready = true;
+}
+static SYSV void sh_srand(unsigned s) {
+    AcquireSRWLockExclusive(&g_rand_lock);
+    rand_seed(s);
+    ReleaseSRWLockExclusive(&g_rand_lock);
+}
+static SYSV int sh_rand(void) {
+    AcquireSRWLockExclusive(&g_rand_lock);
+    if (!g_rand_ready) rand_seed(1);
+    int r = rand_next();
+    ReleaseSRWLockExclusive(&g_rand_lock);
+    return r;
+}
+static SYSV void sh_srandom(unsigned s) { sh_srand(s); }
 static SYSV int64_t sh_random(void) { return sh_rand(); }
 
 // ---- environment ----
@@ -143,7 +230,7 @@ static SYSV void sh_abort(void) { shim_abort("abort()"); }
 
 const shim_entry shims_stdlib[] = {
     SHIM(strtol), SHIM(strtoll), SHIM(strtoul), SHIM(strtoull), SHIM(strtoimax), SHIM(strtoll_l), SHIM(strtoull_l),
-    SHIM(strtod), SHIM(strtof), SHIM(atoi), SHIM(atoll), SHIM(atof), SHIM(div), SHIM(qsort),
+    SHIM(strtod), SHIM(strtof), SHIM(strtold), SHIM(strtold_l), SHIM(atoi), SHIM(atoll), SHIM(atof), SHIM(div), SHIM(qsort),
     SHIM(srand), SHIM(rand), SHIM(srandom), SHIM(random),
     SHIM(getenv), SHIM(setenv), SHIM(unsetenv), SHIM_AS(environ, &g_shim_environ),
     SHIM(__cxa_atexit), SHIM(__cxa_finalize), SHIM(__cxa_thread_atexit_impl),

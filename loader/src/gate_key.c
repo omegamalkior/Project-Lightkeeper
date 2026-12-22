@@ -87,7 +87,11 @@ void gate_key_install(elf_lib *game) {
     uintptr_t calls[8];
     int nc = 0;
     const uint8_t *after_set = NULL;
-    if (!readable(f, 0xa0) || memcmp(f, "\x55\x48\x89\xe5", 4)) { LOGW("gate key: unexpected set_login_key code"); return; }
+    // push rbp; mov rbp, rsp (1.3.61482375) or push rbx; sub rsp, imm8 (1.0.55905540, issue #1)
+    if (!readable(f, 0xa0) || (memcmp(f, "\x55\x48\x89\xe5", 4) && memcmp(f, "\x53\x48\x83\xec", 4))) {
+        LOGW("gate key: unexpected set_login_key code");
+        return;
+    }
     for (int i = 0; i < 0x98 && nc < 8; i++) {
         if (f[i] != 0xe8) continue;
         int32_t rel;

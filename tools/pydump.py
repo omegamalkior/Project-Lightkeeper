@@ -57,7 +57,7 @@ def val(obj, depth=0):
     if t == 'bool': return {'bool': bool(q(obj + 24))}
     if t == 'ellipsis': return {'ellipsis': 1}
     if t == 'bytes':
-        n = q(obj + 16); b = rd(obj + 32, n) if n < 1 << 16 else None
+        n = q(obj + 16); b = rd(obj + 32, n) if n < 1 << 24 else None  # the largest are data tables (tools/tables.py)
         return {'bytes': b.hex() if b is not None else None}
     if t == 'tuple' and depth < 4:
         n = q(obj + 16)

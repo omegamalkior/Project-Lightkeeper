@@ -23,14 +23,17 @@ int net_fd_ioctl(uintptr_t s, int req, uint64_t arg, int *flags);
 typedef struct {
     int type;
     HANDLE h;
+    HANDLE at;                         // FD_FILE: second handle for pread/pwrite, opened when first needed
     int flags;
     char *mem; size_t memlen, mempos;  // FD_MEM (synthetic files)
     char path[512];                    // Android path, for diagnostics and *at() calls
     bool cow;                          // opened for writing but still reading the read-only dump copy
     volatile int64_t counter;          // FD_EVENT
-    struct ep_item *ep; int nep;       // FD_EPOLL interest list
+    struct ep_item *ep; int nep;       // FD_EPOLL interest list; h is an event that ends its wait
+    SRWLOCK look;                      // held by the epoll_wait that goes through the list
+    volatile LONG uses;                // counts reads, writes and other uses, for the epoll sets fd is in
 } fdent;
-typedef struct ep_item { int fd; uint32_t events; uint64_t data; } ep_item;
+typedef struct ep_item { int fd; uint32_t events; uint64_t data; uint32_t seen; LONG uses; int64_t when; } ep_item;
 #define MAX_FDS 4096
 static fdent g_fds[MAX_FDS];
 static SRWLOCK g_fd_lock = SRWLOCK_INIT;
@@ -60,6 +63,11 @@ static fdent *fd_get(int fd) {
     if (fd < 0 || fd >= MAX_FDS || g_fds[fd].type == FD_FREE) { SET_ERRNO(L_EBADF); return NULL; }
     return &g_fds[fd];
 }
+enum { SHARE_ALL = FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE };
+static void close_at(fdent *e) {
+    HANDLE h = InterlockedExchangePointer(&e->at, NULL);
+    if (h) CloseHandle(h);
+}
 // Copy-on-write: a dump file opened for writing is read in place; it is copied to the writable layer
 // only on the first real write (the game opens multi-GB packages O_RDWR and never writes to them).
 static bool cow_materialize(fdent *e) {
@@ -74,6 +82,7 @@ static bool cow_materialize(fdent *e) {
     CloseHandle(e->h);
     e->h = h;
     e->cow = false;
+    close_at(e);
     SetFilePointerEx(h, pos, NULL, FILE_BEGIN);
     LOGI("copy-on-write: %s copied to the writable layer", e->path);
     return true;
@@ -218,8 +227,11 @@ static int do_open(const char *path, int flags, int mode) {
     else if (flags & L_O_TRUNC) disp = TRUNCATE_EXISTING;
     else disp = OPEN_EXISTING;
     DWORD attrs = GetFileAttributesW(w);
+    bool exists = attrs != INVALID_FILE_ATTRIBUTES, dir = exists && (attrs & FILE_ATTRIBUTE_DIRECTORY);
+    if (dir && writing) { SET_ERRNO(L_EISDIR); return -1; }
+    if (exists && !dir && (flags & L_O_DIRECTORY)) { SET_ERRNO(L_ENOTDIR); return -1; }
     DWORD fl = FILE_ATTRIBUTE_NORMAL;
-    if ((attrs != INVALID_FILE_ATTRIBUTES && (attrs & FILE_ATTRIBUTE_DIRECTORY)) || (flags & L_O_DIRECTORY)) {
+    if (dir || (flags & L_O_DIRECTORY)) {
         fl = FILE_FLAG_BACKUP_SEMANTICS;  // directory handle (used as dirfd)
         access = GENERIC_READ;
         disp = OPEN_EXISTING;
@@ -253,13 +265,14 @@ static SYSV int sh_openat(int dirfd, const char *path, int flags, int mode) {
 }
 
 static void epoll_forget(int fd);
+static void epoll_wake(int fd);
 static SYSV int sh_close(int fd) {
     fdent *e = fd_get(fd);
     if (!e) return -1;
     if (e->type == FD_CONSOLE) return 0;
     if (e->type == FD_FILE || e->type == FD_PIPE) CloseHandle(e->h);
+    close_at(e);
     if (e->type == FD_MEM) free(e->mem);
-    if (e->type == FD_EPOLL) free(e->ep);
     if (e->type == FD_SOCKET) { LOGD("close(socket fd %d)", fd); net_fd_close((uintptr_t)e->h); }
     epoll_forget(fd);  // as on Linux, a closed fd leaves every epoll interest list
     AcquireSRWLockExclusive(&g_fd_lock);
@@ -295,18 +308,19 @@ int64_t shim_fd_read(int fd, void *buf, size_t n) {
         }
     }
     if (e->type == FD_EPOLL) { SET_ERRNO(L_EINVAL); return -1; }
-    if (e->type == FD_SOCKET) return net_fd_read((uintptr_t)e->h, buf, n, (e->flags & L_O_NONBLOCK) != 0);
+    if (e->type == FD_SOCKET) { InterlockedIncrement(&e->uses); return net_fd_read((uintptr_t)e->h, buf, n, (e->flags & L_O_NONBLOCK) != 0); }
     if (e->type == FD_MEM) {
         size_t k = e->memlen - e->mempos < n ? e->memlen - e->mempos : n;
         memcpy(buf, e->mem + e->mempos, k);
         e->mempos += k;
         return (int64_t)k;
     }
+    if (e->type == FD_FILE && (e->flags & 3) == L_O_WRONLY) { SET_ERRNO(L_EBADF); return -1; }
     DWORD got = 0;
     if (!ReadFile(e->h, buf, (DWORD)(n > 0x7fffffff ? 0x7fffffff : n), &got, NULL)) {
         DWORD err = GetLastError();
         if (err == ERROR_BROKEN_PIPE) return 0;
-        SET_ERRNO(errno_from_win32(err));
+        SET_ERRNO(err == ERROR_INVALID_FUNCTION ? L_EISDIR : errno_from_win32(err));
         return -1;
     }
     return got;
@@ -325,11 +339,14 @@ int64_t shim_fd_write(int fd, const void *buf, size_t n) {
         memcpy(&add, buf, 8);
         InterlockedAdd64(&e->counter, add);
         WakeByAddressAll((void *)&e->counter);
+        InterlockedIncrement(&e->uses);
+        epoll_wake(fd);
         return 8;
     }
     if (e->type == FD_MEM || e->type == FD_EPOLL) { SET_ERRNO(L_EBADF); return -1; }
-    if (e->type == FD_SOCKET) return net_fd_write((uintptr_t)e->h, buf, n, (e->flags & L_O_NONBLOCK) != 0);
+    if (e->type == FD_SOCKET) { InterlockedIncrement(&e->uses); return net_fd_write((uintptr_t)e->h, buf, n, (e->flags & L_O_NONBLOCK) != 0); }
     if (!cow_materialize(e)) return -1;
+    if (e->type == FD_FILE && !(e->flags & 3)) { SET_ERRNO(L_EBADF); return -1; }
     if (e->flags & L_O_APPEND) { LARGE_INTEGER z = { 0 }; SetFilePointerEx(e->h, z, NULL, FILE_END); }
     DWORD put = 0;
     if (!WriteFile(e->h, buf, (DWORD)(n > 0x7fffffff ? 0x7fffffff : n), &put, NULL)) {
@@ -366,6 +383,7 @@ static SYSV int64_t sh_writev(int fd, const l_iovec *iov, int cnt) {
 int64_t shim_fd_lseek(int fd, int64_t off, int whence) {
     fdent *e = fd_get(fd);
     if (!e) return -1;
+    if (whence < 0 || whence > 2) { SET_ERRNO(L_EINVAL); return -1; }
     if (e->type == FD_MEM) {
         int64_t base = whence == 0 ? 0 : whence == 1 ? (int64_t)e->mempos : (int64_t)e->memlen;
         if (base + off < 0) { SET_ERRNO(L_EINVAL); return -1; }
@@ -385,6 +403,34 @@ int64_t shim_fd_lseek(int fd, int64_t off, int whence) {
 static SYSV int64_t sh_lseek(int fd, int64_t off, int wh) { return shim_fd_lseek(fd, off, wh); }
 static SYSV int64_t sh_lseek64(int fd, int64_t off, int wh) { return shim_fd_lseek(fd, off, wh); }
 
+// pread and pwrite. Through the normal handle Windows would move the file position that read and write use, and let
+// threads wait for each other, so they have a second one.
+static HANDLE handle_at(fdent *e) {
+    if (e->at) return e->at;
+    DWORD access = e->cow || !(e->flags & 3) ? GENERIC_READ : (e->flags & 3) == L_O_WRONLY ? GENERIC_WRITE : GENERIC_READ | GENERIC_WRITE;
+    HANDLE h = ReOpenFile(e->h, access, SHARE_ALL, FILE_FLAG_OVERLAPPED);
+    if (h == INVALID_HANDLE_VALUE) return e->h;  // deleted while open
+    HANDLE other = InterlockedCompareExchangePointer(&e->at, h, NULL);
+    if (!other) return h;
+    CloseHandle(h);  // another thread was faster
+    return other;
+}
+static int64_t io_at(fdent *e, void *buf, size_t n, int64_t off, bool write) {
+    static SRWLOCK pos_lock = SRWLOCK_INIT;
+    if (off < 0) { SET_ERRNO(L_EINVAL); return -1; }
+    HANDLE h = handle_at(e);
+    OVERLAPPED ov = { .Offset = (DWORD)off, .OffsetHigh = (DWORD)(off >> 32), .hEvent = CreateEventW(NULL, TRUE, FALSE, NULL) };
+    DWORD len = (DWORD)(n > 0x7fffffff ? 0x7fffffff : n), done = 0;
+    LARGE_INTEGER pos = { 0 };
+    if (h == e->h) { AcquireSRWLockExclusive(&pos_lock); SetFilePointerEx(h, pos, &pos, FILE_CURRENT); }
+    BOOL ok = write ? WriteFile(h, buf, len, NULL, &ov) : ReadFile(h, buf, len, NULL, &ov);
+    if (ok || GetLastError() == ERROR_IO_PENDING) ok = GetOverlappedResult(h, &ov, &done, TRUE);
+    DWORD err = ok ? 0 : GetLastError();
+    if (h == e->h) { SetFilePointerEx(h, pos, NULL, FILE_BEGIN); ReleaseSRWLockExclusive(&pos_lock); }
+    CloseHandle(ov.hEvent);
+    if (!ok && err != ERROR_HANDLE_EOF) { SET_ERRNO(errno_from_win32(err)); return -1; }
+    return done;
+}
 static SYSV int64_t sh_pread(int fd, void *buf, size_t n, int64_t off) {
     fdent *e = fd_get(fd);
     if (!e) return -1;
@@ -394,25 +440,15 @@ static SYSV int64_t sh_pread(int fd, void *buf, size_t n, int64_t off) {
         memcpy(buf, e->mem + off, k);
         return (int64_t)k;
     }
-    OVERLAPPED ov = { 0 };
-    ov.Offset = (DWORD)off; ov.OffsetHigh = (DWORD)((uint64_t)off >> 32);
-    DWORD got = 0;
-    if (!ReadFile(e->h, buf, (DWORD)n, &got, &ov)) {
-        if (GetLastError() == ERROR_HANDLE_EOF) return 0;
-        SET_ERRNO(errno_from_win32(GetLastError()));
-        return -1;
-    }
-    return got;
+    if (e->type != FD_FILE) { SET_ERRNO(L_ESPIPE); return -1; }
+    if ((e->flags & 3) == L_O_WRONLY) { SET_ERRNO(L_EBADF); return -1; }
+    return io_at(e, buf, n, off, false);
 }
 static SYSV int64_t sh_pwrite(int fd, const void *buf, size_t n, int64_t off) {
     fdent *e = fd_get(fd);
-    if (!e || e->type != FD_FILE) { SET_ERRNO(L_EBADF); return -1; }
+    if (!e || e->type != FD_FILE || !(e->flags & 3)) { SET_ERRNO(L_EBADF); return -1; }
     if (!cow_materialize(e)) return -1;
-    OVERLAPPED ov = { 0 };
-    ov.Offset = (DWORD)off; ov.OffsetHigh = (DWORD)((uint64_t)off >> 32);
-    DWORD put = 0;
-    if (!WriteFile(e->h, buf, (DWORD)n, &put, &ov)) { SET_ERRNO(errno_from_win32(GetLastError())); return -1; }
-    return put;
+    return io_at(e, (void *)buf, n, off, true);
 }
 
 static SYSV int sh_fstat(int fd, l_stat *st) {
@@ -446,11 +482,22 @@ static SYSV int sh_access(const char *path, int mode) {
 static SYSV int sh_ftruncate(int fd, int64_t len) {
     fdent *e = fd_get(fd);
     if (!e || e->type != FD_FILE) { SET_ERRNO(L_EBADF); return -1; }
+    if (len < 0 || !(e->flags & 3)) { SET_ERRNO(L_EINVAL); return -1; }
     if (!cow_materialize(e)) return -1;
     FILE_END_OF_FILE_INFO info;
     info.EndOfFile.QuadPart = len;
     if (!SetFileInformationByHandle(e->h, FileEndOfFileInfo, &info, sizeof info)) { SET_ERRNO(errno_from_win32(GetLastError())); return -1; }
     return 0;
+}
+// Makes the file at least off + len bytes long. Returns the error instead of setting errno.
+static SYSV int sh_posix_fallocate(int fd, int64_t off, int64_t len) {
+    fdent *e = fd_get(fd);
+    LARGE_INTEGER size;
+    if (!e || e->type != FD_FILE || !(e->flags & 3) || !GetFileSizeEx(e->h, &size)) return L_EBADF;
+    if (off < 0 || len <= 0) return L_EINVAL;
+    int saved = *shim_errno_ptr(), err = off + len > size.QuadPart && sh_ftruncate(fd, off + len) ? *shim_errno_ptr() : 0;
+    SET_ERRNO(saved);
+    return err;
 }
 static SYSV int sh_truncate(const char *path, int64_t len) {
     int fd = do_open(path, L_O_WRONLY, 0);
@@ -462,27 +509,26 @@ static SYSV int sh_truncate(const char *path, int64_t len) {
 static SYSV int sh_fsync(int fd) { fdent *e = fd_get(fd); if (e && e->type == FD_FILE) FlushFileBuffers(e->h); return e ? 0 : -1; }
 static SYSV int sh_fdatasync(int fd) { return sh_fsync(fd); }
 
-static SYSV int sh_dup3(int fd, int newfd, int flags);
+static int fd_copy(const fdent *e, int newfd) {
+    fdent *to = &g_fds[newfd];
+    *to = *e;
+    to->at = NULL;
+    if (e->type == FD_FILE || e->type == FD_PIPE)
+        DuplicateHandle(GetCurrentProcess(), e->h, GetCurrentProcess(), &to->h, 0, FALSE, DUPLICATE_SAME_ACCESS);
+    if (e->type == FD_MEM) { to->mem = malloc(e->memlen + 1); memcpy(to->mem, e->mem, e->memlen); }
+    return newfd;
+}
 static SYSV int sh_dup(int fd) {
     fdent *e = fd_get(fd);
     if (!e) return -1;
     int n = fd_alloc(e->type);
-    if (n < 0) return -1;
-    g_fds[n] = *e;
-    if (e->type == FD_FILE || e->type == FD_PIPE)
-        DuplicateHandle(GetCurrentProcess(), e->h, GetCurrentProcess(), &g_fds[n].h, 0, FALSE, DUPLICATE_SAME_ACCESS);
-    if (e->type == FD_MEM) { g_fds[n].mem = malloc(e->memlen + 1); memcpy(g_fds[n].mem, e->mem, e->memlen); }
-    return n;
+    return n < 0 ? -1 : fd_copy(e, n);
 }
 static SYSV int sh_dup3(int fd, int newfd, int flags) {
     fdent *e = fd_get(fd);
     if (!e || newfd < 0 || newfd >= MAX_FDS) { SET_ERRNO(L_EBADF); return -1; }
     if (g_fds[newfd].type != FD_FREE) sh_close(newfd);
-    g_fds[newfd] = *e;
-    if (e->type == FD_FILE || e->type == FD_PIPE)
-        DuplicateHandle(GetCurrentProcess(), e->h, GetCurrentProcess(), &g_fds[newfd].h, 0, FALSE, DUPLICATE_SAME_ACCESS);
-    if (e->type == FD_MEM) { g_fds[newfd].mem = malloc(e->memlen + 1); memcpy(g_fds[newfd].mem, e->mem, e->memlen); }
-    return newfd;
+    return fd_copy(e, newfd);
 }
 static SYSV int sh_fcntl(int fd, int cmd, uint64_t arg) {
     fdent *e = fd_get(fd);
@@ -498,7 +544,6 @@ static SYSV int sh_fcntl(int fd, int cmd, uint64_t arg) {
 }
 static SYSV int sh_flock(int fd, int op) { return 0; }
 static SYSV int sh_posix_fadvise(int fd, int64_t o, int64_t l, int a) { return 0; }
-static SYSV int sh_posix_fallocate(int fd, int64_t o, int64_t l) { return 0; }
 static SYSV int sh_isatty(int fd) { SET_ERRNO(25 /* ENOTTY */); return 0; }
 static SYSV int sh_ioctl(int fd, int req, uint64_t arg) {
     fdent *e = fd_get(fd);
@@ -526,6 +571,7 @@ uintptr_t shim_fd_socket(int fd, int *flags) {
     if (!e) return (uintptr_t)-1;
     if (e->type != FD_SOCKET) { SET_ERRNO(88 /* ENOTSOCK */); return (uintptr_t)-1; }
     if (flags) *flags = e->flags;
+    InterlockedIncrement(&e->uses);
     return (uintptr_t)e->h;
 }
 // poll bits for any fd: sockets ask Winsock, everything else uses the readiness rules below
@@ -576,19 +622,30 @@ static SYSV int sh_eventfd(unsigned initval, int flags) {
 int shim_eventfd_create(unsigned init, int flags) { return sh_eventfd(init, flags); }
 static SYSV int sh_eventfd_read(int fd, uint64_t *v) { return shim_fd_read(fd, v, 8) == 8 ? 0 : -1; }
 static SYSV int sh_eventfd_write(int fd, uint64_t v) { return shim_fd_write(fd, &v, 8) == 8 ? 0 : -1; }
+static SRWLOCK g_ep_lock = SRWLOCK_INIT;
+static int g_epolls[64], g_nepolls;  // the open epoll sets
 static SYSV int sh_epoll_create1(int flags) {
     int fd = fd_alloc(FD_EPOLL);
-    if (fd >= 0) snprintf(g_fds[fd].path, sizeof g_fds[fd].path, "epoll");
-    return fd;
+    if (fd < 0) return -1;
+    snprintf(g_fds[fd].path, sizeof g_fds[fd].path, "epoll");
+    AcquireSRWLockExclusive(&g_ep_lock);
+    bool ok = g_nepolls < (int)_countof(g_epolls) && (g_fds[fd].h = CreateEventW(NULL, FALSE, FALSE, NULL));
+    if (ok) g_epolls[g_nepolls++] = fd;
+    ReleaseSRWLockExclusive(&g_ep_lock);
+    if (ok) return fd;
+    LOGE("epoll_create: %d sets are open already", g_nepolls);
+    g_fds[fd].type = FD_FREE;
+    SET_ERRNO(L_EMFILE);
+    return -1;
 }
 static SYSV int sh_epoll_create(int size) { return sh_epoll_create1(0); }
 #pragma pack(push, 1)
 typedef struct { uint32_t events; uint64_t data; } l_epoll_event;  // packed on x86_64
 #pragma pack(pop)
-static SRWLOCK g_ep_lock = SRWLOCK_INIT;
+#define L_EPOLLET 0x80000000u
 static SYSV int sh_epoll_ctl(int epfd, int op, int fd, l_epoll_event *ev) {
     fdent *e = fd_get(epfd);
-    if (!e || e->type != FD_EPOLL) { SET_ERRNO(L_EBADF); return -1; }
+    if (!e || e->type != FD_EPOLL || !fd_get(fd)) { SET_ERRNO(L_EBADF); return -1; }
     AcquireSRWLockExclusive(&g_ep_lock);
     int i = 0;
     for (; i < e->nep; i++) if (e->ep[i].fd == fd) break;
@@ -597,49 +654,89 @@ static SYSV int sh_epoll_ctl(int epfd, int op, int fd, l_epoll_event *ev) {
         if (i < e->nep) { SET_ERRNO(L_EEXIST); rc = -1; }
         else {
             e->ep = realloc(e->ep, (size_t)(e->nep + 1) * sizeof *e->ep);
-            e->ep[e->nep++] = (ep_item){ fd, ev->events, ev->data };
+            e->ep[e->nep++] = (ep_item){ .fd = fd, .events = ev->events, .data = ev->data };
         }
     } else if (op == 2) {  // EPOLL_CTL_DEL
         if (i < e->nep) e->ep[i] = e->ep[--e->nep];
     } else if (op == 3) {  // EPOLL_CTL_MOD
-        if (i < e->nep) { e->ep[i].events = ev->events; e->ep[i].data = ev->data; }
+        if (i < e->nep) { e->ep[i].events = ev->events; e->ep[i].data = ev->data; e->ep[i].seen = 0; }
         else { SET_ERRNO(L_ENOENT); rc = -1; }
     }
     ReleaseSRWLockExclusive(&g_ep_lock);
+    if (op != 2) SetEvent(e->h);  // asio wakes its loop by re-arming a descriptor that is ready
     return rc;
+}
+// Ends the wait of every epoll set that has fd.
+static void epoll_wake(int fd) {
+    AcquireSRWLockShared(&g_ep_lock);
+    for (int k = 0; k < g_nepolls; k++) {
+        const fdent *p = &g_fds[g_epolls[k]];
+        for (int i = 0; i < p->nep; i++) if (p->ep[i].fd == fd) { SetEvent(p->h); break; }
+    }
+    ReleaseSRWLockShared(&g_ep_lock);
 }
 // Drop fd from every epoll set. Without this, a reused fd number fails EPOLL_CTL_ADD with EEXIST
 // (asio then closes the new socket before connecting).
 static void epoll_forget(int fd) {
     AcquireSRWLockExclusive(&g_ep_lock);
-    for (int k = 0; k < MAX_FDS; k++) {
-        fdent *p = &g_fds[k];
-        if (p->type != FD_EPOLL || !p->nep) continue;
+    for (int k = 0; k < g_nepolls; k++) {
+        fdent *p = &g_fds[g_epolls[k]];
         for (int i = 0; i < p->nep;)
             if (p->ep[i].fd == fd) p->ep[i] = p->ep[--p->nep];
             else i++;
+        if (g_epolls[k] != fd) continue;
+        free(p->ep);  // the set itself is being closed
+        CloseHandle(p->h);
+        p->ep = NULL; p->nep = 0; p->h = NULL;
+        g_epolls[k--] = g_epolls[--g_nepolls];
     }
     ReleaseSRWLockExclusive(&g_ep_lock);
+}
+int64_t shim_clock_ns(int clk);
+// Sockets are polled, so a wait goes in steps of up to 1 ms. asio's timers rely on the timeout: GetTickCount64 and
+// Sleep are too coarse for it (steps of about 15.6 ms).
+static void epoll_nap(HANDLE wake, int64_t ns) {
+    static _Thread_local HANDLE timer;
+    if (!timer) timer = CreateWaitableTimerExW(NULL, NULL, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_ALL_ACCESS);
+    LARGE_INTEGER due;
+    due.QuadPart = -(ns < 1000000 ? ns / 100 + 1 : 10000);  // in 100 ns; negative = from now
+    if (!timer || !SetWaitableTimer(timer, &due, 0, NULL, NULL, FALSE)) { WaitForSingleObject(wake, 1); return; }
+    WaitForMultipleObjects(2, (HANDLE[]){ wake, timer }, FALSE, INFINITE);
 }
 static SYSV int sh_epoll_wait(int epfd, l_epoll_event *out, int max, int timeout) {
     fdent *e = fd_get(epfd);
     if (!e || e->type != FD_EPOLL) { SET_ERRNO(L_EBADF); return -1; }
-    ULONGLONG deadline = GetTickCount64() + (timeout < 0 ? 0 : (ULONGLONG)timeout);
-    for (;;) {
+    int64_t now = shim_clock_ns(1), end = now + (int64_t)timeout * 1000000;
+    for (;; now = shim_clock_ns(1)) {
         int n = 0;
         AcquireSRWLockShared(&g_ep_lock);
+        AcquireSRWLockExclusive(&e->look);  // two threads may wait on the same set
         for (int i = 0; i < e->nep && n < max; i++) {
-            int bits = shim_fd_poll_bits(e->ep[i].fd);  // EPOLLIN/OUT/ERR/HUP have the poll values
-            uint32_t got = (uint32_t)bits & (e->ep[i].events | 8 | 0x10) & 0x1d;
+            ep_item *it = &e->ep[i];
+            LONG uses = g_fds[it->fd].uses;  // before looking, so that later use counts again
+            uint32_t got = (uint32_t)shim_fd_poll_bits(it->fd) & (it->events | 8 | 0x10) & 0x1d;  // EPOLLIN/OUT/ERR/HUP have the poll values
+            if (it->events & L_EPOLLET) {
+                // A change is reported once. asio relies on that: its wake-up eventfd is never read, and its sockets
+                // are nearly always writable. Polling only sees states, so a bit counts as new again after the
+                // descriptor was used, re-armed or not ready, and every 10 ms in case a change was missed.
+                it->seen = uses != it->uses ? 0 : it->seen & got;
+                it->uses = uses;
+                if (!(got & ~it->seen) && now - it->when < 10000000) continue;
+                it->seen = got;
+                it->when = now;
+            }
             if (got) {
                 out[n].events = got;
-                out[n].data = e->ep[i].data;
+                out[n].data = it->data;
                 n++;
             }
         }
+        ReleaseSRWLockExclusive(&e->look);
         ReleaseSRWLockShared(&g_ep_lock);
-        if (n || (timeout >= 0 && GetTickCount64() >= deadline)) return n;
-        Sleep(1);
+        if (n) return n;
+        int64_t left = timeout < 0 ? 1000000 : end - shim_clock_ns(1);
+        if (left <= 0) return 0;
+        epoll_nap(e->h, left);
     }
 }
 static SYSV int sh_epoll_pwait(int epfd, l_epoll_event *out, int max, int timeout, const void *sig) {
@@ -698,6 +795,11 @@ static SYSV int sh_mkdir(const char *path, uint32_t mode) {
 static SYSV int sh_mkdirat(int dirfd, const char *path, uint32_t mode) {
     char p[2048]; at_path(dirfd, path, p, sizeof p); return sh_mkdir(p, mode);
 }
+static bool is_dir(const wchar_t *w) {
+    DWORD err = GetLastError(), a = GetFileAttributesW(w);
+    SetLastError(err);
+    return a != INVALID_FILE_ATTRIBUTES && (a & FILE_ATTRIBUTE_DIRECTORY);
+}
 static SYSV int sh_rmdir(const char *path) {
     wchar_t w[2048];
     if (path_op_w(path, w)) return -1;
@@ -710,7 +812,7 @@ static SYSV int sh_unlink(const char *path) {
     wchar_t w[2048];
     if (path_op_w(path, w)) return -1;
     if (only_in_lower(path, w)) return 0;
-    if (!DeleteFileW(w)) { SET_ERRNO(errno_from_win32(GetLastError())); return -1; }
+    if (!DeleteFileW(w)) { SET_ERRNO(is_dir(w) ? L_EISDIR : errno_from_win32(GetLastError())); return -1; }
     hide_lower(path);
     return 0;
 }
@@ -726,10 +828,29 @@ static SYSV int sh_remove(const char *path) {
     SET_ERRNO(errno_from_win32(GetLastError()));
     return -1;
 }
+// Replaces the target even while it is open: whoever has it open keeps the old content, as on Linux.
+static bool rename_w(const wchar_t *from, const wchar_t *to) {
+    HANDLE h = CreateFileW(from, DELETE, SHARE_ALL, NULL, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, NULL);
+    if (h == INVALID_HANDLE_VALUE) return false;
+    DWORD len = (DWORD)(wcslen(to) * sizeof *to);
+    FILE_RENAME_INFO *info = calloc(1, sizeof *info + len);
+    info->Flags = FILE_RENAME_FLAG_REPLACE_IF_EXISTS | FILE_RENAME_FLAG_POSIX_SEMANTICS;
+    info->FileNameLength = len;
+    memcpy(info->FileName, to, len);
+    bool ok = SetFileInformationByHandle(h, FileRenameInfoEx, info, sizeof *info + len);
+    free(info);
+    CloseHandle(h);
+    return ok || MoveFileExW(from, to, MOVEFILE_REPLACE_EXISTING);  // not every file system knows the first way
+}
 static SYSV int sh_rename(const char *a, const char *b) {
     wchar_t wa[2048], wb[2048];
     if (!vfs_translate_write(a, wa, 2048, true) || path_op_w(b, wb)) { SET_ERRNO(L_ENOENT); return -1; }
-    if (!MoveFileExW(wa, wb, MOVEFILE_REPLACE_EXISTING)) { SET_ERRNO(errno_from_win32(GetLastError())); return -1; }
+    if (GetFileAttributesW(wb) != INVALID_FILE_ATTRIBUTES && GetFileAttributesW(wa) != INVALID_FILE_ATTRIBUTES && _wcsicmp(wa, wb)) {
+        bool da = is_dir(wa), db = is_dir(wb);
+        if (da != db) { SET_ERRNO(db ? L_EISDIR : L_ENOTDIR); return -1; }
+        if (db && !RemoveDirectoryW(wb)) { SET_ERRNO(errno_from_win32(GetLastError())); return -1; }  // has to be empty
+    }
+    if (!rename_w(wa, wb)) { SET_ERRNO(errno_from_win32(GetLastError())); return -1; }
     hide_lower(a);  // the source name must not fall back to the dump copy
     return 0;
 }

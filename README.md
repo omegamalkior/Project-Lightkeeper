@@ -40,7 +40,7 @@ Details, findings and decisions: [`docs/port.md`](docs/port.md) and [`docs/netwo
 |---|---|
 | `loader/` | `drloader` (C17, clang): ELF loader, bionic shims, JNI, Vulkan, input, audio, SDK |
 | `server/drserver.py` | Local server emulator (HTTP/HTTPS with its own CA, patch files, login, gate logging) |
-| `tools/` | Analysis scripts: disassembly helpers, dex strings, read-only memory search, Python code object dump, ETW/pktmon packet extraction, KCP session decoder |
+| `tools/` | Copying your game out of MuMu Player (`mumudump.py`), listing the packs it lacks (`packs.py`); analysis scripts: disassembly helpers, dex strings, read-only memory search, Python code object dump, ETW/pktmon packet extraction, KCP session decoder |
 | `docs/` | Project notes |
 | `toolchain/env.ps1` | Puts the local toolchain on `PATH` |
 

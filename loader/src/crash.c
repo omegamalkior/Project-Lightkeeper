@@ -267,17 +267,26 @@ void crash_dump_threads(void) {
         HANDLE h = OpenThread(THREAD_SUSPEND_RESUME | THREAD_GET_CONTEXT | THREAD_QUERY_INFORMATION, FALSE, te.th32ThreadID);
         if (!h) continue;
         if (SuspendThread(h) != (DWORD)-1) {
+            // Only copy while the thread stands still. It may hold the log's or the C runtime's lock, and
+            // logging would then wait for it forever.
+            static uint8_t stack[64 * 1024];
+            size_t n = 0;
             CONTEXT c = { 0 };
             c.ContextFlags = CONTEXT_CONTROL | CONTEXT_INTEGER;
-            if (GetThreadContext(h, &c)) {
+            MEMORY_BASIC_INFORMATION mbi;
+            bool ok = GetThreadContext(h, &c);
+            if (ok && VirtualQuery((void *)c.Rsp, &mbi, sizeof mbi)) {
+                n = (uintptr_t)mbi.BaseAddress + mbi.RegionSize - c.Rsp;
+                if (n > sizeof stack) n = sizeof stack;
+                memcpy(stack, (void *)c.Rsp, n);
+            }
+            ResumeThread(h);
+            if (ok) {
                 char d[512];
                 describe(c.Rip, d, sizeof d);
                 log_msg(LOG_INFO, "threads", "thread %lu at %s", te.th32ThreadID, d);
-                MEMORY_BASIC_INFORMATION mbi;
-                if (VirtualQuery((void *)c.Rsp, &mbi, sizeof mbi))
-                    scan_range(c.Rsp, (uintptr_t)mbi.BaseAddress + mbi.RegionSize, 10, LOG_INFO, "threads");
+                scan_range((uintptr_t)stack, (uintptr_t)stack + n, 10, LOG_INFO, "threads");
             }
-            ResumeThread(h);
         }
         CloseHandle(h);
     }

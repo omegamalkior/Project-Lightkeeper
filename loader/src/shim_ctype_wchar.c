@@ -74,7 +74,7 @@ static SYSV size_t sh___ctype_get_mb_cur_max(void) { return 4; }
 
 // ---- UTF-8 <-> UTF-32 ----
 // mbstate is not needed for complete sequences; incomplete sequences return (size_t)-2 without state.
-static size_t utf8_decode(lwchar *out, const char *s, size_t n) {
+size_t utf8_decode(lwchar *out, const char *s, size_t n) {
     if (!s) return 0;
     if (!n) return (size_t)-2;
     const uint8_t *p = (const uint8_t *)s;
@@ -93,7 +93,7 @@ static size_t utf8_decode(lwchar *out, const char *s, size_t n) {
     if (out) *out = c;
     return len;
 }
-static size_t utf8_encode(char *s, lwchar c) {
+size_t utf8_encode(char *s, lwchar c) {
     if (c < 0x80) { s[0] = (char)c; return 1; }
     if (c < 0x800) { s[0] = (char)(0xC0 | (c >> 6)); s[1] = (char)(0x80 | (c & 0x3F)); return 2; }
     if (c < 0x10000) { s[0] = (char)(0xE0 | (c >> 12)); s[1] = (char)(0x80 | ((c >> 6) & 0x3F)); s[2] = (char)(0x80 | (c & 0x3F)); return 3; }
@@ -227,13 +227,13 @@ static size_t narrow(const lwchar *s, char *buf, size_t n) {
         if (end) *end = (lwchar *)(s + (e - buf));                                         \
         return r;                                                                         \
     }
-WCS_CONV(wcstol, int64_t, strtoll(buf, &e, base), int base)
-WCS_CONV(wcstoll, int64_t, strtoll(buf, &e, base), int base)
-WCS_CONV(wcstoul, uint64_t, strtoull(buf, &e, base), int base)
-WCS_CONV(wcstoull, uint64_t, strtoull(buf, &e, base), int base)
-WCS_CONV(wcstod, double, strtod(buf, &e))
-WCS_CONV(wcstof, float, strtof(buf, &e))
-SYSV double shc_wcstod(const lwchar *s, lwchar **end) { return sh_wcstod(s, end); }
+WCS_CONV(wcstol, int64_t, (int64_t)shim_parse_int(buf, &e, base, true), int base)
+WCS_CONV(wcstoll, int64_t, (int64_t)shim_parse_int(buf, &e, base, true), int base)
+WCS_CONV(wcstoul, uint64_t, shim_parse_int(buf, &e, base, false), int base)
+WCS_CONV(wcstoull, uint64_t, shim_parse_int(buf, &e, base, false), int base)
+WCS_CONV(wcstod, double, shim_parse_double(buf, &e))
+WCS_CONV(wcstof, float, shim_parse_float(buf, &e))
+static SYSV __m128i sh_wcstold(const lwchar *s, lwchar **end) { return shim_double_to_ld(sh_wcstod(s, end)); }
 
 // isw*_l / tow*_l: ASCII exact, BMP through the CRT (16-bit wint_t), astral planes treated as letters.
 #define ISW(name, crt) static SYSV int sh_##name(uint32_t c, void *l) { return c < 0x10000 ? (crt((wint_t)c) != 0) : 0; }
@@ -256,6 +256,7 @@ const shim_entry shims_ctype_wchar[] = {
     SHIM(wcslen), SHIM(wcscmp), SHIM(wcsncmp), SHIM(wcscpy), SHIM(wcsncpy), SHIM(wcschr), SHIM(wcsrchr),
     SHIM(wmemchr), SHIM(wmemcmp), SHIM(wmemcpy), SHIM(wmemmove), SHIM(wmemset), SHIM(wcstok), SHIM(wcscoll_l),
     SHIM(wcsxfrm_l), SHIM(wcstol), SHIM(wcstoll), SHIM(wcstoul), SHIM(wcstoull), SHIM(wcstod), SHIM(wcstof),
+    SHIM(wcstold),
     SHIM(iswalpha_l), SHIM(iswcntrl_l), SHIM(iswdigit_l), SHIM(iswlower_l), SHIM(iswprint_l), SHIM(iswpunct_l),
     SHIM(iswspace_l), SHIM(iswupper_l), SHIM(iswxdigit_l), SHIM(iswblank_l), SHIM(towlower_l), SHIM(towupper_l),
     { 0 }
