@@ -104,6 +104,8 @@ class Actor:
 
 class DirectHits:
     """Recognize direct contact records from the client when sent as named fields."""
+    radius = .85
+    height = 1.4
     required = frozenset(("attackerID", "bulletuid", "bulletID", "harmID", "harmType",
                           "groupID", "startPos", "harmPos", "direction", "emitTime",
                           "hitSwordDefendShield", "crossShields"))
@@ -124,6 +126,35 @@ class DirectHits:
             for entry in batch[:32]:
                 if isinstance(entry, dict) and cls.required.issubset(entry):
                     yield entry
+
+    @classmethod
+    def intersects(cls, start, direction, contact, target):
+        """Require both a forward ray and a reported impact on the same upright capsule."""
+        x, y, z = target
+        top = y + cls.height
+        if math.dist(contact, (x, min(top, max(y, contact[1])), z)) > cls.radius:
+            return False
+        length = math.hypot(*direction)
+        if not length:
+            return False
+        dx, dy, dz = (v / length for v in direction)
+        sx, sy, sz = start
+        if (contact[0] - sx) * dx + (contact[1] - sy) * dy + (contact[2] - sz) * dz <= 0:
+            return False
+
+        # The nearest point is at the muzzle, beside the axis or nearest an end cap.
+        along = (x - sx) * dx + (z - sz) * dz
+        times = [0., along + (y - sy) * dy, along + (top - sy) * dy]
+        horizontal = dx * dx + dz * dz
+        if horizontal:
+            times.append(along / horizontal)
+        for t in times:
+            if t < 0:
+                continue
+            px, py, pz = sx + t * dx, sy + t * dy, sz + t * dz
+            if math.dist((px, py, pz), (x, min(top, max(y, py)), z)) <= cls.radius:
+                return True
+        return False
 
     def accept(self, data, avatar, world):
         if world.over or data["attackerID"] not in (avatar, avatar.decode()):
@@ -147,10 +178,7 @@ class DirectHits:
         # Single-target test geometry in world units. No client damage amount is used.
         if math.dist(start, world.player.position) > 3:
             return False
-        if sum((c - s) * d for c, s, d in zip(contact, start, direction)) <= 0:
-            return False
-        x, y, z = world.enemy.position
-        if math.dist(contact, (x, min(y + 1.4, max(y, contact[1])), z)) > .85:
+        if not self.intersects(start, direction, contact, world.enemy.position):
             return False
         self.recent.append(uid)
         return world.take_hit()

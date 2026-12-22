@@ -57,8 +57,11 @@ that the client forwards them unchanged.
 The opt-in patrol inspects otherwise unhandled avatar calls for that complete
 record as a direct argument or in a shallow batch. It assumes text or byte
 IDs, three-number vectors and a numeric emission time. It checks the attacker,
-start proximity, forward direction and impact against a vertical capsule at
-the current enemy position. The capsule and three-unit muzzle tolerance are
+start proximity and impact against a vertical capsule at the current enemy
+position. The forward ray from the muzzle must also intersect that capsule.
+A sideways miss cannot deal damage just because the contact names a point
+on the target. This assumes a straight shot in world coordinates and does
+not model ricochets. The capsule and three-unit muzzle tolerance are
 test estimates. No terrain raycast, latency compensation or native weapon
 balance is implemented. Shield crossings, sword blocks and recent duplicate
 projectiles are excluded. The server applies fixed damage and its cooldown.
