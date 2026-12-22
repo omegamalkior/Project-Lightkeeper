@@ -151,6 +151,8 @@ class JournalWire(unittest.TestCase):
             import drserver
             gate = drserver.gate
             pb = gate.pb_parse
+            typed = hasattr(gate, "aoi_prop")
+            map_op, list_op = (38, 37) if typed else (45, 44)
             self.assertEqual(Path(gate.DB.path), path)
 
             def login(uid):
@@ -178,27 +180,31 @@ class JournalWire(unittest.TestCase):
                 # A duplicate operation here would override the map assignment.
                 self.assertEqual(task_map[1], [10])
                 record, = entries(task_map)
-                self.assertEqual(record[1], [45])
+                self.assertEqual(record[1], [map_op])
                 self.assertEqual(pb(record[2][0])[1], [10157])
                 fields = {pb(f[2][0])[4][0]: f for f in entries(record)}
                 for name, value in ((b"taskID", 10157), (b"taskAcceptStatus", 2)):
                     self.assertEqual(pb(fields[name][3][0])[1], [value])
-                self.assertEqual(fields[b"nodeMap"][1], [45])
+                self.assertEqual(fields[b"nodeMap"][1], [map_op])
                 node, = entries(fields[b"nodeMap"])
-                self.assertEqual(node[1], [45])
+                self.assertEqual(node[1], [map_op])
                 first = b"PnMNYdxFfMKp4z4uNzMWJM"
                 self.assertEqual(pb(node[2][0])[4], [first])
                 detail = {pb(f[2][0])[4][0]: f for f in entries(node)}
                 self.assertEqual(pb(detail[b"nodeID"][3][0])[4], [first])
                 self.assertEqual(pb(detail[b"idx"][3][0])[1], [1])
-                self.assertEqual(fields[b"currentNodeIdxs"][1], [44])
+                self.assertEqual(fields[b"currentNodeIdxs"][1], [list_op])
                 current, = entries(fields[b"currentNodeIdxs"])
+                if typed:
+                    self.assertEqual(detail[b"nodeID"][1], [36])
+                    for scalar in (current, detail[b"idx"], detail[b"finished"]):
+                        self.assertEqual(scalar[1], [34])
                 self.assertEqual(pb(current[3][0])[1], [1])
-                self.assertEqual(detail[b"customData"][1], [45])
+                self.assertEqual(detail[b"customData"][1], [map_op])
                 self.assertFalse(entries(detail[b"customData"]))
                 self.assertEqual(pb(detail[b"finished"][3][0])[1], [0])
                 self.assertNotIn(b"childNodeList", detail)
-                self.assertEqual(fields[b"finishIdxs"][1], [44])
+                self.assertEqual(fields[b"finishIdxs"][1], [list_op])
                 self.assertFalse(entries(fields[b"finishIdxs"]))
                 self.assertEqual(len(calls), 2)
                 for call, method in zip(calls, ("Task.AcceptTask", "OnTeleportIn")):
@@ -222,11 +228,18 @@ class JournalWire(unittest.TestCase):
     def test_list_and_map_operations(self):
         with trial(wire=True):
             import gate
-            for container, kind in (([{}], 44), ({"nested": []}, 45)):
-                nested = gate.pb_parse(gate.prop_item(container))
-                self.assertEqual(nested[1], [kind])
-                outer = gate.pb_parse(gate.prop_item(container, top=False))
-                self.assertNotIn(1, outer)
+            for container, kind in (([{}], 9), ({"nested": []}, 10)):
+                if hasattr(gate, "aoi_prop"):
+                    nested = gate.pb_parse(gate.prop_field(container))
+                    self.assertEqual(nested[1], [kind + 28])
+                    field, = gate.pb_parse(gate.aoi_prop(1, {"example": container}))[3]
+                    outer = gate.pb_parse(field)
+                    self.assertEqual(outer[1], [kind])
+                else:
+                    nested = gate.pb_parse(gate.prop_item(container))
+                    self.assertEqual(nested[1], [44 if kind == 9 else 45])
+                    outer = gate.pb_parse(gate.prop_item(container, top=False))
+                    self.assertNotIn(1, outer)
                 self.assertEqual(outer[4], nested[4])
 
     def test_finish_request_is_evidence_only(self):

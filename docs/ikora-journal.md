@@ -1,7 +1,8 @@
 # Ikora journal admission trial
 
 This opt-in server path sends an accepted mission with one active objective
-to the game's player avatar, followed by the acceptance event. It does
+to the game's player avatar. It sends the acceptance event at the first
+objective and suppresses it when restoring a later checkpoint. It does
 not start the dialogue panel or read F8.
 Default servers and the older panel trial stay separate.
 
@@ -45,6 +46,37 @@ To return to normal, start the server in a fresh terminal without the flag.
    the current avatar, task and objective. It never awards progress or
    treats a request as proof of arrival or journal visibility.
 
+## Restoring a verified checkpoint
+
+The standalone trial has only the first objective. An integration that
+already has the checklist and save libraries can supply a read-only
+checkpoint reader **when installing** the journal. Do this once in place
+of the single-argument install call.
+
+```python
+from progress.checkpoint import validate_checkpoint
+
+reader = ikora_journal.checkpoint_reader(gate, definition, validate_checkpoint)
+ikora_journal.install(gate, checkpoint=reader)
+```
+
+The owner must bind the same native mission key and definition used to
+save the checkpoint. Its `steps` must be the verified result of
+`ikora_flow.route(flow)`, with matching points and conversations. A panel
+step number or a client message cannot supply that binding.
+
+The saved step counts completed objectives. The reader takes the next
+node from the linked route and rebuilds `finishIdxs` from the preceding
+nodes in order. A missing checkpoint starts at the first objective.
+Invalid, finished or already claimed records produce no assignment.
+The reader never advances the save or invokes completion recovery.
+
+Run `python -I -B server/tests/test_ikora_checkpoint.py` for an isolated
+regression. The synthetic route uses indices 1, 7, 3 to expose accidental
+sorting and arithmetic. After one committed arrival, a fresh interpreter
+must restore 7 with history [1]. Repeated and late messages must cause
+no write or new acceptance.
+
 ## Evidence and limits
 
 Local 1.3 gameplay metadata links the chapter chain 10156 → 10157 → 10161.
@@ -62,16 +94,17 @@ The trial puts one unfinished node in `nodeMap` on creation and reconnect.
 The client's initialization references the map values, `nodeID` and
 `customData`. The trial avoids a second start event. The map key is the
 objective ID for this experiment. The position node has index 1 in the
-task flow, so the trial sends `idx` 1 and `currentNodeIdxs` [1]. Completion
-history stays empty. Verify the map key type and display in the client.
+task flow, so the first objective uses `idx` 1 and `currentNodeIdxs` [1].
+Its history starts empty. Verify the map key type and display in the client.
 
 With a transactional character store, admission checks the store's draft
 and commits only a new assignment. A rejected write cannot publish a new
 quest. Reconnecting to an active assignment needs no write. The original
 store still uses its save method and restores its prior state on failure.
 
-Keep the journal branch's initial property encoding when testing with
-another server revision. The outer map needs one assignment operation.
+Check the server's initial property writer when integrating. The older
+writer uses 45 and 44 for nested maps and lists. The typed `aoi_prop`
+writer uses 38 and 37. Both need one outer map assignment.
 An additional nested map operation on that same field fails the wire test.
 The server's typed node has a Boolean `finished`. The property encoding
 represents it as integer zero. A raw message reader needs the field type

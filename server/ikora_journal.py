@@ -93,34 +93,93 @@ def admit(db, role):
     return True
 
 
-def install(gate):
+def checkpoint_reader(gate, definition, validate):
+    """Read a native route from the save peer without invoking reward recovery.
+
+    The owner supplies a definition whose steps are the checklist's verified
+    route, and the save peer's validate_checkpoint function.
+    """
+    def read(role):
+        view = gate.DB.profile.read(role)
+        if view.claimed("missions", definition.key):
+            return None
+        records = view.system("missions")
+        if definition.key not in records:
+            return definition.steps, 0
+        record = records[definition.key]
+        try:
+            if validate(definition, record) is not False:
+                return None
+        except ValueError:
+            return None
+        return definition.steps, record["step"]
+
+    return read
+
+
+def _objective(checkpoint, role):
+    """Project a trusted, validated route and its completed-step count."""
+    if checkpoint is None:
+        return FIRST_OBJECTIVE, FIRST_INDEX, []
+    saved = checkpoint(role)
+    if not isinstance(saved, tuple) or len(saved) != 2:
+        return None
+    steps, count = saved
+    if (not isinstance(steps, (tuple, list)) or type(count) is not int
+            or not 0 <= count < len(steps)):
+        return None
+    nodes, indices = set(), set()
+    for step in steps:
+        node, index = getattr(step, "node", None), getattr(step, "index", None)
+        if (type(node) is not str or not node.strip() or node in nodes
+                or type(index) is not int or index <= 0 or index in indices):
+            return None
+        nodes.add(node)
+        indices.add(index)
+    if (steps[0].node != FIRST_OBJECTIVE or steps[0].index != FIRST_INDEX
+            or getattr(steps[0], "kind", None) != "TaskTargetPos"):
+        return None
+    # A checkpoint counts completed steps. Node indices need not be consecutive.
+    return steps[count].node, steps[count].index, [step.index for step in steps[:count]]
+
+
+def install(gate, *, checkpoint=None):
+    """Optional server reader: checkpoint(role) -> (verified route, completed count)."""
     finish = "Task.TryFinishTaskNode"
     gate.RPC_NAMES.setdefault(gate.rpc_index(finish), finish)
 
     class JournalSession(gate.GateSession):
         journal_avatar = None
+        journal_role = None
 
         def area_create(self, cls, props=None):
             if cls != "PlayerAvatar":
                 return super().area_create(cls, props)
             self.journal_avatar = None
-            if not props or type(props.get("uid")) is not int:
+            self.journal_role = None
+            if not props or type(props.get("uid")) is not int or "Task_taskData" in props:
                 return super().area_create(cls, props)
-            if "Task_taskData" in props or not admit(gate.DB, str(props["uid"])):
+            role = str(props["uid"])
+            if role not in gate.DB.data["avatars"]:
+                return super().area_create(cls, props)
+            current = _objective(checkpoint, role)
+            if current is None or not admit(gate.DB, role):
                 return super().area_create(cls, props)
 
             # The client reads the current node from the initial avatar map
             # during PostInit. Sending a second node start could run it twice.
-            node = {"nodeID": FIRST_OBJECTIVE, "idx": FIRST_INDEX,
+            node_id, index, finished = current
+            node = {"nodeID": node_id, "idx": index,
                     "finished": False, "customData": {}}
-            task = {"taskID": IKORA, "taskAcceptStatus": ACCEPTED, "firstShow": 1,
-                    "nodeMap": {FIRST_OBJECTIVE: node},
-                    "currentNodeIdxs": [FIRST_INDEX], "finishIdxs": []}
+            task = {"taskID": IKORA, "taskAcceptStatus": ACCEPTED, "firstShow": int(not finished),
+                    "nodeMap": {node_id: node},
+                    "currentNodeIdxs": [index], "finishIdxs": finished}
             eid = super().area_create(cls, dict(props, Task_taskData={IKORA: task}))
-            # Initialize the new client entity, even on reconnect. This does
-            # not complete an objective, replay a reward or require F8.
-            self.entity_call("Task.AcceptTask", IKORA, eid=eid)
-            self.journal_avatar = eid
+            # Never restart acceptance or the arrival observer after advancing.
+            if not finished:
+                self.entity_call("Task.AcceptTask", IKORA, eid=eid)
+                self.journal_avatar = eid
+                self.journal_role = role
             return eid
 
         def cs_Task__TryFinishTaskNode(self, eid, *args):
@@ -129,7 +188,10 @@ def install(gate):
                     or len(args) != 3 or type(args[0]) is not int or args[0] != IKORA
                     or args[1] != FIRST_OBJECTIVE):
                 return
-            self.log("Ikora journal received the first objective finish request. No progress awarded.")
+            current = _objective(checkpoint, self.journal_role)
             self.journal_avatar = None
+            self.journal_role = None
+            if current is not None and not current[2]:
+                self.log("Ikora journal received the first objective finish request. No progress awarded.")
 
     gate.GateSession = JournalSession
