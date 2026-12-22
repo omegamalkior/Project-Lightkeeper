@@ -698,16 +698,17 @@ def prop_item(v, top=True):
     """The fields of a PropItem holding v (libGame.so+0x3ee1aa0): oper 45 = dict, its PropDict
     items carry the key in name and the value in their own fields (+0x36cedc0); oper 44 = list,
     one PropItem per element; anything else is the PropValue in value. None is sent as an empty
-    item, which the client reads as None."""
+    item, which the client reads as None. An initial AOI property already has
+    its typed operation, so only its children need the container operation."""
     if isinstance(v, dict):
         items = b"".join(pb_field(2, pb_field(2, prop_value(k)) + prop_item(x)) for k, x in v.items())
-        return pb_field(1, PROP_DICT) + pb_field(4, items)
+        return (pb_field(1, PROP_DICT) if top else b"") + pb_field(4, items)
     if isinstance(v, (list, tuple)):
         items = b"".join(pb_field(2, prop_item(x)) for x in v)
-        return pb_field(1, PROP_LIST) + pb_field(4, items)
+        return (pb_field(1, PROP_LIST) if top else b"") + pb_field(4, items)
     if v is None:
         return b""
-    return pb_field(3, prop_value(v))  # (top: unused for now)
+    return pb_field(3, prop_value(v))
 
 
 # Where the player appears with DRGATE_SPACENO (x, y, z; y is up). The default is a spot on the
