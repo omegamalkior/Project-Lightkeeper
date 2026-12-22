@@ -48,11 +48,51 @@ static int64_t now_ns(void) {
     return (int64_t)((double)c.QuadPart * 1e9 / (double)f.QuadPart);
 }
 
+// Protected by g_queue.lock. A press costs one slot now and reserves one for
+// its release, even if the engine consumes the press before the release arrives.
+enum { QUEUE_LIMIT = 512 };
+static int reserved_ups;
+static bool keys_down[256];  // input_keycode_from_vk returns codes below 256
+static bool g_touching;
+static float g_last_x, g_last_y;
+
+static bool admit_event(in_event *e) {
+    int available = QUEUE_LIMIT - g_queue.pending - reserved_ups;
+    bool *held = NULL;
+    if (e->source == 0x101) {
+        if ((unsigned)e->keycode >= sizeof keys_down / sizeof keys_down[0]) return false;
+        held = &keys_down[e->keycode];
+        if (e->repeat && !*held) return false;  // the initial press was dropped
+    } else if (e->source == 0x1002) {
+        held = &g_touching;
+        if (e->action == 1 && e->x[0] < 0) {
+            e->x[0] = g_last_x;
+            e->y[0] = g_last_y;
+        }
+        if (e->action == 2 && !*held) return false;
+        g_last_x = e->x[0];
+        g_last_y = e->y[0];
+    }
+    if (held && e->action == 1) {
+        if (!*held) return false;
+        *held = false;
+        reserved_ups--;
+        return true;
+    }
+    if (held && e->action == 0 && !*held) {
+        if (available < 2) return false;
+        *held = true;
+        reserved_ups++;
+        return true;
+    }
+    return available > 0;
+}
+
 static void push(in_event *e) {
     if (!g_queue_live) { free(e); return; }  // nobody listening yet
     e->time_ns = now_ns();
     AcquireSRWLockExclusive(&g_queue.lock);
-    if (g_queue.pending > 512) {  // the engine stopped reading: drop instead of growing forever
+    if (!admit_event(e)) {
         ReleaseSRWLockExclusive(&g_queue.lock);
         free(e);
         return;
@@ -66,14 +106,7 @@ static void push(in_event *e) {
 }
 
 // ---- producers (window thread) ----
-static float g_last_x, g_last_y;
-static bool g_touching;
-
 void input_touch(int action, float x, float y) {  // action: 0 down, 1 up, 2 move
-    if ((action == 2 || action == 1) && !g_touching) return;
-    if (action == 1 && x < 0) { x = g_last_x; y = g_last_y; }
-    if (action == 0) g_touching = true;
-    if (action == 1) g_touching = false;
     in_event *e = calloc(1, sizeof *e);
     e->type = 2;
     e->source = 0x1002;  // AINPUT_SOURCE_TOUCHSCREEN
@@ -81,8 +114,8 @@ void input_touch(int action, float x, float y) {  // action: 0 down, 1 up, 2 mov
     e->action = action;
     e->npointers = 1;
     e->ids[0] = 0;
-    e->x[0] = g_last_x = x;
-    e->y[0] = g_last_y = y;
+    e->x[0] = x;
+    e->y[0] = y;
     push(e);
 }
 
