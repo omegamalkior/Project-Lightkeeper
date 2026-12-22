@@ -60,7 +60,10 @@ jobs:
           python -I -m compileall -q server
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
           if (!(Test-Path server/tests/test_mpack.py)) { throw 'Missing format regression suite' }
-          python -I -B server/tests/test_haven.py
+          $env:LIGHTKEEPER_HAVEN_TRIAL = Join-Path $env:RUNNER_TEMP 'synthetic-archive'
+          python -I -B server/tests/ci_haven_data.py "$env:LIGHTKEEPER_HAVEN_TRIAL"
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          python -I -B server/tests/test_haven.py "$env:LIGHTKEEPER_HAVEN_TRIAL"
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
           python -I -m unittest discover -s server/tests -p 'test_*.py' -v
       - name: Save tested loader
