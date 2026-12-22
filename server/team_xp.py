@@ -45,6 +45,50 @@ def _rate(team, level, costs):
     return costs[level - 1] if level <= len(costs) else None
 
 
+def _mission_paid(data, role, reward_id):
+    """A previously paid import may have only the shared mission receipt."""
+    if not reward_id.startswith("mission:") or "lightkeeper_progress" not in data:
+        return False
+    journal = data["lightkeeper_progress"]
+    if (not isinstance(journal, dict) or journal.get("format") != "lightkeeper-progress"
+            or type(journal.get("version")) is not int or journal["version"] != 1):
+        raise ValueError("Unsupported mission journal")
+    try:
+        receipts = journal["roles"][role]["receipts"]
+    except (KeyError, TypeError) as exc:
+        raise ValueError("Missing role receipts") from exc
+    if not isinstance(receipts, dict) or not isinstance(receipts.get("missions", {}), dict):
+        raise ValueError("Invalid mission receipts")
+    missions = receipts.get("missions", {})
+    key = reward_id.removeprefix("mission:")
+    if key not in missions:
+        return False
+    if missions[key] is not True:
+        raise ValueError("Invalid mission receipt")
+    return True
+
+
+def save_mission_with_xp(profile, role, definition, record, *, imported_claim=None):
+    """Optional progress.checkpoint adapter. The store owns validation and commit."""
+    from progress.checkpoint import save_checkpoint
+
+    def credit(draft):
+        # save_checkpoint calls this only for a new claim and has already
+        # reserved its journal entry. Check the older XP receipt as well.
+        avatar = draft.system("avatar")
+        team = draft.system("team")
+        key = avatar["roleid"]
+        current = {"avatars": {key: avatar}, "team_progress": {key: team}}
+        updated = award(current, key, "mission:" + definition.key, MISSION_XP)
+        if updated is not current:
+            avatar["pub_info"] = updated["avatars"][key]["pub_info"]
+            team.update(updated["team_progress"][key])
+        return True
+
+    return save_checkpoint(profile, role, definition, record, credit,
+                           imported_claim=imported_claim)
+
+
 def award(data, role, reward_id, amount):
     """Return a new save or the original object if this reward already paid."""
     if not isinstance(reward_id, str) or not reward_id.strip() or not positive(amount):
@@ -53,7 +97,7 @@ def award(data, role, reward_id, amount):
     teams = data.get("team_progress", {})
     team = teams.get(role, {})
     receipts = team.get("receipts", {})
-    if reward_id in receipts:
+    if reward_id in receipts or _mission_paid(data, role, reward_id):
         return data
     info = avatar.get("pub_info", {})
     level = info.get("teamLevel", 1)

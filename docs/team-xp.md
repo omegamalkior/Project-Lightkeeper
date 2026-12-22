@@ -101,3 +101,27 @@ An interrupted write leaves the previous snapshot intact before replacement.
 All writers using this version share a lock beside the save. A busy or stale
 writer must reload and recheck the reward before retrying. Older builds do
 not use that lock. Keep the save and its receipts together.
+
+## Shared mission saves
+
+When the optional [progress store](https://github.com/omegamalkior/Project-Lightkeeper/tree/92d65e2d1dc75fd4440c612945ee4053662e58bf/server/progress)
+is installed, use one writer for a checkpoint and its reward.
+
+```python
+changed = team_xp.save_mission_with_xp(store.profile, role, definition, record)
+```
+
+The store validates the checkpoint, reserves the mission claim and commits
+the XP in one transaction. The first award uses the configured costs. With
+costs of `[20, 40]`, a 27 XP reward reaches Team Level 2 with 7 XP left.
+An existing role keeps its saved rate. A failed credit leaves the previous
+checkpoint and balance intact. Do not also call a separate reward writer.
+
+For a validated legacy completion, set `imported_claim=True` only when the
+earlier payout is confirmed. Use `False` for a confirmed unpaid import.
+Defer unknown cases. Version 1 of the shared journal can record a paid
+mission without an XP receipt. Both direct XP awards and settlement honor
+that claim for its own role. An unsupported journal stops mission credit.
+
+This adapter is opt-in. The standalone branch has no shared store or
+in-game XP display. The tests use disposable profiles.
