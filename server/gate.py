@@ -21,6 +21,7 @@ the same prefix. Layers, as recorded from the real client (docs/port.md, M5 step
 import asyncio
 import base64
 import hashlib
+import math
 import os
 import random
 import struct
@@ -508,12 +509,24 @@ class GateSession:
                      # the playable character (ReliquaryData key); skills and jumps come from it
                      "Reliquary_nowReliquaryID": int(os.environ.get("DRGATE_RELIQUARY", "108"))}
             self.avatar_id = self.area_create(os.environ.get("DRGATE_AVATAR_CLASS", "PlayerAvatar"), props)
-            spaceno = int(os.environ.get("DRGATE_SPACENO", "100101"))
+            try:
+                spaceno = int(os.environ.get("DRGATE_SPACENO", "100101"))
+            except ValueError:
+                print("Skipping map entry: invalid DRGATE_SPACENO")
+                return
             if spaceno:
-                # Experimental: PlayerAvatar.TeleportIn(spaceno, spaceid, position, direction,
-                # pitchAngle, exData, checkSpace) loads a map on the client.
-                self.entity_call(os.environ.get("DRGATE_TELEPORT", "OnTeleportIn"), spaceno, base64.b64encode(object_id()).decode(), SPAWN, 0.0, 0.0, {},
-                                 eid=self.avatar_id)
+                self._enter_space(spaceno)
+
+    def _enter_space(self, spaceno):
+        try:
+            position = spawn_position(spaceno)
+        except ValueError as error:
+            print(f"Skipping map entry: {error}")
+            return False
+        self.entity_call(os.environ.get("DRGATE_TELEPORT", "OnTeleportIn"), spaceno,
+                         base64.b64encode(object_id()).decode(), position, 0.0, 0.0, {},
+                         eid=self.avatar_id)
+        return True
 
     # ---- server-side PlayerAvatar ----
     def cs_System__ClientPing(self, eid, ts, *rest):
@@ -706,9 +719,26 @@ def prop_item(v, top=True):
     return pb_field(3, prop_value(v))  # (top: unused for now)
 
 
-# Where the player appears with DRGATE_SPACENO (x, y, z; y is up). The default is a spot on the
-# ground of space 100101.
-SPAWN = [float(v) for v in os.environ.get("DRGATE_SPAWN", "-31,6,110").split(",")]
+def spawn_position(spaceno):
+    """Resolve x, y (up), z for one space. Never borrow another space's default."""
+    if type(spaceno) is not int or not 0 < spaceno <= 0x7fffffff:
+        raise ValueError("invalid space number")
+    key = f"DRGATE_SPAWN_{spaceno}"
+    # The legacy override applies only to the configured login destination.
+    if key not in os.environ and spaceno == int(os.environ.get("DRGATE_SPACENO", "100101")):
+        key = "DRGATE_SPAWN"
+    raw = os.environ.get(key)
+    if raw is None:
+        if spaceno == 100101:
+            return [-31.0, 6.0, 110.0]
+        raise ValueError(f"no default for space {spaceno}, set DRGATE_SPAWN_{spaceno}")
+    try:
+        coords = [float(v) for v in raw.split(",")]
+    except ValueError:
+        coords = []
+    if len(coords) != 3 or not all(math.isfinite(v) and abs(v) <= 3.4028234663852886e38 for v in coords):
+        raise ValueError(f"{key} must contain three finite float32 coordinates (x,y,z)")
+    return coords
 
 # UConst.AvatarLoginStep: M1 10, M2 20, M2Done 29 (opens the role screen), Done 30. The tutorial
 # steps are not emulated: characters start as Done.
