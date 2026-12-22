@@ -14,7 +14,7 @@ def exercise(folder, phase):
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
     import gate
     import walk
-    from haven_dialogue import Panel, WORD, SIZE
+    from haven_dialogue import ATTACHING, TEXT, Panel, WORD, SIZE
     base = gate.GateSession
     mission = walk.install(gate, os.environ["LIGHTKEEPER_HAVEN_TRIAL"])
     assert len(mission.conversations[2]) == 13 and all(mission.guide_lines)
@@ -48,7 +48,7 @@ def exercise(folder, phase):
         panel.tick()
 
     def caption():
-        return buf[8:].decode("utf-16-le").rstrip("\0")
+        return buf[TEXT:].decode("utf-16-le").rstrip("\0")
 
     def run_step(i):
         move(i)
@@ -85,6 +85,21 @@ def exercise(folder, phase):
         for _ in range(5):
             press()
         assert s.progress()["line"] == 6
+        # Client-only restart while the old character and an input are pending.
+        old_version = panel.version
+        old_caption = caption()
+        WORD.pack_into(buf, 4, old_version)
+        WORD.pack_into(buf, ATTACHING, 1)
+        panel.tick()
+        assert not caption() and panel.session is None
+        assert WORD.unpack_from(buf, ATTACHING)[0] == WORD.unpack_from(buf, 4)[0] == 0
+        press(old_version)
+        assert not caption() and s.progress()["line"] == 6
+        login("101")
+        move(2)
+        assert caption() == old_caption
+        press(old_version)
+        assert s.progress()["line"] == 6
         move(4)
         press()
         assert s.progress()["line"] == 6
@@ -116,7 +131,10 @@ def exercise(folder, phase):
         old = s.progress()
         press()
         assert s.progress() == old
+        # The next character may log in before the panel's first timer tick.
+        WORD.pack_into(buf, ATTACHING, 1)
         login("102")
+        assert panel.session is s and WORD.unpack_from(buf, ATTACHING)[0] == 0
         move(2)
         assert not s.progress() and mission.guide_lines[0] in caption()
     print("PASS", phase)

@@ -5,9 +5,11 @@ import mmap
 import struct
 
 # Same desktop session only. No game text is written to the shared save.
-# Two aligned 32-bit words (version, requested version), then UTF-16LE.
+# Three aligned 32-bit words (version, requested version, attaching), then UTF-16LE.
 SIZE = 8192
 WORD = struct.Struct("<I")
+ATTACHING = 8
+TEXT = 12
 
 
 def nearby(session, marker, step):
@@ -30,12 +32,12 @@ class Panel:
         if text == self.last:
             return
         encoded = text.encode("utf-16-le")
-        if len(encoded) > SIZE-10:
+        if len(encoded) > SIZE-TEXT-2:
             raise ValueError("Haven subtitle exceeds panel capacity")
         self.version = (self.version+2) & 0xffffffff or 2
         WORD.pack_into(self.buf, 0, self.version-1)
         WORD.pack_into(self.buf, 4, 0)
-        self.buf[8:] = encoded.ljust(SIZE-8, b"\0")
+        self.buf[TEXT:] = encoded.ljust(SIZE-TEXT, b"\0")
         WORD.pack_into(self.buf, 0, self.version)
         self.last = text
 
@@ -44,6 +46,8 @@ class Panel:
         self.failed = False
         self.last = None
         self.publish("")
+        # Acknowledge only after clearing the old caption and queued request.
+        WORD.pack_into(self.buf, ATTACHING, 0)
 
     def view(self):
         s, m = self.session, self.mission
@@ -77,6 +81,9 @@ class Panel:
         return f"[F8] {verb}{point.name}\n{m.steps[step]}", step
 
     def tick(self):
+        if WORD.unpack_from(self.buf, ATTACHING)[0]:
+            self.select(None)
+            return
         text, step = self.view()
         if self.failed and step is not None:
             text = "Save failed. Retry with F8.\n" + text
@@ -110,4 +117,4 @@ class Panel:
 
 
 def open_panel(mission, port):
-    return Panel(mission, mmap.mmap(-1, SIZE, tagname=fr"Local\LightkeeperHaven{port}"))
+    return Panel(mission, mmap.mmap(-1, SIZE, tagname=fr"Local\LightkeeperHavenV2_{port}"))

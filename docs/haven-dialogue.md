@@ -30,7 +30,10 @@ $env:LIGHTKEEPER_HAVEN_PANEL = '1'
 ```
 
 For a different server port, set LIGHTKEEPER_HAVEN_PORT in the loader
-terminal to match. Use fresh terminals without either flag for ordinary play.
+terminal to match. Rebuild the loader and restart the server together after
+updating. The new panel uses a versioned shared memory layout so an older
+loader cannot interpret the new attachment flag as subtitle text.
+Use fresh terminals without either flag for ordinary play.
 Trial progress is isolated in runtime/haven-trial/trial-avatars.json.
 Running the trial without the panel on the server enables its older
 automatic proximity progression.
@@ -42,8 +45,10 @@ automatic proximity progression.
    first Ikora step with F8 where prompted.
 2. Walk to Radegast. Verify that remaining still does not advance the text.
    Use F8 for each line. Walk away and return midway through the exchange.
-3. Close the loader and server after line six. Restart both in the same order,
-   select the same trial avatar and move near Radegast. Check the same line.
+3. Close only the loader after line six. Reopen it with the server still
+   running. Check that the title screen has no old subtitle and that the
+   same line returns after choosing the same avatar and approaching Radegast.
+   Then repeat with a full restart, starting the server first.
 4. Continue through line thirteen and explicitly finish. Check the changed
    greeting, finish both remaining objectives and return for the farewell.
    Restart again and verify completion persists on that avatar alone.
@@ -51,8 +56,12 @@ automatic proximity progression.
 Run `python -I -B server/tests/test_haven_dialogue.py` with the archive
 variable set to check the server logic with temporary saves and simulated
 position and panel messages across four processes. This checks the checkpoint
-sent to the client, stale requests, failed writes and avatar isolation.
+sent to the client, client reattachment with a queued request, failed
+writes and avatar isolation. The reattachment check simulates the loader
+flag in memory. It does not start the game.
 
-The Windows client reached a first frame and attached the panel but stopped at
-patch error 1028 before Haven in the local 1.4 trial. Native movement, F8 in
-the client, placement and the full in-game restart sequence remain unverified.
+The local 1.4 trial stopped at patch error 1028. With a matching 1.3 package
+and shader metadata, the client reached the title screen. A separate
+offline test opened an empty server picker and recorded error 10050 on Start.
+Native movement, F8 in the client, placement and in-game restart behavior
+remain unverified.

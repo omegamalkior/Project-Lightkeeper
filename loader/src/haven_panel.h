@@ -6,22 +6,22 @@
 
 #define HAVEN_TIMER 0x4856
 typedef struct {
-    LONG version, request;
-    WCHAR text[4092];
+    LONG version, request, attaching;
+    WCHAR text[4090];
 } HavenPage;
 _Static_assert(sizeof(HavenPage)==8192, "Haven mapping layout");
 static HavenPage *haven_page;
 static HWND haven_label;
 static HFONT haven_font;
 static LONG haven_version;
-static WCHAR haven_caption[4092];
+static WCHAR haven_caption[4090];
 
 static void haven_start(HWND h) {
     const char *setting = getenv("LIGHTKEEPER_HAVEN_PANEL");
     if (!setting || strcmp(setting, "1")) return;
     const char *port = getenv("LIGHTKEEPER_HAVEN_PORT");
     wchar_t name[64];
-    swprintf(name, 64, L"Local\\LightkeeperHaven%d", port ? atoi(port) : 47000);
+    swprintf(name, 64, L"Local\\LightkeeperHavenV2_%d", port ? atoi(port) : 47000);
     HANDLE map = OpenFileMappingW(FILE_MAP_WRITE, FALSE, name);
     if (!map) { LOGW("Haven panel: start the trial server first"); return; }
     haven_page = MapViewOfFile(map, FILE_MAP_WRITE, 0, 0, sizeof(HavenPage));
@@ -31,6 +31,11 @@ static void haven_start(HWND h) {
         L"STATIC", L"", WS_POPUP | WS_BORDER | SS_CENTER | SS_NOPREFIX,
         0, 0, 0, 0, h, NULL, GetModuleHandleW(NULL), NULL);
     if (!haven_label) { UnmapViewOfFile(haven_page); haven_page = NULL; return; }
+    // A server may have outlived the previous client. Wait for a blank page
+    // before accepting any caption or F8 request from this window.
+    haven_caption[0] = 0;
+    haven_version = 0;
+    InterlockedExchange(&haven_page->attaching, 1);
     haven_font = CreateFontW(-21,0,0,0,FW_MEDIUM,0,0,0,DEFAULT_CHARSET,0,0,0,0,L"Segoe UI");
     if (haven_font) SendMessageW(haven_label, WM_SETFONT, (WPARAM)haven_font, FALSE);
     SetTimer(h, HAVEN_TIMER, 100, NULL);
@@ -39,12 +44,13 @@ static void haven_start(HWND h) {
 
 static void haven_refresh(HWND h) {
     if (!haven_page) return;
+    if (InterlockedCompareExchange(&haven_page->attaching, 0, 0)) return;
     LONG seq = InterlockedCompareExchange(&haven_page->version, 0, 0);
     if (!seq || (seq & 1)) return;
     if (seq != haven_version) {
-        WCHAR text[4092];
+        WCHAR text[4090];
         memcpy(text, haven_page->text, sizeof text);
-        text[4091] = 0;
+        text[4089] = 0;
         if (InterlockedCompareExchange(&haven_page->version, 0, 0) != seq) return;
         haven_version = seq;
         wcscpy(haven_caption, text);
