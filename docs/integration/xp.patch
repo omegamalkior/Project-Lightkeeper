@@ -6,7 +6,7 @@
 +import sys
  import tempfile
 
-@@ -45,18 +46,10 @@
+@@ -85,18 +86,10 @@
 
 
 -def settle(data):
@@ -31,16 +31,16 @@
 +    return haven_state.settle(data, mission, award, MISSION_XP, roleid=roleid)
 
 
-@@ -101,9 +94,20 @@
+@@ -141,8 +134,22 @@
      parser.add_argument("save", type=Path)
      parser.add_argument("--settle", action="store_true", help="credit completed local missions once")
 +    parser.add_argument("--archive", type=Path, default=os.getenv("LIGHTKEEPER_HAVEN_TRIAL"),
 +                        help="local archive containing the Haven trial definition")
      args = parser.parse_args()
      snapshot = args.save.read_bytes()
-     data = json.loads(snapshot)
-     if args.settle:
--        updated = settle(data)
+     saved = json.loads(snapshot)
+-    data = settle(saved) if args.settle else saved
++    if args.settle:
 +        if not args.archive:
 +            parser.error("--settle needs --archive or LIGHTKEEPER_HAVEN_TRIAL")
 +        sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -50,9 +50,11 @@
 +            if exc.name != "mission":
 +                raise
 +            parser.error("Install the Haven mission adapter to use --settle")
-+        updated = settle(data, load_archive(args.archive))
-         if updated is not data:
-             commit(args.save, snapshot, updated)
++        data = settle(saved, load_archive(args.archive))
++    else:
++        data = saved
+     # Validate the complete report before persisting or reporting any payment.
+     lines = []
 --- a/server/tests/test_team_xp.py
 +++ b/server/tests/test_team_xp.py
 @@ -17,5 +17,5 @@
@@ -62,7 +64,7 @@
 +        for name in ("gate.py", "mpack.py", "team_xp.py", "haven_state.py"):
              shutil.copyfile(Path(__file__).resolve().parents[1] / name, self.root / name)
          self.enterContext(patch.dict(os.environ, DRGATE_DB=str(self.path), DRGATE_SPACENO="0",
-@@ -26,4 +26,8 @@
+@@ -27,4 +27,8 @@
              sys.modules.pop(name, None)
          import gate
 +        from types import SimpleNamespace as Obj
@@ -71,7 +73,7 @@
 +                        conversations=((), ()), target=10)
          self.gate = gate
          self.db = gate.DB
-@@ -49,13 +53,22 @@
+@@ -50,13 +54,22 @@
          self.assertEqual(db.avatars()["1"]["pub_info"]["teamLevel"], 7)
 
 +    def save_demo(self):
@@ -99,7 +101,7 @@
 +        self.save_demo()
          self.gate.DB = self.gate.GateDb(self.path)
          calls = {}
-@@ -79,8 +92,11 @@
+@@ -80,8 +93,11 @@
          cmd = [sys.executable, "-IB", str(self.root / "team_xp.py"), str(self.path)]
          self.assertIn(b"claims 0", subprocess.check_output(cmd))
 -        first = subprocess.check_output(cmd + ["--settle"])
@@ -114,7 +116,7 @@
 +        self.assertIn(b"--archive", run.stderr)
          self.assertEqual(snapshot, self.path.read_bytes())
 
-@@ -129,16 +145,16 @@
+@@ -130,16 +146,16 @@
 
      def test_failure_during_mission_save(self):
 -        self.db.data["local_missions"] = {"1": {"demo": {"step": 1}}}
@@ -185,9 +187,57 @@
 +                "local_missions": {"1": {"trial": completed}, "2": {"trial": {"step": 1, "position": [1, 2, 3]}}},
              }), encoding="utf-8")
 
+--- a/server/tests/test_team_xp_curve.py
++++ b/server/tests/test_team_xp_curve.py
+@@ -3,4 +3,5 @@
+ import os
+ from pathlib import Path
++import shutil
+ import subprocess
+ import sys
+@@ -25,4 +26,13 @@
+         import team_xp
+         self.api = team_xp
++        # Give the CLI a known trial without game files or a live profile.
++        for name in ("team_xp.py", "haven_state.py"):
++            shutil.copyfile(server / name, self.root / name)
++        (self.root / "mission.py").write_text(
++            "from types import SimpleNamespace as Obj\n"
++            "def load_archive(root):\n"
++            "    point = Obj(xyz=(1, 2, 3), radius=1)\n"
++            "    return Obj(key='q', steps=('start', 'end'), points=(point, point),\n"
++            "               conversations=((), ()), target=11, reward=12)\n", encoding="utf-8")
+         self.initial = {"avatars": {"1": {"level": 7}, "2": {"level": 3}}}
+
+@@ -58,7 +68,8 @@
+         save = self.root / "profile.json"
+         self.initial["local_missions"] = {
+-            "1": {"q": dict(step=2, target=11, unlocked=12, equipped=False)}}
++            "1": {"q": dict(step=2, target=11, unlocked=12, position=[1, 2, 3], equipped=False)}}
+         save.write_text(json.dumps(self.initial), encoding="utf-8")
+-        cmd = [sys.executable, "-IB", self.api.__file__, str(save), "--settle"]
++        cmd = [sys.executable, "-IB", str(self.root / "team_xp.py"), str(save),
++               "--settle", "--archive", str(self.root)]
+         first = subprocess.check_output(cmd, text=True)
+         self.assertIn("Role 1: Team Level 3, XP 2/5, claims 1", first)
+@@ -89,5 +100,5 @@
+         with patch.dict(os.environ, DRGATE_TEAM_XP_CURVE=""):
+             data = self.api.award(self.initial, "1", "first", 5)
+-        data["local_missions"] = {"1": {"q": dict(step=2, target=11, unlocked=12, equipped=True)}}
++        data["local_missions"] = {"1": {"q": dict(step=2, target=11, unlocked=12, position=[1, 2, 3], equipped=True)}}
+         save = self.root / "profile.json"
+         snapshot = json.dumps(data).encode()
+@@ -95,5 +106,6 @@
+         # Only the second, uninitialized role needs the invalid local file.
+         self.curve.write_text("[0]", encoding="utf-8")
+-        cmd = [sys.executable, "-IB", self.api.__file__, str(save), "--settle"]
++        cmd = [sys.executable, "-IB", str(self.root / "team_xp.py"), str(save),
++               "--settle", "--archive", str(self.root)]
+         result = subprocess.run(cmd, capture_output=True)
+         self.assertNotEqual(result.returncode, 0)
 --- a/docs/team-xp.md
 +++ b/docs/team-xp.md
-@@ -40,10 +40,11 @@
+@@ -66,10 +66,11 @@
  ## Earning XP
 
 -* A local mission producer stores `local_missions[role_id][mission_id]` in
@@ -205,7 +255,7 @@
 +  The receipt uses `mission:<mission_id>`.
  * Other trusted offline handlers can call
    `db.award_team_xp(role_id, "daily:example:day-1", 40)` after checking
-@@ -54,8 +55,7 @@
+@@ -80,8 +81,7 @@
    stay outside the client roster under `team_progress`.
 
 -This branch supplies the save logic, not a mission engine. A normal login
@@ -217,7 +267,7 @@
 +fields. The server does not refresh a native HUD or populate native quests.
 
  ## Check an offline profile
-@@ -63,9 +63,10 @@
+@@ -89,9 +89,10 @@
  Close any other writer first. The first command only reports levels, XP and
  claim counts. The second credits unclaimed completed missions in the specified
 -local test profile. Repeating it leaves an already settled file unchanged.

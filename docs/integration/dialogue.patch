@@ -40,24 +40,7 @@
 +            return haven_state.checkpoint(mission, record)
 
          def entity_call(self, name, *args, eid=None):
-@@ -186,8 +171,12 @@
-
-         def area_create(self, cls, props=None):
--            if cls == "PlayerAvatar" and self.role is not None:
--                record = self.progress()
--                if record.get("equipped") and record.get("unlocked") == mission.reward:
--                    props = dict(props, Reliquary_nowReliquaryID=mission.reward)
-+            if cls == "PlayerAvatar" and self.role is not None and props is not None:
-+                character = haven_state.login_character(
-+                    mission, self.progress(), props["Reliquary_nowReliquaryID"])
-+                props = dict(props, Reliquary_nowReliquaryID=character)
-+                # The equipment branch may have looked up the default slot
-+                # before this trial selected the unlocked character.
-+                if hasattr(gate.DB, "primary_weapon"):
-+                    self.primary_weapon = gate.DB.primary_weapon(self.role, character)
-             return super().area_create(cls, props)
-
-@@ -204,6 +193,14 @@
+@@ -208,6 +193,14 @@
              records = dict(all_records.get(self.role, {}))
              records[mission.key] = record
 +            self._save_checkpoint({**gate.DB.data, "local_missions": {**all_records, self.role: records}})
@@ -82,7 +65,7 @@
 +import haven_state
 
  # Same desktop session only. No game text is written to the shared save.
-@@ -63,4 +65,8 @@
+@@ -67,4 +69,8 @@
                  return f"{actor}: {m.guide_lines[kind]}\n{goal}", None
          if step == len(m.steps):
 +            if nearby(s, m.points[-1], step-1):
@@ -91,21 +74,21 @@
 +                        f"[F8] Switch next login character  |  Selected: {selected}"), step
              return (f"{m.points[2].name}  |  {m.title} complete" if at_guide else ""), None
          point = m.points[step]
-@@ -73,4 +79,6 @@
+@@ -77,4 +83,6 @@
              actor, text = lines[line-1]
              action = "Next" if line < len(lines) else "Finish"
 +            if line == len(lines) and step == len(m.steps)-1:
 +                action = f"Recruit {m.name}"
              return f"{actor}   {line}/{len(lines)}    [F8] {action}\n{text}", step
          verb = "Talk to " if step == 2 else "Continue at "
-@@ -78,4 +86,6 @@
-
-     def tick(self):
-+        if self.session is None:
+@@ -84,4 +92,6 @@
+         if WORD.unpack_from(self.buf, ATTACHING)[0]:
+             self.select(None)
 +            return
++        if self.session is None:
+             return
          text, step = self.view()
-         if self.failed and step is not None:
-@@ -88,9 +98,15 @@
+@@ -95,9 +105,15 @@
          if requested == self.version and text == self.last and step is not None:
              try:
 -                saved = self.session.interact(step, read_line=True)
@@ -162,7 +145,7 @@
 +        assert list(s.entry) == list(s.progress().get("position", default))
          panel.tick()
          assert not caption()
-@@ -111,4 +113,8 @@
+@@ -126,4 +128,8 @@
          run_step(4)
          assert s.progress()["unlocked"] == mission.reward
 +        if hasattr(gate, "team_xp"):
@@ -171,9 +154,11 @@
 +        assert "Switch next login" in caption()
      elif phase == "complete":
          move(2)
-@@ -117,4 +123,28 @@
+@@ -132,6 +138,28 @@
          press()
          assert s.progress() == old
+-        # The next character may log in before the panel's first timer tick.
+-        WORD.pack_into(buf, ATTACHING, 1)
 +        move(len(mission.steps)-1)
 +        assert "Switch next login" in caption()
 +        ticket = panel.version
@@ -199,11 +184,11 @@
 +                assert state["team_progress"]["101"]["receipts"] == {
 +                    "mission:" + mission.key: gate.team_xp.MISSION_XP}
          login("102")
-         move(2)
+         assert panel.session is s and WORD.unpack_from(buf, ATTACHING)[0] == 0
 --- a/docs/haven-dialogue.md
 +++ b/docs/haven-dialogue.md
-@@ -33,6 +33,11 @@
- terminal to match. Use fresh terminals without either flag for ordinary play.
+@@ -36,6 +36,11 @@
+ Use fresh terminals without either flag for ordinary play.
  Trial progress is isolated in runtime/haven-trial/trial-avatars.json.
 -Running the trial without the panel on the server enables its older
 -automatic proximity progression.
@@ -216,7 +201,7 @@
 +`LIGHTKEEPER_HAVEN_PANEL=0` on the server and no panel on the loader.
 
  ## Verification
-@@ -47,5 +52,7 @@
+@@ -52,5 +57,7 @@
  4. Continue through line thirteen and explicitly finish. Check the changed
     greeting, finish both remaining objectives and return for the farewell.
 -   Restart again and verify completion persists on that avatar alone.
