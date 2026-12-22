@@ -40,9 +40,10 @@ def _current(task_data, node):
             task["taskAcceptStatus"] != 2):
         raise Unresolved("The quest is not accepted")
     nodes = task.get("nodeMap")
-    if (not isinstance(nodes, Mapping) or
-            sum(isinstance(r, Mapping) and r.get("nodeID") == node
-                for r in nodes.values()) != 1):
+    if not isinstance(nodes, Mapping):
+        raise Unresolved("Missing journal node map")
+    matches = [r for r in nodes.values() if isinstance(r, Mapping) and r.get("nodeID") == node]
+    if len(matches) != 1 or matches[0].get("finished", False) is not False:
         raise Unresolved("Expected one active copy of the specified journal node")
     return task
 
@@ -77,8 +78,10 @@ class Objective:
     avatar: str
     revision: int
     node: str
-    placement: str
+    placement: str | None
     dialogue: str
+    can_skip: bool = True
+    lines: tuple[int, ...] = ()
 
     @classmethod
     def from_journal(cls, avatar, revision, task_data, node, bindings):
@@ -87,10 +90,19 @@ class Objective:
         pair = bindings.get(node) if isinstance(bindings, Mapping) else None
         if not isinstance(pair, (tuple, list)) or len(pair) != 2:
             raise Unresolved("No verified dialogue binding for this node")
+        _text(*pair)
         return cls(avatar, revision, node, pair[0], pair[1])
 
     def __post_init__(self):
-        _text(self.avatar, self.node, self.placement, self.dialogue)
+        _text(self.avatar, self.node, self.dialogue)
+        if self.placement is not None:
+            _text(self.placement)
+        elif not self.lines:
+            raise Unresolved("Scripted playback requires a verified dialogue path")
+        if (type(self.can_skip) is not bool or type(self.lines) is not tuple or
+                any(type(i) is not int or i <= 0 for i in self.lines) or
+                len(self.lines) != len(set(self.lines))):
+            raise Unresolved("Invalid playback policy")
         if type(self.revision) is not int or self.revision < 0:
             raise Unresolved("Missing journal revision")
 
@@ -98,7 +110,7 @@ class Objective:
 @dataclass(frozen=True)
 class FinishedTalk:
     objective: Objective
-    npc: str
+    npc: str | None
     skipped: bool
     last_line: int | None
 
@@ -128,6 +140,8 @@ class Conversation:
         params = node.get("Param")
         if not isinstance(params, Mapping):
             raise Unresolved("Missing parameters for this talk node")
+        if params.get("skipNpc", False) is not False:
+            raise Unresolved("A scripted dialogue cannot be selected on an NPC")
         target = params.get("npc")
         if not isinstance(target, Mapping) or target.get("name") != scene:
             raise Unresolved("Wrong scene for this interaction")
@@ -145,7 +159,8 @@ class Conversation:
         return cls(objective, npc, key)
 
     def __init__(self, objective, npc, placement):
-        _text(npc, placement)
+        if npc is not None or placement is not None:
+            _text(npc, placement)
         if (not isinstance(objective, Objective) or npc == objective.avatar or
                 placement != objective.placement):
             raise Unresolved("Wrong NPC placement for this objective")
@@ -161,8 +176,26 @@ class Conversation:
         if sender != expected or self._state != state:
             raise Unresolved("Wrong actor or interaction phase")
 
+    @classmethod
+    def scripted(cls, objective):
+        """Create a player-only conversation for a trusted skipNpc node."""
+        if not isinstance(objective, Objective) or objective.placement is not None:
+            raise Unresolved("A placed NPC requires a native interaction")
+        return cls(objective, None, None)
+
+    def begin(self, current):
+        """Called by the journal on activation, never by a player choice."""
+        if self._npc is not None:
+            raise Unresolved("A placed NPC cannot start automatically")
+        self._check(current, None, None, "ready")
+        self._state = "playing"
+        return {"id": current.dialogue, "fromType": 2, "taskID": TASK,
+                "taskNodeID": current.node, "actorEntities": []}
+
     def choices(self, current, sender):
         """An NPC requested choices. A second request may refresh the same offer."""
+        if self._npc is None:
+            raise Unresolved("A scripted talk offers no NPC choice")
         if self._state == "ready":
             self._check(current, sender, self._npc, "ready")
             self._state = "offered"
@@ -184,7 +217,8 @@ class Conversation:
 
     def record(self, current, sender, dialogue, line):
         self._check(current, sender, self._objective.avatar, "playing")
-        if dialogue != current.dialogue or type(line) is not int:
+        if (dialogue != current.dialogue or type(line) is not int or
+                (current.lines and line not in current.lines)):
             raise Unresolved("Wrong dialogue or line")
         self._last_line = line
 
@@ -197,6 +231,8 @@ class Conversation:
         self._check(current, sender, self._objective.avatar, "playing")
         if dialogue != current.dialogue or type(skipped) is not bool:
             raise Unresolved("Wrong dialogue or skip state")
+        if skipped and not current.can_skip:
+            raise Unresolved("Skipping is disabled for this dialogue")
         event = FinishedTalk(current, self._npc, skipped, self._last_line)
         self._state = "committing"
         try:

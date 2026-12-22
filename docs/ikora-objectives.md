@@ -1,84 +1,85 @@
 # Ikora quest integration boundary
 
-This branch provides read-only quest and reward joins plus a per-interaction
-conversation handler. It has no overlay, new input shortcut, database, entity
-registration or startup hook. Installing these files alone will leave the game
-unchanged. An offline client must still demonstrate a native conversation and
-a saved award.
+This branch resolves objectives, native dialogue inputs and reward candidates
+from owner-supplied data. It does not register entities, run a server, write a
+journal or alter startup. Installing it alone leaves gameplay unchanged.
 
-## Findings
+## Evidence
 
-Checked on 22 December 2026 using a local x86-64 1.3.61482375 installation
-and its December 15 content. Recheck the data on other builds. Keep client
-content and generated tables outside this repository.
+Checked 22 December 2026 against the local 1.3.61482375 title-screen tables
+and a separately archived quest flow. The task table matches across the two
+inputs. Embedded prerequisites differ for some later quests. Recheck those
+on the target build. Keep game files and generated tables outside the repo.
 
-* The chapter target points to task 10157. The predecessor is the completed
-  task 10156. Later tasks distinguish full completion from reaching a specific
-  index. In particular, the character chain checks index 6. A count of visible
-  objective labels cannot establish completion. The client reads `notRun` in
-  its guide display check. It cannot establish quest availability. Keep
-  release, admission, tracking and completion as separate decisions.
-* The quest layout contains three NPC placements. Two share a prefab. Use the
-  exact placement key from the active objective and the current world entity.
-  Choosing the nearest copy can play the wrong conversation.
-* The stage table links step 1 to a base of 500 Team XP and 10 Lumia Leaves.
-  A similarly named source gives different amounts. The preview helper can
-  walk forward through the graph, so a preview alone cannot authorize payment.
-* A separate mission bundle contains the formal role item. It has its own
-  claim control and other conditional items. No direct link to this bundle
-  appeared in the inspected stage rows. Do not infer it from the story amount,
-  the last conversation, a trial character or the selected loadout.
+* Task 10157 requires the completed predecessor 10156. Guide visibility,
+  release, admission and progress are independent checks. In particular,
+  the client reads `notRun` in its guide display logic.
+* The directed path places a scripted join **before** handbook preparation.
+  Following numeric index order would exchange those two steps. The character
+  chain can check the join index while the quest is still active.
+* The arrival objective refers to an entity. The regular scene and quest
+  scene have distinct placements for the same speaker. The client can use
+  live or radar coordinates. The static point stored beside this target lies
+  outside the configured radius of the exported entity.
+* Two actors share a prefab. A character name, guide position or nearest
+  actor cannot identify the correct interaction. The two manual choices sit
+  between scripted exchanges. The dialogue catalog maps a resource reference
+  to a playback name. Two unreachable line IDs also occur in the following
+  script. Check reachability within the current script.
+* The stage preview and the formal role bundle use separate claim controls.
+  A nonformal cinematic also references the role source. Checking only the
+  source or the quest ID can allow duplicate awards. Equipment depends on
+  reward level and subsequent seasonal adjustments.
 
-## Connections for the journal and world owners
+## Integrating with the journal and world
 
-1. Check the predecessor with `has_predecessor`. Apply the remaining admission
-   rules independently. After acceptance, wait for a verified active node.
-   An empty node map is an expected reason to withhold interaction.
-2. Resolve a binding from the matching build's task flow and available dialogue
-   resources. Call `Objective.from_journal` with the accepted task map, actual node
-   ID, avatar entity ID, journal revision and trusted bindings. Reconstruct
-   this snapshot for each event. Invalidate it on any transition. No title
-   matching, timeouts or preset node order are used here.
-3. For an eligible, in-range actor, call `Conversation.from_world` with the
-   objective, live NPC ID, scene name, actor, task flow nodes and NPC export.
-   It checks the talk target's scene and list of allowed placement keys, then
-   verifies the actor's prefab against the exported placement. The guide
-   target alone cannot identify the speaker. Supply a fresh trusted snapshot
-   on every event and discard the interaction if its actor leaves. The NPC
-   requests choices and selects a dialogue. Its player records an optional
-   line and reports the end, including whether the player skipped it. The
-   returned choice arguments and playback data follow the client's interaction
-   and dialogue readers. Client-side delivery still needs integration by the
-   entity owner. Discard this object on failed delivery, cancellation or reconnect.
-4. Use `finish` with a synchronous journal callback. Verify the expected transition
-   and revision, including skip policy. Commit once per avatar and revision
-   before returning true. The in-memory handler guards against duplicate events
-   on this interaction. Durable replay protection belongs to the journal.
-5. At an independently proven award transition, `story_grant` matches the live
-   node's own index, task stage, detail rows and single-claim control. Keep
-   the control receipt and item changes in the same transaction as progress.
-   Check replacements, eligibility, inventory capacity and prior claims before
-   committing. The result describes base amounts only.
-6. Call `role_grant` only after separately proving the bundle trigger. Resolve
-   the remaining items before committing anything. Preserve the prior roster
-   and equipment. Confirm formal ownership through the ordinary roster both
-   immediately and after a clean restart. Existing ownership needs the game's
-   duplicate policy.
+1. Use `has_predecessor` for the story link and apply the remaining admission
+   rules separately. `route(flow)` walks the directed edges and verifies each
+   inbound link. `active_step(flow, task_data)` requires the accepted task,
+   one current node, explicit finished flags and a complete list of earlier
+   indices. Reject partial or ambiguous snapshots. Branching quests require
+   another policy.
+2. For arrival, pass `arrival_target` the current position map keyed by scene
+   and placement. The map must include world updates. Never substitute the
+   static position field on an entity target. The world owner still needs
+   to verify space, trigger state and player presence before advancing.
+3. Rebuild `talk_objective` from the current journal revision, task flow,
+   dialogue catalog and local script mappings for each event. For a placed
+   NPC, use `Conversation.from_world` with a verified in-range actor, scene,
+   flow nodes and NPC export. Send the result of `choices` to the player and
+   use `select` on the same NPC. For a scripted exchange, only the journal can
+   initiate `Conversation.scripted(objective).begin(objective)`. Retain the
+   conversation object for callbacks. Cancel on failed delivery, actor exit,
+   disconnect or objective change.
+4. Player callbacks may `record` a reachable line and `finish` the dialogue.
+   The synchronous commit callback must recheck the avatar, revision, active
+   node, skip policy and event evidence. A failed write is retryable. A
+   successful write must prevent replay across reconnects.
+5. Use `stage_preview` only to identify the current stage. At the independently
+   verified join event use `join_bundle` to resolve a formal role, supplies
+   and one level-dependent weapon. Both helpers take the avatar's existing
+   claim controls. The inventory owner must validate the full bundle,
+   replacements, seasonal level, capacity and existing ownership. Commit
+   the roster, items, receipt and progress together. The receipt has to
+   survive a reconnect. Existing ownership needs a separate conversion rule.
+6. Use `preparation` for the remaining handbook targets and chapter claim.
+   The client's hint and a jump link to a quest cannot establish completion.
+   Verify chapter credit, the actual finish event and the next quest. Restart
+   both before and after the final objective and confirm no second payout.
 
 ## Checks
 
-Run from the checkout root with Python 3.12 or newer.
+Run these from the checkout root with Python 3.12 or newer.
 
 ```text
 python -I -B -m unittest discover -s server/tests -p test_mission_route.py
-python -I -B -m unittest discover -s server/tests -p test_ikora_world.py
+python -I -B -m unittest discover -s server/tests -p "test_ikora_*.py"
 ```
 
-The tests use synthetic data. They cover acceptance without a node, overlapping
-speakers, stale objectives, skip handling, failed commits, replay and unrelated
-or conditional grants. The client evidence comes from the task and NPC tables,
-task flow manager, native choice and playback consumers, reward configuration
-and formal role membership check. The specific quest's loaded flow, dialogue
-bindings, unlock transition, save transaction and native restart remain open.
+The tests use synthetic fixtures. A local check paired the actual first
+objective with an in-memory admission fixture. Later journal states were
+simulated. The metadata resolved both speakers, all four dialogue paths and
+one equipment band per supported reward level. Neither check demonstrates
+client playback, a durable transaction or a completed native quest.
 
 -AA
