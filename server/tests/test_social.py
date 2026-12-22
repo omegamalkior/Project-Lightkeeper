@@ -25,6 +25,24 @@ class SocialTests(unittest.TestCase):
             with self.subTest(command=command), self.assertRaises(ValueError):
                 self.do(command)
 
+    def test_view_is_bound_to_role_even_with_identical_empty_state(self):
+        view = ("1", self.do("1 show"))
+        self.assertEqual(view[1], self.do("2 show"))
+        with self.assertRaisesRegex(ValueError, "Social state changed"):
+            social.perform(self.db, "2", "create", "Example", expected_view=view)
+        self.assertIsNone(self.do("2 show")["clan"])
+        social.perform(self.db, "1", "create", "Example", expected_view=view)
+        self.assertEqual(self.do("1 show")["clan"]["rank"], "owner")
+
+    def test_stale_confirmation_is_rejected_before_mutation(self):
+        view = ("1", self.do("1 create Example"))
+        self.do("1 disband")
+        new = self.do("1 create Example")
+        self.assertNotEqual(view[1]["clan"]["id"], new["clan"]["id"])
+        with self.assertRaisesRegex(ValueError, "Social state changed"):
+            social.perform(self.db, "1", "disband", expected_view=view)
+        self.assertEqual(self.do("1 show"), new)
+
     def cli(self, *args):
         output = subprocess.check_output(
             [sys.executable, "-I", "-B", str(SERVER / "social.py"), "--db", str(self.db), *args],

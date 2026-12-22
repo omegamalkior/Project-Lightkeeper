@@ -4,13 +4,17 @@
 
 Install Python 3 with Tk and put its pythonw.exe on PATH. In PowerShell
 set `$env:LIGHTKEEPER_ROLE = '101'` before using the normal loader/run.ps1
-launch. F7 opens Social above the loader window. Escape, F7 or Close
-dismisses the panel. F8 stays available for the PC controls mouse toggle.
+launch. F7 opens Social above the loader window. Use Escape or Close to
+dismiss it. Repeating the opening key cannot close it. F8 stays available
+for the PC controls mouse toggle.
 To disable, remove the variable before the next launch.
 Use windowed mode. Exclusive fullscreen and controller navigation are untested.
 
-The operator chooses a local role ID. The panel does not detect or authenticate
-the game character. Use invented IDs for testing. Both profiles must use
+The operator chooses a local role ID. Use the stable avatar ID, independent
+of the selected character or loadout. The panel reads that value at launch
+and does not detect or authenticate the game character. To change roles,
+close the panel and launch the loader with the new ID. Use invented IDs for
+testing. Both profiles must use
 the same checkout and runtime/social.sqlite3. Keep the database private.
 With the local tool below, specify this same database to use the same world.
 
@@ -19,7 +23,9 @@ With the local tool below, specify this same database to use the same world.
 2. As 101, create a clan, select 202 in Friends and invite them. As 202,
    join from Requests. Select a member under Clan to see permitted actions.
 3. As owner, promote a deputy or transfer ownership. Click destructive
-   actions twice to confirm. Closing the panel does not clear state.
+   actions twice to confirm. Leaving the panel cancels confirmation. On
+   focus return it checks the latest state. A failed refresh removes stale
+   controls until Refresh succeeds. Closing the panel does not clear state.
 
 The overlay is an original Windows tool. It shares the loader window's
 ownership and uses the local store directly. It does not modify character
@@ -28,6 +34,29 @@ Windows session with LIGHTKEEPER_PANEL_TEST set to 1. To check integration,
 verify that F7 opens just one panel when held, F8 still reaches PC controls
 and both keys pass through with the role unset. Live gameplay presentation
 remains unverified.
+
+### Reopen and focus regression
+
+On an isolated Windows desktop with Tk, run the following from the
+repository root in a disposable shell.
+
+```powershell
+$env:LIGHTKEEPER_PANEL_TEST = '1'
+python -I -B -m unittest discover -s server/tests -p 'test_social*.py' -v
+```
+
+Verify that no tests were skipped. The tests reopen both roles before
+and after transfer, reject the wrong actor even with identical empty
+lists, and exercise a stale Disband confirmation after a same-name clan
+is recreated. Panel writes check the displayed role and state inside the
+write transaction. If the view changed, review the fresh list and retry.
+This guard adds no saved fields. Existing command-line callers can still
+perform an action directly without a displayed view.
+
+The unit tests use withdrawn widgets. Test native focus separately with
+an isolated owner window. Close Social while active and check that focus
+returns to the owner. Activate another test window before closing Social
+and check that it keeps focus. Do not bring a minimized owner forward.
 
 ## Local social tool
 

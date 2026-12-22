@@ -161,7 +161,8 @@ CLAN = "create invite revoke join reject promote demote kick transfer leave disb
 NO_ARG = ("show", "leave", "disband")
 
 
-def perform(path, actor, action, arg=None):
+def perform(path, actor, action, arg=None, *, expected_view=None):
+    """When a panel supplies (role, snapshot), validate it inside the same write transaction."""
     role(actor)
     require(action in FRIEND + CLAN + ["show"], "unknown action")
     if action in NO_ARG:
@@ -175,6 +176,9 @@ def perform(path, actor, action, arg=None):
         db.executescript(SCHEMA)
         with db:
             db.execute("BEGIN" if action == "show" else "BEGIN IMMEDIATE")
+            if expected_view is not None:
+                require(expected_view == (actor, snapshot(db, actor)),
+                        "Social state changed. Review the updated list and try again.")
             if action in FRIEND:
                 friendship(db, actor, action, arg)
             elif action in CLAN:

@@ -1,6 +1,7 @@
 """Withdrawn Tk widgets in a noninteractive Windows session. No desktop input."""
 import os
 from pathlib import Path
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -43,9 +44,92 @@ class PanelTests(unittest.TestCase):
         panel.listbox.selection_set(index)
         panel.select()
 
+    def reopen(self, actor):
+        """Fresh local role, same disposable store. No game profile lookup."""
+        import tkinter as tk
+        from social_panel import Panel
+        win = tk.Toplevel(self.root)
+        win.withdraw()
+        panel = Panel(win, self.a.path, actor)
+        self.click(panel, "Clan")
+        return panel
+
+    def seed(self):
+        from social import perform
+        a, b = "1010000001", "2020000002"
+        clan = perform(self.a.path, a, "create", "Same title")["clan"]
+        perform(self.a.path, a, "invite", b)
+        perform(self.a.path, b, "join", str(clan["id"]))
+        return a, b
+
+    def test_reopen_distinct_roles(self):
+        from social import perform
+        a, b = self.seed()
+        for actor, other, can_edit in [(a, b, True), (b, a, False),
+                                       (b, a, True), (a, b, False)]:
+            panel = self.reopen(actor)
+            self.select(panel, other)
+            self.assertEqual(bool(panel.actions.winfo_children()), can_edit)
+            self.assertIsNone(panel.pending)
+            panel.root.destroy()
+            if actor == b and not can_edit:
+                with self.assertRaises(ValueError):
+                    perform(self.a.path, b, "kick", a)
+                perform(self.a.path, a, "transfer", b)
+
+    def test_focus_return_refreshes_owner_and_member(self):
+        from social import perform
+        a, b = self.seed()
+        owner, member = self.reopen(a), self.reopen(b)
+        self.select(owner, b)
+        self.click(owner, "Remove")
+        self.assertIsNotNone(owner.pending)
+        for panel in (owner, member):
+            panel.root.event_generate("<FocusOut>")
+        perform(self.a.path, a, "transfer", b)
+        for panel in (owner, member):
+            panel.root.event_generate("<FocusIn>")
+        self.root.update_idletasks()
+        self.assertIsNone(owner.pending)
+        self.select(owner, b)
+        self.assertFalse(owner.actions.winfo_children())
+        self.select(member, a)
+        self.assertTrue(member.actions.winfo_children())
+
+    def test_stale_disband_cannot_affect_replacement_clan(self):
+        from social import perform
+        a, _ = self.seed()
+        panel = self.reopen(a)
+        self.click(panel, "Disband")
+        perform(panel.path, a, "disband")
+        replacement = perform(panel.path, a, "create", "Same title")["clan"]
+        self.click(panel, "Disband")
+        self.assertEqual(perform(panel.path, a, "show")["clan"], replacement)
+
+    def test_refresh_error_clears_privileged_actions(self):
+        import sqlite3
+        from unittest.mock import patch
+        a, b = self.seed()
+        panel = self.reopen(a)
+        self.select(panel, b)
+        self.click(panel, "Remove")
+        with patch("social_panel.perform", side_effect=sqlite3.OperationalError("busy")):
+            self.click(panel, "Refresh")
+        self.assertFalse(panel.rows)
+        self.assertIsNone(panel.pending)
+        self.assertFalse(panel.body.winfo_children())
+        self.click(panel, "Refresh")
+        self.assertTrue(panel.rows)
+
+    def test_opening_key_repeat_cannot_close_panel(self):
+        # Like the loader, use a fresh Tk interpreter. Windows Tk can drop
+        # synthetic keys after an earlier root has been destroyed.
+        subprocess.run([sys.executable, "-I", "-B", __file__, "--repeat-probe"],
+                       creationflags=subprocess.CREATE_NO_WINDOW, check=True, timeout=30)
+
     def test_widgets(self):
         a, b = self.panels
-        self.assertTrue(a.root.bind("<F7>"))
+        self.assertTrue(a.root.bind("<Escape>"))
         self.assertFalse(a.root.bind("<F8>"))
         a.entry.insert(0, "202")
         self.click(a, "Add friend")
@@ -107,3 +191,28 @@ class PanelTests(unittest.TestCase):
         self.assertFalse(self.a.root.winfo_ismapped())
         with self.assertRaises(RuntimeError):
             attach(self.b.root, parent, 0xFFFFFFFF)
+
+
+if __name__ == "__main__" and sys.argv[1:] == ["--repeat-probe"]:
+    import tkinter as tk
+    from social_panel import Panel
+
+    with tempfile.TemporaryDirectory() as tmp:
+        root = tk.Tk()
+        root.withdraw()
+        win = tk.Toplevel(root)
+        win.withdraw()
+        Panel(win, Path(tmp) / "qa.sqlite3", "1010000001")
+        root.update()
+        received = []
+        win.bind("<KeyPress>", lambda event: received.append(event.keysym))
+        win.event_generate("<FocusIn>")
+        root.update()
+        win.event_generate("<KeyPress-F7>")
+        if not win.winfo_exists() or received != ["F7"]:
+            raise AssertionError("F7 closed the panel or was not delivered")
+        win.event_generate("<KeyRelease-F7>")
+        win.event_generate("<KeyPress-Escape>")
+        if win.winfo_exists():
+            raise AssertionError("Escape did not close the panel")
+        root.destroy()

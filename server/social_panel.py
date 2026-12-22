@@ -24,18 +24,22 @@ def button(parent, text, handler, active=False):
 
 
 class Panel:
-    def __init__(self, root, path, actor):
+    def __init__(self, root, path, actor, on_close=None):
         self.root, self.path, self.actor = root, path, role(actor)
         self.page, self.pending = "Friends", None
         root.title("Lightkeeper  /  Social")
         root.configure(bg=INK, padx=18, pady=14)
         root.minsize(520, 440)
-        root.bind("<Escape>", lambda _: root.destroy())
-        root.bind("<F7>", lambda _: root.destroy())
+        self.view = None
+        close = on_close or root.destroy
+        root.protocol("WM_DELETE_WINDOW", close)
+        root.bind("<Escape>", lambda _: close())
+        root.bind("<FocusOut>", self.blur)
+        root.bind("<FocusIn>", self.refocus)
         bar = tk.Frame(root, bg=INK)
         bar.pack(fill="x")
         label(bar, "Social", 19).pack(side="left")
-        button(bar, "Close", root.destroy).pack(side="right")
+        button(bar, "Close", close).pack(side="right")
         label(bar, "Local role  " + actor, 10, MINT).pack(side="right", padx=10)
         self.tabs = tk.Frame(root, bg=INK)
         self.tabs.pack(fill="x", pady=10)
@@ -45,14 +49,31 @@ class Panel:
         self.status.pack(fill="x", pady=(8, 0))
         self.refresh()
 
-    def refresh(self, page=None):
+    def blur(self, event):
+        if event.widget is self.root and self.pending:
+            self.pending = None
+            self.status.configure(text="Confirmation cancelled.", fg=DIM)
+
+    def refocus(self, event):
+        if event.widget is self.root:
+            self.refresh(only_changes=True)
+
+    def refresh(self, page=None, *, only_changes=False):
+        self.pending = None
         try:
             state = perform(self.path, self.actor, "show")
         except (sqlite3.Error, ValueError) as exc:
+            self.view, self.rows = None, []
+            for frame in (self.tabs, self.body):
+                for child in frame.winfo_children():
+                    child.destroy()
+            button(self.tabs, "Refresh", self.refresh).pack(side="right")
             self.status.configure(text=str(exc), fg="#ffac95")
             return
+        if only_changes and self.view == (self.actor, state):
+            return
+        self.view = (self.actor, state)
         self.page = page or self.page
-        self.pending = None
         for frame in (self.tabs, self.body):
             for child in frame.winfo_children():
                 child.destroy()
@@ -149,6 +170,8 @@ class Panel:
                     side="left", padx=(0, 5))
 
     def act(self, action, arg=None):
+        if self.view is None:
+            return
         if action in ("kick", "transfer", "leave", "disband", "block", "remove"):
             if self.pending != (action, arg):
                 self.pending = (action, arg)
@@ -156,13 +179,14 @@ class Panel:
                 return
         self.pending = None
         try:
-            perform(self.path, self.actor, action, arg)
+            perform(self.path, self.actor, action, arg, expected_view=self.view)
         except (ValueError, sqlite3.Error) as exc:
             self.refresh()
             self.status.configure(text=str(exc), fg="#ffac95")
             return
         self.refresh("Clan" if action == "join" else None)
-        self.status.configure(text="Saved locally", fg=MINT)
+        if self.view is not None:
+            self.status.configure(text="Saved locally", fg=MINT)
 
 
 def attach(root, hwnd, pid):
@@ -179,6 +203,9 @@ def attach(root, hwnd, pid):
         raise RuntimeError("Loader window closed")
     root.update_idletasks()
     user.GetParent.restype = wt.HWND
+    user.GetForegroundWindow.restype = wt.HWND
+    user.GetActiveWindow.restype = wt.HWND
+    user.GetWindow.restype = wt.HWND
     frame = wt.HWND(user.GetParent(wt.HWND(root.winfo_id())))
     ctypes.set_last_error(0)
     user.SetWindowLongPtrW.restype = ctypes.c_ssize_t
@@ -199,13 +226,23 @@ def attach(root, hwnd, pid):
             root.destroy()
     check()
 
+    def close():
+        # Only hand focus back when this panel still owns it. Never raise a
+        # minimized loader or take focus back from an unrelated window.
+        if (alive() and user.GetWindow(frame, 4) == hwnd and not user.IsIconic(owner)
+                and user.GetActiveWindow() == frame.value
+                and user.GetForegroundWindow() in (None, frame.value)):
+            user.SetActiveWindow(owner)
+        root.destroy()
+    return close
+
 
 if __name__ == "__main__":
     window = tk.Tk()
     window.withdraw()
     runtime = Path(__file__).resolve().parents[1] / "runtime"
     runtime.mkdir(exist_ok=True)
-    Panel(window, runtime / "social.sqlite3", os.environ["LIGHTKEEPER_ROLE"])
-    attach(window, int(sys.argv[1]), int(sys.argv[2]))
+    close = attach(window, int(sys.argv[1]), int(sys.argv[2]))
+    Panel(window, runtime / "social.sqlite3", os.environ["LIGHTKEEPER_ROLE"], close)
     window.deiconify()
     window.mainloop()
