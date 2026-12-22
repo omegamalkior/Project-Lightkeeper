@@ -22,7 +22,8 @@ class TeamXPRestartTest(unittest.TestCase):
             }), encoding="utf-8")
 
             def relaunch(*args, reward, rate):
-                env = dict(os.environ, DRGATE_MISSION_XP=str(reward), DRGATE_TEAM_XP_PER_LEVEL=str(rate))
+                env = dict(os.environ, DRGATE_TEAM_XP_CURVE="", DRGATE_MISSION_XP=str(reward),
+                           DRGATE_TEAM_XP_PER_LEVEL=str(rate))
                 return subprocess.check_output([*cmd, *args], env=env, text=True)
 
             report = relaunch("--settle", reward=137, rate=100)

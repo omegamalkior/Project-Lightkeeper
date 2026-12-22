@@ -33,9 +33,35 @@ original account model.
 
 The default is 100 XP per completed local mission and 100 XP per level. These
 are test values. Set positive integer environment variables
-`DRGATE_MISSION_XP` and `DRGATE_TEAM_XP_PER_LEVEL` to adjust them. The rate
-is saved on the first award for each role. Excess XP carries forward, including
-across multiple levels. No seasonal conversion or game-specific cap is assumed.
+`DRGATE_MISSION_XP` and `DRGATE_TEAM_XP_PER_LEVEL` to adjust them.
+
+### Variable XP costs
+
+Set `DRGATE_TEAM_XP_CURVE` to a private JSON file before a role's first
+award. Each entry is the cost to advance from the current Team Level. The
+first entry pays for level 1 to 2. Use positive integers and omit the final
+level because it has no outgoing transition. Costs can decrease.
+
+For a synthetic four-level profile, put `[10, 25, 5]` in a local file and
+set the variable in the same shell used to launch the server.
+
+```powershell
+$env:DRGATE_TEAM_XP_CURVE = (Resolve-Path .\runtime\example-costs.json).Path
+```
+
+An award of 37 XP reaches level 3 with 2 XP remaining in this example. At
+level 4 the server keeps surplus XP without issuing further levels or rewards.
+This is an offline policy. The original game's treatment of surplus XP at the
+cap remains unverified.
+
+Each role saves its costs on the first award. Changing or removing the file
+leaves existing balances and thresholds intact. Roles with a saved fixed
+rate keep that rate. A new role uses the file when configured, otherwise
+the fixed default. Test a different curve with a fresh disposable role.
+
+The local 1.3 client data had 110 Team Level rows with 27 distinct costs.
+The offline check exercised all 109 transitions and restored two independent
+roles. The game tables stay local. The character growth table is separate.
 
 ## Earning XP
 

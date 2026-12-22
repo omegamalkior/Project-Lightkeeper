@@ -18,6 +18,33 @@ def positive(value):
     return type(value) is int and value > 0
 
 
+def _costs(team):
+    """Use a role's saved rules before considering the local configuration."""
+    if "xp_costs" in team:
+        costs = team["xp_costs"]
+    else:
+        source = os.environ.get("DRGATE_TEAM_XP_CURVE")
+        if "xp_per_level" in team or not source:
+            return None
+        costs = json.loads(Path(source).read_text(encoding="utf-8-sig"))
+    if not isinstance(costs, list) or not costs or not all(map(positive, costs)):
+        raise ValueError("Expected one positive integer XP cost per level transition")
+    return costs
+
+
+def _rate(team, level, costs):
+    if not positive(level):
+        raise ValueError("Invalid Team Level")
+    if costs is None:
+        rate = team.get("xp_per_level", XP_PER_LEVEL)
+        if not positive(rate):
+            raise ValueError("Invalid saved XP rate")
+        return rate
+    if level > len(costs) + 1:
+        raise ValueError("Team Level exceeds the supplied XP curve")
+    return costs[level - 1] if level <= len(costs) else None
+
+
 def award(data, role, reward_id, amount):
     """Return a new save or the original object if this reward already paid."""
     if not isinstance(reward_id, str) or not reward_id.strip() or not positive(amount):
@@ -30,16 +57,29 @@ def award(data, role, reward_id, amount):
         return data
     info = avatar.get("pub_info", {})
     level = info.get("teamLevel", 1)
-    rate = team.get("xp_per_level", XP_PER_LEVEL)
+    costs = _costs(team)
+    rate = _rate(team, level, costs)
     xp = team.get("xp", 0)
-    if not positive(level) or not positive(rate) or type(xp) is not int or not 0 <= xp < rate:
+    if type(xp) is not int or xp < 0 or (rate is not None and xp >= rate):
         raise ValueError("Invalid saved team progression")
-    gained, remainder = divmod(xp + amount, rate)
-    if level + gained > 0x7fffffff:
+    xp += amount
+    if costs is None:
+        gained, xp = divmod(xp, rate)
+        level += gained
+    else:
+        # The final configured level has no outgoing transition. Keep surplus
+        # XP there without granting additional levels or converting rewards.
+        while rate is not None and xp >= rate:
+            xp -= rate
+            level += 1
+            rate = _rate(team, level, costs)
+    if level > 0x7fffffff:
         raise OverflowError("Team level outside the supported integer range")
-    updated = dict(avatar, pub_info=dict(info, teamLevel=level + gained))
-    progress = dict(team, xp=remainder, xp_per_level=rate,
+    updated = dict(avatar, pub_info=dict(info, teamLevel=level))
+    progress = dict(team, xp=xp, xp_per_level=rate,
                     receipts={**receipts, reward_id: amount})
+    if costs is not None:
+        progress["xp_costs"] = costs
     return dict(data, avatars={**data["avatars"], role: updated},
                 team_progress={**teams, role: progress})
 
@@ -102,17 +142,21 @@ def main():
     parser.add_argument("--settle", action="store_true", help="credit completed local missions once")
     args = parser.parse_args()
     snapshot = args.save.read_bytes()
-    data = json.loads(snapshot)
-    if args.settle:
-        updated = settle(data)
-        if updated is not data:
-            commit(args.save, snapshot, updated)
-            data = updated
+    saved = json.loads(snapshot)
+    data = settle(saved) if args.settle else saved
+    # Validate the complete report before persisting or reporting any payment.
+    lines = []
     for index, (role, avatar) in enumerate(data["avatars"].items(), 1):
         level = avatar.get("pub_info", {}).get("teamLevel", 1)
         team = data.get("team_progress", {}).get(role, {})
-        print(f"Role {index}: Team Level {level}, XP {team.get('xp', 0)}/"
-              f"{team.get('xp_per_level', XP_PER_LEVEL)}, claims {len(team.get('receipts', {}))}")
+        rate = _rate(team, level, _costs(team))
+        xp = team.get("xp", 0)
+        progress = f"{xp}/{rate}" if rate is not None else f"{xp} (at cap)"
+        lines.append(f"Role {index}: Team Level {level}, XP {progress}, claims {len(team.get('receipts', {}))}")
+    if data is not saved:
+        commit(args.save, snapshot, data)
+    for line in lines:
+        print(line)
 
 
 if __name__ == "__main__":

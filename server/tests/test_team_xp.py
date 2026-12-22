@@ -19,6 +19,7 @@ class TeamXPTest(unittest.TestCase):
         for name in ("gate.py", "mpack.py", "team_xp.py"):
             shutil.copyfile(Path(__file__).resolve().parents[1] / name, self.root / name)
         self.enterContext(patch.dict(os.environ, DRGATE_DB=str(self.path), DRGATE_SPACENO="0",
+                                     DRGATE_TEAM_XP_CURVE="",
                                      DRGATE_TEAM_XP_PER_LEVEL="100", DRGATE_MISSION_XP="100"))
         self.enterContext(patch.object(sys, "path", [str(self.root), *sys.path]))
         self.enterContext(patch.dict(sys.modules))
