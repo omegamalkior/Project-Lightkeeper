@@ -49,6 +49,20 @@ profile and exits before loading any game data.
 The three interfaces use [one saved choice](../loader/src/language.c).
 The C library locale is a separate setting.
 
+## Traditional Chinese regression
+
+Keep the saved code `hk` and Android locale `zh-HK`. The game-specific
+`SystemInterface.getLanguage` response must be `zh_TW`. Returning plain
+`zh` produced Simplified Chinese in the updater with either HK or TW as
+the Android region. Changing only the game interface fixed the displayed
+script in an isolated startup test.
+
+To check for a regression, select `cn`, then `hk` on a separate launch.
+Compare the writing on the same updater screen, then restart without
+`--language`. Verify the script visually. The locale printed by
+`--show-language` alone cannot tell which text the client rendered.
+This check covers startup only. Test the in-game menu separately.
+
 ## In-game acceptance test
 
 Use an isolated disposable profile and an authorized, matching offline

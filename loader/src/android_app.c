@@ -134,7 +134,12 @@ H(h_getTotalMemory) {  // MB of physical memory
 }
 H(h_getNetworkType) { RET_INT(1); }  // ConnectivityManager.TYPE_WIFI
 H(h_getCountryCode) { RET_OBJ(jni_new_string(language_current()->country)); }
-H(h_getLanguage) { RET_OBJ(jni_new_string(language_current()->language)); }
+H(h_getLanguage) {
+    // The updater treats bare "zh" as Simplified even with region HK or TW.
+    // Only the game interface needs a full identifier. Keep Android's two-byte codes.
+    const loader_language *choice = language_current();
+    RET_OBJ(jni_new_string(!strcmp(choice->code, "hk") ? "zh_TW" : choice->language));
+}
 H(h_getAppFileDirectory) { RET_OBJ(jni_new_string(EXTERNAL_DIR "/files")); }
 H(h_getDensityDpi) { RET_INT(420); }
 H(h_getOsVersion) { RET_OBJ(jni_new_string("14")); }
