@@ -30,6 +30,8 @@ import json
 from compression import zstd
 
 import mpack
+import patrol
+from pathlib import Path
 
 LOGF = print  # replaced by drserver.log
 
@@ -234,7 +236,80 @@ def now_ms():
     return int(time.monotonic() * 1000) & 0xFFFFFFFF
 
 
+def position_info(guid, point):
+    # PositionInfo.pos is the explicit Position form. Do not infer packed coordinates.
+    xyz = b"".join(struct.pack("<Bf", (i << 3) | 5, v) for i, v in enumerate(point, 1))
+    return pb_field(1, guid) + pb_field(4, xyz)
+
+
+def aoi_props(guid, props, position=None):
+    body = pb_field(1, guid)
+    if position is not None:
+        body += pb_field(2, position_info(guid, position))
+    for key, value in props.items():
+        item = pb_field(1, prop_oper(value)) + pb_field(2, prop_value(key))
+        body += pb_field(3, item + prop_item(value, top=False))
+    return body
+
+
+class MapPatrol:
+    """One opt-in encounter, scoped to the current avatar and teleport."""
+    def __init__(self, session, layout, player):
+        self.session = session
+        # Translate the route into the selected map, preserving relative heights.
+        edge = max(p[0] for p in (layout.start,) + layout.route)
+        offset = (player[0] - edge - patrol.Encounter.detect - 3,
+                  player[1] - layout.start[1], player[2] - layout.start[2])
+        self.world = w = patrol.Encounter(layout.translated(offset), player)
+        props = w.enemy.props()
+        props.update(prefabID=layout.prefab, aiType=layout.ai_type)
+        self.enemy = session.area_create("Monster", props, space=session.space_id,
+                                         position=w.enemy.position)
+        self.last = time.monotonic()
+        self.hit_method = os.environ.get("DRGATE_PATROL_HIT_METHOD")
+        session.log("patrol created in avatar space")
+
+    def health(self, eid, actor):
+        props = dict(hp=actor.hp, shield=actor.shield)
+        self.session.call("update_aoi_props", aoi_props(self.session.guids[eid], props))
+
+    def weapon_event(self, name, args):
+        # Optional binding for a confirmed target-first event. Never accept a damage amount.
+        if not self.hit_method or name != self.hit_method or not args:
+            return
+        if args[0] not in (self.enemy, self.enemy.decode()):
+            return
+        w = self.world
+        if w.take_hit():
+            self.health(self.enemy, w.enemy)
+            self.session.log(f"patrol enemy hp={w.enemy.hp:g} shield={w.enemy.shield:g}")
+
+    def tick(self, now):
+        w, s = self.world, self.session
+        if w.over:
+            return
+        count = int((now - self.last) / w.dt)
+        if count <= 0:
+            return
+        self.last += count * w.dt
+        pos, state = w.enemy.position, w.state
+        health = w.player.hp, w.player.shield
+        # Bound catch-up after a pause so the avatar cannot take a burst of attacks.
+        for _ in range(min(count, 8)):
+            w.step()
+        if w.enemy.position != pos:
+            info = position_info(s.guids[self.enemy], w.enemy.position)
+            s.call("update_aoi_info", pb_field(1, info))
+        if health != (w.player.hp, w.player.shield):
+            self.health(s.avatar_id, w.player)
+        if state != w.state:
+            s.log(f"patrol {w.state}")
+
+
 class GateSession:
+    battle = None
+    patrol_layout = None
+
     def __init__(self, proto, addr, prefix):
         self.proto, self.addr, self.prefix = proto, addr, prefix
         ip = ".".join(str(x) for x in prefix[:4])
@@ -461,6 +536,8 @@ class GateSession:
         handler = getattr(self, "cs_" + name.replace(".", "__"), None)  # "Comp.Method" -> cs_Comp__Method
         if handler:
             handler(eid, *args)
+        elif self.battle and eid == self.avatar_id:
+            self.battle.weapon_event(name, args)
 
     def entity_call(self, name, *args, eid=None):
         """Call a method of a client entity (IGateClient.entity_method, AreaMessage MT_GAME_CLIENT)."""
@@ -497,6 +574,7 @@ class GateSession:
 
     def avatar_login(self, roleid):
         """Experimental: create the player's entity (PlayerAvatar). DRGATE_AVATAR=0 turns it off."""
+        self.battle = self.patrol_layout = None
         if os.environ.get("DRGATE_AVATAR", "1") == "1":
             avatar = DB.avatars().get(str(roleid), {})
             props = {"charid": avatar.get("prefabID", ""), "name": avatar.get("name", ""),
@@ -512,8 +590,38 @@ class GateSession:
             if spaceno:
                 # Experimental: PlayerAvatar.TeleportIn(spaceno, spaceid, position, direction,
                 # pitchAngle, exData, checkSpace) loads a map on the client.
-                self.entity_call(os.environ.get("DRGATE_TELEPORT", "OnTeleportIn"), spaceno, base64.b64encode(object_id()).decode(), SPAWN, 0.0, 0.0, {},
+                self.space_id = base64.b64encode(object_id())
+                self.entity_call(os.environ.get("DRGATE_TELEPORT", "OnTeleportIn"), spaceno, self.space_id.decode(), SPAWN, 0.0, 0.0, {},
                                  eid=self.avatar_id)
+                layout = os.environ.get("DRGATE_PATROL_LAYOUT")
+                if layout:
+                    try:
+                        self.patrol_layout = patrol.load_patrol(Path(layout))
+                    except (OSError, ValueError, TypeError, KeyError, IndexError, AttributeError,
+                            OverflowError, struct.error) as exc:
+                        self.log(f"patrol unavailable: {type(exc).__name__}")
+
+    def on_update_pos_info(self, fields):
+        if not self.patrol_layout or fields.get(1) != [self.avatar_id]:
+            return
+        try:
+            info = pb_parse(fields[2][0])
+            if info.get(1, [self.guids[self.avatar_id]]) != [self.guids[self.avatar_id]]:
+                return
+            if info.get(9, [self.avatar_id]) != [self.avatar_id]:
+                return
+            pos = pb_parse(info[4][0])
+            xyz = patrol.point([struct.unpack("<f", pos[i][0])[0] for i in (1, 2, 3)])
+        except (KeyError, IndexError, TypeError, ValueError, struct.error):
+            if not getattr(self, "reported_position", False):
+                self.log("patrol waiting for explicit Position.x/y/z")
+                self.reported_position = True
+            return
+        if not self.battle:
+            self.battle = MapPatrol(self, self.patrol_layout, xyz)
+        self.battle.world.player.position = xyz
+
+    on_game_update_pos_info = on_update_pos_info
 
     # ---- server-side PlayerAvatar ----
     def cs_System__ClientPing(self, eid, ts, *rest):
@@ -597,7 +705,7 @@ class GateSession:
         if name == "Account" and os.environ.get("DRGATE_LOGIN", "1") == "1":
             self.account_login()
 
-    def area_create(self, cls, props=None):
+    def area_create(self, cls, props=None, *, space=None, position=None):
         """Create a client entity of class cls with initial properties props; returns its id."""
         # Entity ids are text: a BSON ObjectId in base64 (16 characters), like the clientid the client
         # sends in connect_server; the client decodes ids as UTF-8.
@@ -606,17 +714,18 @@ class GateSession:
         # type CT_GLOBAL (1): CT_ENTITY needs a loaded space (area manager lambda at
         # libGame.so+0x349c6f0); a global entity goes straight to the class lookup (+0x33d6660).
         body = (pb_field(1, cls.encode()) + pb_field(2, eid) + pb_field(3, guid) +
-                pb_field(4, 1) + pb_field(11, 1))  # nospace
-        if props and os.environ.get("DRGATE_PROPS_IN", "aoi") == "param":
+                pb_field(4, int(space is None)) + pb_field(11, int(space is None)))
+        if space is not None:
+            body += pb_field(12, space)
+            body += pb_field(6, aoi_props(guid, props, position))
+        elif props and os.environ.get("DRGATE_PROPS_IN", "aoi") == "param":
             body += pb_field(5, prop_item(props))
         elif props:
             # Entity properties: AoiProp.props, one PropItem {name, value} each, applied by the
             # native area manager before init_from_dict (libGame.so+0x33d6b1b -> +0x3012f30).
             # The param field (5) only becomes the unused bdict argument of init_from_dict.
             # PropItem.oper selects the operation (switch at +0x3012fde); 0 is ignored.
-            items = b"".join(pb_field(3, pb_field(1, prop_oper(v)) + pb_field(2, prop_value(k)) + prop_item(v, top=False))
-                             for k, v in props.items())
-            body += pb_field(6, pb_field(1, guid) + items)
+            body += pb_field(6, aoi_props(guid, props))
         self.log(f"create {cls} {eid.decode()}")
         self.call("area_create_entity", body)
         return eid
@@ -791,6 +900,8 @@ class GateUdp(asyncio.DatagramProtocol):
                     s.log("session idle for 120 s: dropped")
                     del self.sessions[key]
                     continue
+                if s.battle:
+                    s.battle.tick(t)
                 if s.snd_buf:
                     s.flush()
                 s.keepalive()
