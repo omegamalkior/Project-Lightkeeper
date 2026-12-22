@@ -1,0 +1,227 @@
+--- a/server/mission.py
++++ b/server/mission.py
+@@ -6,4 +6,6 @@
+ import re
+ import struct
++
++import haven_state
+
+
+@@ -150,4 +152,6 @@
+             self.role = role
+             self.position = None
++            if self.progress().get("step") == len(mission.steps):
++                self._save_checkpoint(gate.DB.data)
+             super().avatar_login(roleid)
+
+@@ -156,24 +160,5 @@
+                 raise ValueError("No active trial character.")
+             record = gate.DB.data.get("local_missions", {}).get(self.role, {}).get(mission.key, {})
+-            step = record.get("step", 0)
+-            if type(step) is not int or not 0 <= step <= len(mission.steps):
+-                raise ValueError("Unexpected mission checkpoint. The save was left alone.")
+-            done = step == len(mission.steps)
+-            line = record.get("line", 0)
+-            if type(line) is not int or not 0 <= line <= (0 if done else len(mission.conversations[step])):
+-                raise ValueError("Invalid conversation checkpoint. The save was left alone.")
+-            if done != (record.get("unlocked") == mission.reward) or (
+-                    done and (type(record.get("equipped")) is not bool or
+-                              record.get("target", mission.target) != mission.target)) or (
+-                    not done and any(k in record for k in ("unlocked", "equipped", "target"))):
+-                raise ValueError("Inconsistent reward record. The save was left alone.")
+-            if step or line:
+-                xyz = record.get("position")
+-                marker = mission.points[step if line else step-1]
+-                if (not isinstance(xyz, list) or len(xyz) != 3 or
+-                    not all(type(v) in (int,float) and math.isfinite(v) for v in xyz) or
+-                    math.dist(xyz, marker.xyz) > marker.radius):
+-                    raise ValueError("Invalid saved position. The save was left alone.")
+-            return record.copy()
++            return haven_state.checkpoint(mission, record)
+
+         def entity_call(self, name, *args, eid=None):
+@@ -186,8 +171,12 @@
+
+         def area_create(self, cls, props=None):
+-            if cls == "PlayerAvatar" and self.role is not None:
+-                record = self.progress()
+-                if record.get("equipped") and record.get("unlocked") == mission.reward:
+-                    props = dict(props, Reliquary_nowReliquaryID=mission.reward)
++            if cls == "PlayerAvatar" and self.role is not None and props is not None:
++                character = haven_state.login_character(
++                    mission, self.progress(), props["Reliquary_nowReliquaryID"])
++                props = dict(props, Reliquary_nowReliquaryID=character)
++                # The equipment branch may have looked up the default slot
++                # before this trial selected the unlocked character.
++                if hasattr(gate.DB, "primary_weapon"):
++                    self.primary_weapon = gate.DB.primary_weapon(self.role, character)
+             return super().area_create(cls, props)
+
+@@ -204,6 +193,14 @@
+             records = dict(all_records.get(self.role, {}))
+             records[mission.key] = record
++            self._save_checkpoint({**gate.DB.data, "local_missions": {**all_records, self.role: records}})
++
++        def _save_checkpoint(self, updated):
+             previous = gate.DB.data
+-            gate.DB.data = {**previous, "local_missions": {**all_records, self.role: records}}
++            if hasattr(gate, "team_xp"):
++                updated = haven_state.settle(updated, mission, gate.team_xp.award,
++                                             gate.team_xp.MISSION_XP, roleid=self.role)
++            if updated is previous:
++                return
++            gate.DB.data = updated
+             try:
+                 gate.DB.save()
+--- a/server/haven_dialogue.py
++++ b/server/haven_dialogue.py
+@@ -4,4 +4,6 @@
+ import mmap
+ import struct
++
++import haven_state
+
+ # Same desktop session only. No game text is written to the shared save.
+@@ -63,4 +65,8 @@
+                 return f"{actor}: {m.guide_lines[kind]}\n{goal}", None
+         if step == len(m.steps):
++            if nearby(s, m.points[-1], step-1):
++                selected = m.name if rec["equipped"] else "starting character"
++                return (f"{m.title} complete  |  {m.name} unlocked\n"
++                        f"[F8] Switch next login character  |  Selected: {selected}"), step
+             return (f"{m.points[2].name}  |  {m.title} complete" if at_guide else ""), None
+         point = m.points[step]
+@@ -73,4 +79,6 @@
+             actor, text = lines[line-1]
+             action = "Next" if line < len(lines) else "Finish"
++            if line == len(lines) and step == len(m.steps)-1:
++                action = f"Recruit {m.name}"
+             return f"{actor}   {line}/{len(lines)}    [F8] {action}\n{text}", step
+         verb = "Talk to " if step == 2 else "Continue at "
+@@ -78,4 +86,6 @@
+
+     def tick(self):
++        if self.session is None:
++            return
+         text, step = self.view()
+         if self.failed and step is not None:
+@@ -88,9 +98,15 @@
+         if requested == self.version and text == self.last and step is not None:
+             try:
+-                saved = self.session.interact(step, read_line=True)
++                saved = haven_state.confirm(self.session, self.mission, step)
+             except OSError:
+                 self.failed = True
+                 self.last = None
+                 self.tick()
++                return
++            except RuntimeError:
++                # A concurrent writer changed the snapshot. Retrying this
++                # same action against a different checkpoint is unsafe.
++                self.session = None
++                self.publish("Save changed on disk. Restart the trial to reload.")
+                 return
+             self.failed = False
+--- a/server/walk.py
++++ b/server/walk.py
+@@ -16,7 +16,19 @@
+     if os.getenv("DRGATE_RELIQUARY","108") != "108" or os.getenv("DRGATE_TELEPORT","OnTeleportIn") != "OnTeleportIn":
+         raise ValueError("Use the standard starting character and map entry for this trial.")
+-    folder = Path(server_dir).resolve().parent / "runtime" / "haven-trial"
+-    folder.mkdir(parents=True, exist_ok=True)
+-    os.environ["DRGATE_DB"] = str(folder / "trial-avatars.json")
++    runtime = Path(server_dir).resolve().parent / "runtime"
++    profile = os.getenv("LIGHTKEEPER_HAVEN_SAVE", "trial")
++    if profile == "trial":
++        path = runtime / "haven-trial" / "trial-avatars.json"
++    elif profile == "dialogue":
++        path = runtime / "haven-dialogue" / "avatars.json"
++        if not path.is_file():
++            raise ValueError("The selected existing dialogue save was not found.")
++    else:
++        raise ValueError("Select a trial or dialogue Haven save.")
++    if os.getenv("LIGHTKEEPER_HAVEN_PANEL", "1") not in ("0", "1"):
++        raise ValueError("Use LIGHTKEEPER_HAVEN_PANEL=1 for the shared Haven panel.")
++    os.environ.setdefault("LIGHTKEEPER_HAVEN_PANEL", "1")
++    path.parent.mkdir(parents=True, exist_ok=True)
++    os.environ["DRGATE_DB"] = str(path)
+
+
+--- a/server/tests/test_haven_dialogue.py
++++ b/server/tests/test_haven_dialogue.py
+@@ -1,3 +1,4 @@
+ """Exercise the optional Haven panel in new processes with disposable saves. -AA"""
++import json
+ import os
+ from pathlib import Path
+@@ -61,5 +62,6 @@
+         with patch.object(base, "entity_call", capture_entry):
+             s.avatar_login(role)
+-        assert list(s.entry) == list(s.progress().get("position", gate.SPAWN))
++        default = gate.spawn_position(100101) if hasattr(gate, "spawn_position") else gate.SPAWN
++        assert list(s.entry) == list(s.progress().get("position", default))
+         panel.tick()
+         assert not caption()
+@@ -111,4 +113,8 @@
+         run_step(4)
+         assert s.progress()["unlocked"] == mission.reward
++        if hasattr(gate, "team_xp"):
++            assert gate.DB.data["team_progress"]["101"]["receipts"] == {
++                "mission:" + mission.key: gate.team_xp.MISSION_XP}
++        assert "Switch next login" in caption()
+     elif phase == "complete":
+         move(2)
+@@ -117,4 +123,28 @@
+         press()
+         assert s.progress() == old
++        move(len(mission.steps)-1)
++        assert "Switch next login" in caption()
++        ticket = panel.version
++        press()
++        assert not s.progress()["equipped"]
++        press(ticket)
++        assert not s.progress()["equipped"]
++        press()
++        assert s.progress() == old
++        if hasattr(gate, "team_xp"):
++            # The command must read the same definition and tolerate older saves.
++            copy = json.loads((folder / "trial.json").read_bytes())
++            del copy["team_progress"]
++            del copy["local_missions"]["101"][mission.key]["target"]
++            legacy = folder / "legacy.json"
++            legacy.write_text(json.dumps(copy), encoding="utf-8")
++            cmd = [sys.executable, "-I", "-B", gate.team_xp.__file__, str(legacy),
++                   "--settle", "--archive", os.environ["LIGHTKEEPER_HAVEN_TRIAL"]]
++            for _ in range(2):
++                subprocess.run(cmd, check=True, capture_output=True,
++                               creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
++                state = json.loads(legacy.read_bytes())
++                assert state["team_progress"]["101"]["receipts"] == {
++                    "mission:" + mission.key: gate.team_xp.MISSION_XP}
+         login("102")
+         move(2)
+--- a/docs/haven-dialogue.md
++++ b/docs/haven-dialogue.md
+@@ -33,6 +33,11 @@
+ terminal to match. Use fresh terminals without either flag for ordinary play.
+ Trial progress is isolated in runtime/haven-trial/trial-avatars.json.
+-Running the trial without the panel on the server enables its older
+-automatic proximity progression.
++The trial server waits for explicit actions by default. Both programs must
++use this build. The loader now takes 1 instead of a path for the panel.
++To resume a profile created by the older file-based panel, set
++`LIGHTKEEPER_HAVEN_SAVE=dialogue` on the server before launch. This selects
++the existing `runtime/haven-dialogue/avatars.json` directly. Profiles are
++never combined. The optional timed walk requires an explicit
++`LIGHTKEEPER_HAVEN_PANEL=0` on the server and no panel on the loader.
+
+ ## Verification
+@@ -47,5 +52,7 @@
+ 4. Continue through line thirteen and explicitly finish. Check the changed
+    greeting, finish both remaining objectives and return for the farewell.
+-   Restart again and verify completion persists on that avatar alone.
++   At the final companion marker, F8 changes who appears at the next login.
++   Check that a second press restores the original selection. Restart again
++   and verify completion persists on that avatar alone.
+
+ Run `python -I -B server/tests/test_haven_dialogue.py` with the archive

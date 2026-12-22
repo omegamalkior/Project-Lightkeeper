@@ -1,0 +1,233 @@
+--- a/server/team_xp.py
++++ b/server/team_xp.py
+@@ -4,4 +4,5 @@
+ import os
+ from pathlib import Path
++import sys
+ import tempfile
+
+@@ -45,18 +46,10 @@
+
+
+-def settle(data):
+-    """The local mission producer writes its unlock only on the final step.
+-
+-    Changing equipment, replaying a checkpoint or reloading cannot pay twice.
+-    The reward identity excludes the selected character and the payout amount.
+-    """
+-    for role, missions in data.get("local_missions", {}).items():
+-        if role not in data["avatars"]:
+-            continue
+-        for key, record in missions.items():
+-            if (key and positive(record.get("step")) and positive(record.get("unlocked"))
+-                    and type(record.get("equipped")) is bool and positive(record.get("target"))):
+-                data = award(data, role, "mission:" + key, MISSION_XP)
+-    return data
++def settle(data, mission=None, *, roleid=None):
++    """Only a checkpoint validated against a known mission can pay."""
++    if mission is None:
++        return data
++    import haven_state
++    return haven_state.settle(data, mission, award, MISSION_XP, roleid=roleid)
+
+
+@@ -101,9 +94,20 @@
+     parser.add_argument("save", type=Path)
+     parser.add_argument("--settle", action="store_true", help="credit completed local missions once")
++    parser.add_argument("--archive", type=Path, default=os.getenv("LIGHTKEEPER_HAVEN_TRIAL"),
++                        help="local archive containing the Haven trial definition")
+     args = parser.parse_args()
+     snapshot = args.save.read_bytes()
+     data = json.loads(snapshot)
+     if args.settle:
+-        updated = settle(data)
++        if not args.archive:
++            parser.error("--settle needs --archive or LIGHTKEEPER_HAVEN_TRIAL")
++        sys.path.insert(0, str(Path(__file__).resolve().parent))
++        try:
++            from mission import load_archive
++        except ModuleNotFoundError as exc:
++            if exc.name != "mission":
++                raise
++            parser.error("Install the Haven mission adapter to use --settle")
++        updated = settle(data, load_archive(args.archive))
+         if updated is not data:
+             commit(args.save, snapshot, updated)
+--- a/server/tests/test_team_xp.py
++++ b/server/tests/test_team_xp.py
+@@ -17,5 +17,5 @@
+         self.root = Path(temp.name)
+         self.path = self.root / "save.json"
+-        for name in ("gate.py", "mpack.py", "team_xp.py"):
++        for name in ("gate.py", "mpack.py", "team_xp.py", "haven_state.py"):
+             shutil.copyfile(Path(__file__).resolve().parents[1] / name, self.root / name)
+         self.enterContext(patch.dict(os.environ, DRGATE_DB=str(self.path), DRGATE_SPACENO="0",
+@@ -26,4 +26,8 @@
+             sys.modules.pop(name, None)
+         import gate
++        from types import SimpleNamespace as Obj
++        points = (Obj(xyz=(1, 2, 3), radius=1), Obj(xyz=(5, 6, 7), radius=1))
++        self.demo = Obj(key="demo", steps=("Start", "End"), points=points, reward=20,
++                        conversations=((), ()), target=10)
+         self.gate = gate
+         self.db = gate.DB
+@@ -49,13 +53,22 @@
+         self.assertEqual(db.avatars()["1"]["pub_info"]["teamLevel"], 7)
+
++    def save_demo(self):
++        previous = self.db.data
++        self.db.data = self.gate.team_xp.settle(previous, self.demo, roleid="1")
++        try:
++            self.db.save()
++        except Exception:
++            self.db.data = previous
++            raise
++
+     def test_mission_checkpoint_and_roster(self):
+-        self.db.data["local_missions"] = {"1": {"demo": {"step": 1}}}
+-        self.db.save()
++        self.db.data["local_missions"] = {"1": {"demo": {"step": 1, "position": [1, 2, 3]}}}
++        self.save_demo()
+         self.assertNotIn("team_progress", self.db.data)
+         self.db.data["local_missions"]["1"]["demo"].update(
+-            step=2, target=10, unlocked=20, equipped=True)
+-        self.db.save()
++            step=2, target=10, unlocked=20, equipped=True, position=[5, 6, 7])
++        self.save_demo()
+         self.db.data["local_missions"]["1"]["demo"]["equipped"] = False
+-        self.db.save()
++        self.save_demo()
+         self.gate.DB = self.gate.GateDb(self.path)
+         calls = {}
+@@ -79,8 +92,11 @@
+         cmd = [sys.executable, "-IB", str(self.root / "team_xp.py"), str(self.path)]
+         self.assertIn(b"claims 0", subprocess.check_output(cmd))
+-        first = subprocess.check_output(cmd + ["--settle"])
++        # A save alone cannot establish how many checkpoints a mission has.
++        env = dict(os.environ)
++        env.pop("LIGHTKEEPER_HAVEN_TRIAL", None)
+         snapshot = self.path.read_bytes()
+-        self.assertIn(b"Role 2: Team Level 2, XP 0/100, claims 1", first)
+-        self.assertEqual(first, subprocess.check_output(cmd + ["--settle"]))
++        run = subprocess.run(cmd + ["--settle"], capture_output=True, env=env)
++        self.assertNotEqual(run.returncode, 0)
++        self.assertIn(b"--archive", run.stderr)
+         self.assertEqual(snapshot, self.path.read_bytes())
+
+@@ -129,16 +145,16 @@
+
+     def test_failure_during_mission_save(self):
+-        self.db.data["local_missions"] = {"1": {"demo": {"step": 1}}}
+-        self.db.save()
++        self.db.data["local_missions"] = {"1": {"demo": {"step": 1, "position": [1, 2, 3]}}}
++        self.save_demo()
+         self.db.data["local_missions"]["1"]["demo"].update(
+-            step=2, target=10, unlocked=20, equipped=True)
++            step=2, target=10, unlocked=20, equipped=True, position=[5, 6, 7])
+         with patch.object(os, "replace", side_effect=OSError("simulated failure")):
+             with self.assertRaises(OSError):
+-                self.db.save()
++                self.save_demo()
+         fresh = self.gate.GateDb(self.path)
+-        self.assertEqual(fresh.data["local_missions"]["1"]["demo"], {"step": 1})
++        self.assertEqual(fresh.data["local_missions"]["1"]["demo"], {"step": 1, "position": [1, 2, 3]})
+         self.assertNotIn("team_progress", fresh.data)
+         self.assertNotIn("team_progress", self.db.data)
+-        self.db.save()
++        self.save_demo()
+         self.assertEqual(self.gate.GateDb(self.path).avatars()["1"]["pub_info"]["teamLevel"], 5)
+
+--- a/server/tests/test_shader_list.py
++++ b/server/tests/test_shader_list.py
+@@ -18,4 +18,10 @@
+         self.enterContext(patch.object(sys, "path", [str(Path(__file__).resolve().parents[1]), *sys.path]))
+         self.enterContext(patch.dict(sys.modules))
++        # The shader fixture must not install the trial on the GateSession
++        # shared by map tests when the caller also enabled the archive check.
++        os.environ.pop("LIGHTKEEPER_HAVEN_TRIAL", None)
++        os.environ.pop("LIGHTKEEPER_HAVEN_PANEL", None)
++        sys.modules.pop("drserver", None)
++        sys.modules.pop("gate", None)
+         import drserver
+         self.enterContext(patch.object(drserver, "DUMP_PATCH_DIR", str(self.root)))
+--- a/server/tests/test_team_xp_restart.py
++++ b/server/tests/test_team_xp_restart.py
+@@ -3,4 +3,5 @@
+ import os
+ from pathlib import Path
++import shutil
+ import subprocess
+ import sys
+@@ -13,11 +14,22 @@
+         with tempfile.TemporaryDirectory() as folder:
+             save = Path(folder) / "trial.json"
+-            script = Path(__file__).resolve().parents[1] / "team_xp.py"
+-            cmd = [sys.executable, "-IB", str(script), str(save)]
++            # Supply a fixed mission definition outside the save. No archive required.
++            server = Path(__file__).resolve().parents[1]
++            for name in ("team_xp.py", "haven_state.py"):
++                shutil.copyfile(server / name, Path(folder) / name)
++            (Path(folder) / "mission.py").write_text(
++                "from types import SimpleNamespace as Obj\n"
++                "def load_archive(root):\n"
++                "    start = Obj(xyz=(1, 2, 3), radius=1)\n"
++                "    end = Obj(xyz=(5, 6, 7), radius=1)\n"
++                "    return Obj(key='trial', steps=('start', 'end'), points=(start, end),\n"
++                "               conversations=((), ()), target=10, reward=20)\n", encoding="utf-8")
++            cmd = [sys.executable, "-IB", str(Path(folder) / "team_xp.py"), str(save),
++                   "--archive", folder]
+             # Both roles use the same mission ID. The second has not finished.
+-            completed = dict(step=2, target=10, unlocked=20, equipped=False)
++            completed = dict(step=2, target=10, unlocked=20, equipped=False, position=[5, 6, 7])
+             save.write_text(json.dumps({
+                 "avatars": {"1": {"level": 7}, "2": {"level": 3}},
+-                "local_missions": {"1": {"trial": completed}, "2": {"trial": {"step": 1}}},
++                "local_missions": {"1": {"trial": completed}, "2": {"trial": {"step": 1, "position": [1, 2, 3]}}},
+             }), encoding="utf-8")
+
+--- a/docs/team-xp.md
++++ b/docs/team-xp.md
+@@ -40,10 +40,11 @@
+ ## Earning XP
+
+-* A local mission producer stores `local_missions[role_id][mission_id]` in
+-  the same database. It must validate objectives before writing its final
+-  record. Only a completed record has positive integer `step`, `target`
+-  and `unlocked` fields together with a boolean `equipped` field. The next
+-  GateDb save commits the checkpoint and XP together. Re-equipping or replaying
+-  the same mission pays nothing extra. The key is `mission:<mission_id>`.
++* A mission save carries a trusted definition and role. The same validator
++  checks the final step, conversation state, map position, reward and target
++  for both login and XP. An older completed save can omit the target when
++  all the other checks match. Unknown and incomplete missions earn nothing.
++  Completing a mission writes the unlock and XP in one transaction. Replaying
++  the checkpoint or changing characters cannot change the existing receipt.
++  The receipt uses `mission:<mission_id>`.
+ * Other trusted offline handlers can call
+   `db.award_team_xp(role_id, "daily:example:day-1", 40)` after checking
+@@ -54,8 +55,7 @@
+   stay outside the client roster under `team_progress`.
+
+-This branch supplies the save logic, not a mission engine. A normal login
+-does not earn XP. The native mission completion signals and live HUD refresh
+-are not implemented here. A separate mission tool must use this server code
+-or settle its compatible offline checkpoint using the command below.
++A returning player with a valid uncredited completion receives the missing
++XP once at trial login. Normal saves do not guess completion from numeric
++fields. The server does not refresh a native HUD or populate native quests.
+
+ ## Check an offline profile
+@@ -63,9 +63,10 @@
+ Close any other writer first. The first command only reports levels, XP and
+ claim counts. The second credits unclaimed completed missions in the specified
+-local test profile. Repeating it leaves an already settled file unchanged.
++local test profile. Provide the matching trial archive via `--archive` or
++`LIGHTKEEPER_HAVEN_TRIAL`. Repeating it leaves a settled file unchanged.
+
+ ```powershell
+-python -I server/team_xp.py runtime/gate_db.json
+-python -I server/team_xp.py runtime/gate_db.json --settle
++python -I server/team_xp.py runtime/haven-trial/trial-avatars.json
++python -I server/team_xp.py runtime/haven-trial/trial-avatars.json --settle --archive D:\local\archive
+ python -I -m unittest discover -s server/tests
+ ```

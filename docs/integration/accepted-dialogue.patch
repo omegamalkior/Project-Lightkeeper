@@ -1,0 +1,91 @@
+--- a/server/mission.py
++++ b/server/mission.py
+@@ -6,4 +6,6 @@
+ import re
+ import struct
++
++import haven_state
+
+
+@@ -142,4 +144,6 @@
+             self.role = role
+             self.position = None
++            if self.progress().get("step") == len(mission.steps):
++                self._save_checkpoint(gate.DB.data)
+             super().avatar_login(roleid)
+
+@@ -153,26 +157,7 @@
+             if not isinstance(record, dict):
+                 raise ValueError("Invalid mission record. The save was left alone.")
+-            step = record.get("step")
+-            if type(step) is not int or not 0 <= step <= len(mission.steps):
+-                raise ValueError("Unexpected mission checkpoint. The save was left alone.")
+-            done = step == len(mission.steps)
+-            if step == 0 and set(record) != {"step"}:
+-                raise ValueError("Invalid acceptance checkpoint. The save was left alone.")
+-            line = record.get("line", 0)
+-            if type(line) is not int or not 0 <= line <= (0 if done else len(mission.conversations[step])):
+-                raise ValueError("Invalid conversation checkpoint. The save was left alone.")
+-            if done != (record.get("unlocked") == mission.reward) or (
+-                    done and (type(record.get("equipped")) is not bool or
+-                              record.get("target") != mission.target)) or (
+-                    not done and any(k in record for k in ("unlocked", "equipped", "target"))):
+-                raise ValueError("Inconsistent reward record. The save was left alone.")
+-            if step or line:
+-                xyz = record.get("position")
+-                marker = mission.points[step if line else step-1]
+-                if (not isinstance(xyz, list) or len(xyz) != 3 or
+-                    not all(type(v) in (int,float) and math.isfinite(v) for v in xyz) or
+-                    math.dist(xyz, marker.xyz) > marker.radius):
+-                    raise ValueError("Invalid saved position. The save was left alone.")
+-            return record.copy()
++            if "step" not in record or (record["step"] == 0 and set(record) != {"step"}):
++                raise ValueError("Invalid acceptance checkpoint.")
++            return haven_state.checkpoint(mission, record)
+
+         def entity_call(self, name, *args, eid=None):
+@@ -185,8 +170,12 @@
+
+         def area_create(self, cls, props=None):
+-            if cls == "PlayerAvatar" and self.role is not None:
+-                record = self.progress()
+-                if record.get("equipped") and record.get("unlocked") == mission.reward:
+-                    props = dict(props, Reliquary_nowReliquaryID=mission.reward)
++            if cls == "PlayerAvatar" and self.role is not None and props is not None:
++                character = haven_state.login_character(
++                    mission, self.progress(), props["Reliquary_nowReliquaryID"])
++                props = dict(props, Reliquary_nowReliquaryID=character)
++                # The equipment branch may have looked up the default slot
++                # before this trial selected the unlocked character.
++                if hasattr(gate.DB, "primary_weapon"):
++                    self.primary_weapon = gate.DB.primary_weapon(self.role, character)
+             return super().area_create(cls, props)
+
+@@ -203,6 +192,14 @@
+             records = dict(all_records.get(self.role, {}))
+             records[mission.key] = record
++            self._save_checkpoint({**gate.DB.data, "local_missions": {**all_records, self.role: records}})
++
++        def _save_checkpoint(self, updated):
+             previous = gate.DB.data
+-            gate.DB.data = {**previous, "local_missions": {**all_records, self.role: records}}
++            if hasattr(gate, "team_xp"):
++                updated = haven_state.settle(updated, mission, gate.team_xp.award,
++                                             gate.team_xp.MISSION_XP, roleid=self.role)
++            if updated is previous:
++                return
++            gate.DB.data = updated
+             try:
+                 gate.DB.save()
+--- a/server/tests/test_haven.py
++++ b/server/tests/test_haven.py
+@@ -14,5 +14,8 @@
+     server = root / "server"
+     server.mkdir()
+-    for name in ("gate", "drserver", "mission", "mpack", "walk"):
++    names = ["gate", "drserver", "mission", "mpack", "walk", "haven_state"]
++    if (Path(__file__).resolve().parents[1] / "team_xp.py").is_file():
++        names.append("team_xp")
++    for name in names:
+         shutil.copyfile(Path(__file__).resolve().parents[1] / (name+".py"), server/(name+".py"))
+     for key in tuple(os.environ):

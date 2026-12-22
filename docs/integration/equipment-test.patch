@@ -1,0 +1,12 @@
+--- a/server/tests/test_equipment.py
++++ b/server/tests/test_equipment.py
+@@ -18,5 +18,8 @@
+         self.server = self.root / "server"
+         self.server.mkdir()
+-        for name in ("gate.py", "mpack.py", "equip_primary.py"):
++        names = ["gate.py", "mpack.py", "equip_primary.py"]
++        if (Path(__file__).resolve().parents[1] / "team_xp.py").is_file():
++            names.append("team_xp.py")
++        for name in names:
+             shutil.copyfile(Path(__file__).resolve().parents[1] / name, self.server / name)
+         self.path = self.root / "db.json"
