@@ -21,7 +21,12 @@ import subprocess
 import sys
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))  # -I leaves the script folder out
+if os.environ.get("LIGHTKEEPER_HAVEN_TRIAL"):
+    import walk
+    walk.prepare(os.path.dirname(os.path.abspath(__file__)))
 import gate  # noqa: E402
+if os.environ.get("LIGHTKEEPER_HAVEN_TRIAL"):
+    walk.install(gate, os.environ["LIGHTKEEPER_HAVEN_TRIAL"])
 
 LOG = None
 PKI = None  # set in main()
