@@ -1,18 +1,65 @@
 # Shared local progress
 
-`server/progress` is an opt-in library for offline feature handlers. It commits
-all effects of one action together. A fresh process can read the last completed
-action and ignore a retry that has already paid out.
+The offline server uses `gate.DB.profile` for character creation, map
+checkpoints and the optional Haven trial. Completion and its credit share a
+single file replacement. A restart reads the same character, checkpoint and
+claim history. Feature handlers can use this Profile directly.
 
-The existing server does not import this library. The gate, character database,
-startup code and player properties remain under their current owners. A caller
-must select a profile, identify an existing role, validate each action and use
-the restored values. There is no automatic transfer of player data. No game,
-archive or server is needed to run the tests.
+## In the server
+
+The selected character file is still `DRGATE_DB` or, by default,
+`runtime/gate_db.json`. Its parent directory need not exist yet. Opening an
+old character file is read-only. The first actual change adds
+`lightkeeper_progress` metadata, retaining existing character fields, other
+top-level data and a previous generation. The gate never opens a second
+standalone progress file. Use a different character file per local account.
+
+The existing `avatars`, `local_missions`, `team_progress` and `equipment_v1`
+sections appear through `system("avatar")`, `system("missions")`,
+`system("team")` and `system("equipment")` for the selected role. These are
+views of the original values. The roster omits private activity balances and
+claim history. Existing handlers using `gate.DB.transact(edit)` can still edit
+the original layout. New handlers should use `gate.DB.profile.transact(role,
+edit)`. Register characters through the gate's normal creation flow.
+
+On login, the server reads the saved avatar level and the role's selected
+character in `system("play")["character"]`. The starting character setting is
+the fallback. A selected trial reward takes precedence. The final selection
+determines the primary weapon on the server and any saved
+`character(id)["vitals"]` values. Vitals require complete positive maximums
+and valid health and shield. The producer of each value owns its gameplay
+rules. This change does not add weapon rendering or a native settings menu.
+
+Free exploration stores a position for the active role and map when absolute
+position updates from that avatar stay within half a unit for at least a
+second. A displacement of at least one unit is required. Saves are at least
+ten seconds apart. These local thresholds reduce writes during movement.
+They cannot prove a location is walkable. Partial, non-finite and mismatched
+updates are ignored. Set `DRGATE_SPACENO` to choose a map, or zero to suppress
+map entry. An explicit `DRGATE_SPAWN_<map>` or matching `DRGATE_SPAWN`
+overrides the saved free-roam position. A map never inherits another map's
+coordinates. On conflicting writes, reopen at login before retrying.
+
+The optional trial uses the fork's existing `fixes/haven-dialogue` objective
+reader and walking adapter. Set `LIGHTKEEPER_HAVEN_TRIAL` to the local trial
+archive to opt in. The default and trial use the same selected character file.
+For an older isolated trial, select that file explicitly with `DRGATE_DB`.
+No automatic merge is attempted. A validated trial marker takes precedence
+over free-roam autosaves. The adapter uses local dwell times. Companion
+dialogue controls and native presentation remain separate.
+
+Trial credits retain the fork's provisional defaults of 100 XP per mission
+and 100 XP per team level. `DRGATE_MISSION_XP` and
+`DRGATE_TEAM_XP_PER_LEVEL` configure positive amounts. A saved rate remains
+in effect. A matching, validated legacy completion is credited only when its
+receipt is absent. If an old build already credited a partial checkpoint,
+the server only clears the premature unlock when the receipt, objective
+position, target and unlock all match. It keeps the prior credit and lets
+the role finish without another payout. Inconsistent records fail closed.
 
 ## One write per action
 
-Give each local profile its own directory. Within a profile, settings are shared
+For standalone tools and tests, give each profile its own directory. Within a profile, settings are shared
 and each role has independent system sections, character sections and receipts.
 Use stable IDs. The example below runs with `server` on the Python import path.
 
@@ -75,16 +122,19 @@ unknown, defer the import. An import cannot replace different progress.
 
 ## Storage and recovery
 
-The directory contains `lightkeeper-progress.json`, a persistent lock file and
-one previous distinct generation. Each update validates JSON types and the
+Standalone directories use `lightkeeper-progress.json`. The gate uses its
+selected character file. Both have a persistent lock file and a previous
+generation. Each update validates JSON types and the
 section layout, checks the previous bytes under a process lock, flushes a
 temporary file on the same volume, then replaces the primary. A revision
 distinguishes intervening edits even when values change back. Unknown fields
 within the supported version survive. Feature owners validate the contents of
 their sections. Incompatible versions and malformed files fail closed.
 
-If a primary is damaged, keep it. Inspect the output of
-`Profile.recover_to(source_directory, new_directory)` before selecting it. This
+If a primary is damaged, keep it. For a character file, use
+`progress.game.GameProfile.recover_to(source_file, new_file)`. For standalone
+profiles, use `Profile.recover_to(source_directory, new_directory)`. Inspect
+the output before selecting it. Recovery
 copies the validated previous generation to a separate directory and never
 overwrites an existing profile. The newest action may be missing. A pending
 file alone cannot prove a commit succeeded. The lock coordinates cooperating
@@ -93,10 +143,12 @@ remain untested.
 
 ## Verification
 
-Run from the repository root with Python 3.12 or newer.
+Run the full server suite from the repository root with Python 3.14. It uses
+temporary profiles and synthetic objectives, without launching a game or
+binding a network listener.
 
 ```text
-python -IB -m unittest discover -s server/tests -p "test_progress*.py" -v
+python -IB -m unittest discover -s server/tests -p "test_*.py" -v
 ```
 
 The tests use temporary profiles and synthetic mission definitions. They cover
