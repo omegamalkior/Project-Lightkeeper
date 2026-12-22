@@ -65,6 +65,33 @@ still says `defeat`, yet it accepts a hit. No existing revive action caused this
 A new encounter also starts healthy, which is a separate operation from restoring
 the player in the current encounter.
 
+## Which clock can already restore health?
+
+The [standalone arena bridge](https://github.com/omegamalkior/Project-Lightkeeper/blob/8638679b9d90862745836c4c91129cffd38b1501/server/arena_combat.py)
+can restore an actor's original HP and shield when the match advances.
+To test it, use two trusted local checkouts. The first should contain the patrol at
+`38e73fc`. The second should contain the arena at `8638679`. From the branch
+containing this note, run:
+
+```sh
+python -I -B tools/check_patrol_return.py path/to/patrol path/to/arena
+```
+
+The check runs the two simulations together in memory. They do not need a
+merged checkout. Both Windows hosts produced these results:
+
+| Owner of the lethal hit | Outcome |
+| --- | --- |
+| Arena bridge, using the patrol's actors | The match clock advanced while combat was stopped. On the due tick the bridge restored the original HP and shield. New damage worked. Repeating the tick did not heal new damage. Replaying the original lethal event did not count twice. |
+| Patrol acting independently, using the same actor objects as the arena | The patrol recorded defeat. The arena recorded zero deaths and zero returns. Advancing the match alone did not recover the player. |
+
+The second case is a negative control. Sharing the actors does not connect the
+damage and recovery paths. The next integration test should route exactly one
+authoritative defeat to the selected recovery policy and synchronize the
+encounter state on return. Keep teammate rescue and checkpoint selection
+separate from competitive scoring. No branch tested here wires this pair into
+a playable client session.
+
 ## Acceptance checks for a recovery change
 
 1. Keep recovery time advancing after combat ends. Give one owner responsibility
