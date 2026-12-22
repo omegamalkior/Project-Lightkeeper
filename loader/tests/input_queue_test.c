@@ -226,7 +226,7 @@ static void check_drag(in_queue *q) {
         }
         sh_AInputQueue_finishEvent(q, e, 1);
     }
-    CHECK(moves == QUEUE_LIMIT - 2 && ups == 1 && !tokens && !reserved_ups);
+    CHECK(moves == QUEUE_LIMIT - COMBO_SLOTS - 2 && ups == 1 && !tokens && !reserved_ups);
 
     // Windows can report a real pointer release outside the left edge.
     input_touch(0, 30, 80);
@@ -243,11 +243,12 @@ static void check_drag(in_queue *q) {
     }
     CHECK(ups == 1 && !tokens && !reserved_ups);
 
+    // Fill with scroll events (repeats now yield space for taps).
     // Never move an earlier sample across an intervening key.
     input_touch(0, 1, 2);
     input_touch(2, 3, 4);
     input_key(30, true, 0);
-    for (int i = 0; i < QUEUE_LIMIT; ++i) input_key(30, true, 1);
+    for (int i = 0; i < QUEUE_LIMIT; ++i) input_scroll(0, 0, 1);
     input_touch(2, 5, 6);
     input_key(30, false, 0);
     input_touch_capture_lost(); // lost capture
@@ -365,9 +366,55 @@ static void check_steering_boundaries(in_queue *q) {
 }
 
 
+// A held direction or long virtual-stick drag must leave room for sprint
+// and two discrete button taps, including when the hold was consumed already.
+static void check_movement_combo(in_queue *q, bool drag, bool consumed) {
+    in_event *e;
+    if (drag) input_touch(0, 30, 900);
+    else input_key(51, true, 0);
+    if (consumed) {
+        if (sh_AInputQueue_getEvent(q, &e) != 0) { CHECK(false); return; }
+        sh_AInputQueue_finishEvent(q, e, 1);
+    }
+    for (int i = 0; i < 1024; ++i) {
+        if (drag) input_touch(2, 30, 900 - i * 0.5f);
+        else input_key(51, true, 1);
+    }
+    input_key(59, true, 0);
+    for (int i = 0; i < 2; ++i) {
+        input_key(62, true, 0);
+        input_key(62, false, 0);
+    }
+    input_key(59, false, 0);
+    if (drag) input_touch_capture_lost();
+    else input_key(51, false, 0);
+    const int expected[] = {59, 62, -62, 62, -62, -59};
+    size_t count = 0;
+    int releases = 0;
+    CHECK(tokens <= QUEUE_LIMIT && !reserved_ups);
+    while (sh_AInputQueue_getEvent(q, &e) == 0) {
+        if (e->type == 1 && e->keycode != 51) {
+            int code = e->action ? -e->keycode : e->keycode;
+            CHECK(count < _countof(expected) && expected[count] == code);
+            count++;
+        } else if (e->action == 1) {
+            if (drag) CHECK(e->y[0] == 388.5f);
+            releases++;
+        }
+        sh_AInputQueue_finishEvent(q, e, 1);
+    }
+    CHECK(count == _countof(expected));
+    CHECK(releases == 1 && !tokens);
+}
+
+
 int main(void) {
     in_queue *q = input_queue();
     InterlockedExchange(&g_queue_live, 1); // attachLooper would poll physical devices
+    for (int drag = 0; drag < 2; ++drag) {
+        check_movement_combo(q, drag, false);
+        check_movement_combo(q, drag, true);
+    }
     check_steering(q);
     check_steering_boundaries(q);
     check_drag(q);
@@ -424,7 +471,7 @@ int main(void) {
     sh_AInputQueue_finishEvent(q, e, 1);
     for (int i = 0; i < 4096; ++i) input_touch(2, i, 20);
     input_touch_capture_lost();  // lost capture
-    CHECK(tokens == 512);
+    CHECK(tokens == QUEUE_LIMIT - COMBO_SLOTS);
     int ups = 0;
     while (sh_AInputQueue_getEvent(q, &e) == 0) {
         if (e->action == 1) {

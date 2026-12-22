@@ -54,7 +54,9 @@ static int64_t now_ns(void) {
 
 // Protected by g_queue.lock. A press costs one slot now and reserves one for
 // its release, even if the engine consumes the press before the release arrives.
-enum { QUEUE_LIMIT = 512 };
+// Leave space for a modifier and two taps, including all three releases.
+// Only expendable repeats and adjacent drag updates yield these slots.
+enum { QUEUE_LIMIT = 512, COMBO_SLOTS = 6 };
 static int reserved_ups;
 static bool keys_down[256];  // input_keycode_from_vk returns codes below 256
 static bool g_touching;
@@ -74,7 +76,7 @@ static bool admit_event(in_event *e, int pad_delta) {
     if (e->source == 0x101) {
         if ((unsigned)e->keycode >= sizeof keys_down / sizeof keys_down[0]) return false;
         held = &keys_down[e->keycode];
-        if (e->repeat && !*held) return false;  // the initial press was dropped
+        if (e->repeat && (!*held || available <= COMBO_SLOTS)) return false;
     } else if (e->source == 0x1002) {
         held = &g_touching;
         if (e->action == TOUCH_CAPTURE_LOST) {
@@ -85,6 +87,7 @@ static bool admit_event(in_event *e, int pad_delta) {
         if (e->action == 2 && !*held) return false;
         g_last_x = e->x[0];
         g_last_y = e->y[0];
+
     }
     if (held && e->action == 1) {
         if (!*held) return false;
@@ -117,22 +120,23 @@ static bool enqueue(in_event *e, int pad_delta) {
         free(e);
         return true;
     }
-    if (!admit_event(e, pad_delta)) {
-        // A long drag can fill the queue before reaching its target. Replace
-        // only an adjacent move from the same contact, never a press or key.
-        // The existing queue entry already owns its semaphore token.
-        in_event *tail = g_queue.tail;
-        bool replace = g_touching && e->source == 0x1002 && e->action == 2 &&
-                       tail && tail->source == e->source && tail->device == e->device &&
-                       tail->action == 2 && tail->ids[0] == e->ids[0];
-        if (replace) {
-            tail->x[0] = e->x[0];
-            tail->y[0] = e->y[0];
-            tail->time_ns = e->time_ns;
-        }
+    // Keep the latest drag position without spending the last slots on
+    // successive moves. Never replace a sample across an intervening event.
+    if (g_queue.pending + reserved_ups >= QUEUE_LIMIT - COMBO_SLOTS &&
+        g_touching && e->source == 0x1002 && e->action == 2 && last &&
+        last->source == e->source && last->device == e->device &&
+        last->action == 2 && last->ids[0] == e->ids[0]) {
+        g_last_x = last->x[0] = e->x[0];
+        g_last_y = last->y[0] = e->y[0];
+        last->time_ns = e->time_ns;
         ReleaseSRWLockExclusive(&g_queue.lock);
         free(e);
-        return replace;
+        return true;
+    }
+    if (!admit_event(e, pad_delta)) {
+        ReleaseSRWLockExclusive(&g_queue.lock);
+        free(e);
+        return false;
     }
     if (g_queue.tail) g_queue.tail->next = e; else g_queue.head = e;
     g_queue.tail = e;

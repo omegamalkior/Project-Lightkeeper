@@ -157,3 +157,19 @@ pressure, a reversal, a button hold, a trigger swap and a stop. It also
 checks diagonal travel, separate controllers and normal queue behavior.
 The button and triggers are synthetic examples. Verify acceleration, any
 braking action and dismount bindings in a playable scene before mapping them.
+
+## Holding movement while jumping or sliding
+
+A long keyboard repeat or continuous touch drag could use all available
+queue slots before a modifier and two quick taps reached the reader.
+The last six free slots now take priority over auto-repeat and consecutive
+moves from one drag. This gives three presses and their releases room in
+that case. Separate presses still produce separate events. Other traffic
+can still exhaust capacity.
+
+The standalone queue test checks a held key and a virtual stick drag with
+the initial press both pending and already read. It verifies the order of
+the modifier, both taps and all releases. In a playable scene, record the
+sprint trigger, sprint mode, hold-to-double-jump and independent slide
+settings before comparing behavior. Input order alone cannot verify a
+landing, a sprint transition or a slide.
