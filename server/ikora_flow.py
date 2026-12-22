@@ -73,8 +73,11 @@ def active_step(flow, task_data):
         if not isinstance(entry, Mapping) or type(entry.get("finished")) is not bool:
             raise Unresolved("Unknown node state")
         if not entry["finished"]:
-            active.append(entry.get("nodeID"))
-    node = _one(active)
+            active.append(entry)
+    if len(active) != 1:
+        raise Unresolved("Expected one active journal node")
+    entry = active[0]
+    node = entry.get("nodeID")
     done = _current(task_data, node).get("finishIdxs")
     if not isinstance(done, (list, tuple)) or any(type(i) is not int for i in done):
         raise Unresolved("Unknown objective history")
@@ -83,6 +86,13 @@ def active_step(flow, task_data):
         if step.node == node:
             if len(earlier) != len(done) or earlier != set(done):
                 raise Unresolved("History does not match the active objective")
+            # Older snapshots omit one or both indices. Check every supplied
+            # value against the linked node, including after a reconnect.
+            indices = task.get("currentNodeIdxs", (step.index,))
+            if (positive(entry.get("idx", step.index)) != step.index or
+                    not isinstance(indices, (list, tuple)) or len(indices) != 1 or
+                    positive(indices[0]) != step.index):
+                raise Unresolved("Journal indices disagree with the active objective")
             return step
         earlier.add(step.index)
     raise Unresolved("The journal node is outside the task path")

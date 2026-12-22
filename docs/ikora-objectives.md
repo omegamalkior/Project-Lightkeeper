@@ -37,8 +37,10 @@ on the target build. Keep game files and generated tables outside the repo.
    rules separately. `route(flow)` walks the directed edges and verifies each
    inbound link. `active_step(flow, task_data)` requires the accepted task,
    one current node, explicit finished flags and a complete list of earlier
-   indices. Reject partial or ambiguous snapshots. Branching quests require
-   another policy.
+   indices. Older journal rows may omit numeric indices. When present, the
+   active node's `idx` and the sole value of `currentNodeIdxs` must each match
+   the route. Reject stale or ambiguous snapshots before displaying a marker
+   or planning a grant. Branching quests require another policy.
 2. For arrival, pass `arrival_target` the current position map keyed by scene
    and placement. The map must include world updates. Never substitute the
    static position field on an entity target. The world owner still needs

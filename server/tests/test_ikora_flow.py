@@ -74,6 +74,38 @@ class FlowTests(unittest.TestCase):
                               target={"name": "market", "entity": ["desk"]},
                               position=(100, 200, 300))
 
+    def test_first_objective_requires_agreement_with_supplied_indices(self):
+        self.arrival_data()
+        placement = {("market", "desk"): [1, 2, 3]}
+        for index, current in ((7, [2]), (2, [7]), (7, [7]), (2, [2, 7]),
+                               (2, []), (None, [2]), (2, None), (2.0, [2]), (2, [2.0])):
+            data = book()
+            row = data[TASK]
+            row["nodeMap"]["talk"]["idx"] = index
+            row["currentNodeIdxs"] = current
+            with self.subTest(index=index, current=current), self.assertRaises(Unresolved):
+                arrival_target(data, self.flow, placement)
+
+    def test_current_and_legacy_journals_resolve_the_same_step(self):
+        for key, done, index in (("talk", [], 2), ("join", [2], 7), ("prepare", [2, 7], 3)):
+            data = book(key, done)
+            expected = active_step(self.flow, data)
+            row = data[TASK]
+            row["currentNodeIdxs"] = [index]
+            self.assertEqual(active_step(self.flow, data), expected)
+            row["nodeMap"][key]["idx"] = index
+            before = deepcopy(data)
+            self.assertEqual(active_step(self.flow, data), expected)
+            self.assertEqual(data, before)
+            del row["currentNodeIdxs"]
+            self.assertEqual(active_step(self.flow, data), expected)
+
+    def test_join_refuses_a_stale_first_objective_index(self):
+        data = book("join", [2])
+        data[TASK]["currentNodeIdxs"] = [2]
+        with self.assertRaises(Unresolved):
+            active_step(self.flow, data)
+
     def test_entity_target_uses_current_placement_instead_of_node_position(self):
         self.arrival_data()
         current = {("market", "desk"): [1, 2, 3], ("hall", "desk"): [8, 9, 10]}
