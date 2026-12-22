@@ -8,7 +8,7 @@
 
 | Path | Verified scope | Remaining question |
 | --- | --- | --- |
-| [Official main](https://github.com/KIexster/Project-Lightkeeper/tree/3b54ebc635b5425467650867d1391f64d5a718a6) and [fork main](https://github.com/omegamalkior/Project-Lightkeeper/tree/61e2f96ab13d53a2cde6de405530d3a49ccd27b9) | The server sources differ. I found no general quest selector or objective-to-marker update path in either main. | Does the client acquire a real active objective and destination during ordinary play? |
+| [Official main](https://github.com/KIexster/Project-Lightkeeper/tree/b9bf053e418efd409389c5855d32851868adeadd) and [fork main](https://github.com/omegamalkior/Project-Lightkeeper/tree/61e2f96ab13d53a2cde6de405530d3a49ccd27b9) | Official map travel and NPC creation affect marker lifetimes. Neither main supplies the ordered snapshot consumer tested below. | Does the client acquire a real active objective and destination during ordinary play? |
 | [Journal experiment](https://github.com/omegamalkior/Project-Lightkeeper/blob/bb9f0beac1e6478f4ae9fd73f37cc9fc4d2f1bca/server/ikora_journal.py#L106-L126) | The optional path now supplies one unfinished objective. This supersedes the earlier empty node map. A completion request alone does not advance the quest. | Confirm that the journal and HUD select the same live placement on entry and reconnect. |
 | [Companion panel](https://github.com/omegamalkior/Project-Lightkeeper/blob/2805b909474ea3b5a3fd4e2285724ec28a8f08d9/server/walk.py#L39-L71) | One preselected mission uses step positions, distance text and offsets. Disposable checks exercise the actual Python prompt and progression rules. | No native HUD, unrestricted quest switching, multi-map travel or moving target was exercised. |
 | [Checkpoint experiment](https://github.com/omegamalkior/Project-Lightkeeper/blob/54d04fb1986093b1847175d52825f85151b26b0b/server/progress/checkpoint.py) | Checks objective progress and location against a supplied definition. | The most recently saved mission can differ from the one the player chose to track. |
@@ -41,6 +41,25 @@ Using the [checklist resolver](https://github.com/omegamalkior/Project-Lightkeep
 | With the objective active, deliver the X = 0 snapshot after X = 42 | Returned X = 0 again |
 
 The resolver consumes the snapshot it receives. The caller must discard older updates and separate local markers from off-map guidance. In a combined test, leave and re-enter the scene, then deliver a delayed update from the earlier scene instance. Check that it cannot overwrite the current target. This isolated result does not establish an in-game defect.
+
+## Test delayed deliveries · PL-1733
+
+The [isolated validator](../tools/check_waypoint_order.py) adds ordering around the existing resolver. It changes no shared runtime code. Use Python 3.10+ with an existing trusted [mission-list checkout](https://github.com/omegamalkior/Project-Lightkeeper/tree/6d8af306e61c22ac24e593031f01d552cc6cf5fa) in `../mission-list`. Run from the checkout containing this note. Use isolated mode to avoid importing unrelated tools.
+
+```sh
+python -I -B tools/check_waypoint_order.py ../mission-list --unguarded
+python -I -B tools/check_waypoint_order.py ../mission-list
+python -I -B -m unittest discover -s ../mission-list/server/tests -p test_ikora_flow.py
+```
+
+The first command is the negative control. It deliberately fails 8 of 11 checks. The guarded run passed all 11, including all 720 permutations of six deliveries. Each intermediate marker was compared with the first maximum sequence for the current selection. All 27 resolver tests passed on the pinned checkout.
+
+* Sequence 2 placed the marker at X = 42. A late sequence 1 at X = 0 used to move it back. The guard keeps 42.
+* Switching objectives or re-entering a scene starts a fresh subscription. Capture that identity at registration. A delayed message from the retired subscription cannot update the replacement, even with a higher counter and the same placement.
+* A new snapshot without the target clears the marker and advances the last accepted sequence. Late coordinates cannot restore it. A newer valid snapshot can.
+* The resolver accepts complete snapshots without any sequence argument. For this validator, sequence numbers are nonnegative integers per subscription. Equal numbers are duplicate deliveries. The first accepted value wins, including a missing target. Validate that assumption against the producer before connecting it to live updates.
+
+The check assumes serialized delivery and a trusted selection change. It cannot distinguish stale coordinates already bundled into a newly numbered snapshot. The world and HUD owners still need to verify the subscription boundary, source ordering and actual marker display together.
 
 ## Next acceptance test
 
