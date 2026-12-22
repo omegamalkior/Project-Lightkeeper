@@ -20,67 +20,70 @@ class FishingTests(unittest.TestCase):
         self.open = lambda: gate.GateDb(path)
         self.db = self.open()
         self.db.add_avatar({"roleid": "a", "fishing": {
-            "fish": {"fixture": 9}, "tokens": 0, "makeshift": 0,
+            "fish": {"5800999": 9}, "tokens": 0, "makeshift": 0,
             "week": 1, "earned": 0, "bundles": 0, "receipts": {},
         }})
         self.db.add_avatar({"roleid": "b"})
         self.default = FishingShop()
-        self.shop = FishingShop({"fixture": 7}, 35)  # synthetic test policy only
+        self.shop = FishingShop({"5800999": 7}, 35)  # synthetic test policy only
 
     def balances(self, db):
-        bag = db.data["avatars"]["a"]["fishing"]
-        return bag["fish"]["fixture"], bag["tokens"], bag["makeshift"]
+        import fishing_inventory as inventory
+        bag = inventory.snapshot(db, "a", 2)
+        return tuple(inventory.quantity(bag, item) for item in
+                     ("5800999", inventory.ANGLER_TOKEN, inventory.MAKESHIFT_BAIT))
 
     def test_new_angler(self):
         for receipt in ("first", "second"):
-            self.assertTrue(self.shop.record_catch(self.db, "b", receipt, 1, "fixture"))
-            self.assertFalse(self.shop.record_catch(self.db, "b", receipt, 1, "fixture"))
-        self.shop.sell(self.open(), "b", "sale", 1, "fixture", 2)
+            self.assertTrue(self.shop.record_catch(self.db, "b", receipt, 1, "5800999"))
+            self.assertFalse(self.shop.record_catch(self.db, "b", receipt, 1, "5800999"))
+        self.shop.sell(self.open(), "b", "sale", 1, "5800999", 2)
         self.default.buy_makeshift(self.open(), "b", "bait", 1)
-        bag = self.open().data["avatars"]["b"]["fishing"]
-        self.assertEqual((bag["fish"]["fixture"], bag["tokens"], bag["makeshift"]), (0, 4, 5))
+        bag = self.open().data["equipment_v1"]["b"]
+        self.assertEqual(bag["items"], {"2500017": 4, "5810001": 5})
         self.assertEqual(self.balances(self.open()), (9, 0, 0))
 
     def test_restart_and_duplicate(self):
-        self.assertTrue(self.shop.sell(self.db, "a", "s", 1, "fixture", 2))
+        self.assertTrue(self.shop.sell(self.db, "a", "s", 1, "5800999", 2))
         self.assertEqual(self.balances(self.open()), (7, 14, 0))
         self.assertTrue(self.default.buy_makeshift(self.db, "a", "p", 1))
         db = self.open()
-        self.assertFalse(self.shop.sell(db, "a", "s", 1, "fixture", 2))
+        self.assertFalse(self.shop.sell(db, "a", "s", 1, "5800999", 2))
         self.assertFalse(self.default.buy_makeshift(db, "a", "p", 2))
         with self.assertRaises(ValueError):
-            self.shop.sell(db, "a", "p", 2, "fixture")
+            self.shop.sell(db, "a", "p", 2, "5800999")
         self.assertEqual(self.balances(self.open()), (7, 4, 5))
 
     def test_rejections(self):
-        for shop, fish, n in [(self.default, "fixture", 1), (self.shop, "unknown", 1),
-                              (self.shop, "fixture", 10), (self.shop, "fixture", True),
-                              (self.shop, "fixture", 0), (self.shop, "fixture", -1)]:
+        for shop, fish, n in [(self.default, "5800999", 1), (self.shop, "unknown", 1),
+                              (self.shop, "5800999", 10), (self.shop, "5800999", True),
+                              (self.shop, "5800999", 0), (self.shop, "5800999", -1)]:
             with self.assertRaises(ValueError):
                 shop.sell(self.db, "a", "s", 1, fish, n)
         for role in ("a", "b"):
             with self.assertRaises(ValueError):
                 self.default.buy_makeshift(self.db, role, "p", 1)
         self.assertNotIn("fishing", self.db.data["avatars"]["b"])
+        self.assertNotIn("equipment_v1", self.db.data)
         self.assertEqual(self.balances(self.open()), (9, 0, 0))
 
     def test_limits(self):
-        self.shop.sell(self.db, "a", "s", 1, "fixture", 5)
+        self.shop.sell(self.db, "a", "s", 1, "5800999", 5)
         for receipt in ("one", "two"):
             self.default.buy_makeshift(self.db, "a", receipt, 1)
         db = self.open()
         with self.assertRaisesRegex(ValueError, "purchase limit"):
             self.default.buy_makeshift(db, "a", "three", 1)
         with self.assertRaisesRegex(ValueError, "token limit"):
-            self.shop.sell(db, "a", "more", 1, "fixture")
+            self.shop.sell(db, "a", "more", 1, "5800999")
         self.default.buy_makeshift(db, "a", "three", 2)
-        self.shop.sell(db, "a", "more", 2, "fixture")
+        self.shop.sell(db, "a", "more", 2, "5800999")
         with self.assertRaisesRegex(ValueError, "period"):
             self.default.buy_makeshift(db, "a", "old", 1)
         self.assertEqual(self.balances(self.open()), (3, 12, 15))
 
     def test_failed_writes_and_retry(self):
-        for action in (lambda: self.shop.sell(self.db, "a", "s", 1, "fixture", 2),
+        for action in (lambda: self.shop.sell(self.db, "a", "s", 1, "5800999", 2),
                        lambda: self.default.buy_makeshift(self.db, "a", "p", 1)):
             before = self.open().data
             with patch.object(os, "replace", side_effect=OSError("disk")), self.assertRaises(OSError):
@@ -92,7 +95,7 @@ class FishingTests(unittest.TestCase):
         self.assertEqual(self.balances(self.open()), (7, 4, 5))
 
     def test_stale_buyer(self):
-        self.shop.sell(self.db, "a", "s", 1, "fixture", 3)
+        self.shop.sell(self.db, "a", "s", 1, "5800999", 3)
         stale = self.open()
         self.default.buy_makeshift(self.db, "a", "p", 1)
         with self.assertRaises(RuntimeError):

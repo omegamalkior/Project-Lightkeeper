@@ -2,63 +2,95 @@
 from dataclasses import dataclass, field
 from typing import Mapping
 
+import fishing_inventory as inventory
+from fishing_inventory import ANGLER_TOKEN, MAKESHIFT_BAIT, count as _count
 
-def _count(value, minimum=0):
-    if type(value) is not int or value < minimum:
-        raise ValueError("Invalid fishing quantity or period")
-    return value
+FISHING_SHOP = 110
+MAKESHIFT_OFFER = 11020
+TOKEN_PRICE = 10
+BAIT_PER_BUNDLE = 5
+WEEKLY_BUNDLES = 2
+
+
+def _fish(item):
+    if not inventory.is_fish(item):
+        raise ValueError("Invalid catch ID")
 
 
 @dataclass(frozen=True)
 class FishingShop:
-    # September and October 2025 screenshots, see docs/haven-fishing.md.
-    # No default sale price or weekly earnings cap has been established.
+    # Load per-item prices from the operator's own local catalog. Never
+    # derive a price from the display name, rarity, weight or stack size.
     payouts: Mapping[str, int] = field(default_factory=dict)
     weekly_cap: int | None = None
 
     def record_catch(self, db, role, receipt, week, fish):
         """Accept one confirmed catch from a local completion handler only."""
-        if not isinstance(fish, str) or not fish.strip():
-            raise ValueError("Missing fish type")
+        _fish(fish)
 
         def award(bag):
-            bag["fish"][fish] = _count(bag["fish"].get(fish, 0)) + 1
+            inventory.give(bag, fish, 1)
 
         return _apply(db, role, receipt, week, ["catch", fish], award)
 
     def sell(self, db, role, receipt, week, fish, quantity=1):
         """Sell only an owned, priced stack. Never silently forfeit excess tokens."""
-        if not isinstance(fish, str) or not fish:
-            raise ValueError("Missing fish type")
-        _count(quantity, 1)
+        _fish(fish)
+        return self.sell_stacks(db, role, receipt, week, {fish: quantity})
+
+    def quote(self, bag, stacks):
+        """Check the full proposed basket before removing a single fish."""
+        if not isinstance(stacks, dict) or not stacks or len(stacks) > 128:
+            raise ValueError("Invalid basket")
+        reward = 0
+        for fish, quantity in stacks.items():
+            _fish(fish)
+            if inventory.quantity(bag, fish) < _count(quantity, 1):
+                raise ValueError("Insufficient fish")
+            reward += quantity * _count(self.payouts.get(fish), 1)
+        earned = _count(bag["fishing"]["earned"])
+        if self.weekly_cap is not None and earned + reward > _count(self.weekly_cap, 1):
+            raise ValueError("Weekly token limit")
+        if inventory.quantity(bag, ANGLER_TOKEN) + reward > inventory.TOKEN_HOLD_LIMIT:
+            raise ValueError("Angler Token inventory full")
+        return reward
+
+    def sell_stacks(self, db, role, receipt, week, stacks):
+        if not isinstance(stacks, dict) or not 0 < len(stacks) <= 128:
+            raise ValueError("Invalid basket")
+        for item, quantity in stacks.items():
+            _fish(item)
+            _count(quantity, 1)
+        ordered = sorted(stacks.items())
+        # Preserve receipt compatibility with the original one-stack API.
+        operation = (["sell", *ordered[0]] if len(ordered) == 1 else
+                     ["sell_many", [list(pair) for pair in ordered]])
 
         def sale(bag):
-            price = _count(self.payouts.get(fish), 1)
-            cap = _count(self.weekly_cap, 1)
-            owned = _count(bag["fish"].get(fish, 0))
-            if owned < quantity:
-                raise ValueError("Insufficient fish")
-            reward = quantity * price
-            if _count(bag["earned"]) + reward > cap:
-                raise ValueError("Weekly token limit")
-            bag["fish"][fish] = owned - quantity
-            bag["earned"] += reward
-            bag["tokens"] = _count(bag["tokens"]) + reward
+            reward = self.quote(bag, dict(ordered))
+            for fish, quantity in ordered:
+                inventory.take(bag, fish, quantity)
+            bag["fishing"]["earned"] += reward
+            inventory.give(bag, ANGLER_TOKEN, reward)
 
-        return _apply(db, role, receipt, week, ["sell", fish, quantity], sale)
+        return _apply(db, role, receipt, week, operation, sale)
 
-    def buy_makeshift(self, db, role, receipt, week):
-        """Buy one five-piece bundle at the documented token offer."""
+    def buy_makeshift(self, db, role, receipt, week, bundles=1):
+        """Charge the token offer only. Other offers have different prerequisites."""
+        _count(bundles, 1)
+        cost = bundles * TOKEN_PRICE
+
         def purchase(bag):
-            if _count(bag["tokens"]) < 10:
+            if inventory.quantity(bag, ANGLER_TOKEN) < cost:
                 raise ValueError("Insufficient Angler Tokens")
-            if _count(bag["bundles"]) >= 2:
+            if _count(bag["fishing"]["bundles"]) + bundles > WEEKLY_BUNDLES:
                 raise ValueError("Weekly purchase limit")
-            bag["tokens"] -= 10
-            bag["bundles"] += 1
-            bag["makeshift"] = _count(bag["makeshift"]) + 5
+            inventory.take(bag, ANGLER_TOKEN, cost)
+            bag["fishing"]["bundles"] += bundles
+            inventory.give(bag, MAKESHIFT_BAIT, BAIT_PER_BUNDLE * bundles)
 
-        return _apply(db, role, receipt, week, ["makeshift"], purchase)
+        operation = ["makeshift"] if bundles == 1 else ["makeshift", bundles]
+        return _apply(db, role, receipt, week, operation, purchase)
 
 
 def _apply(db, role, receipt, week, operation, change):
@@ -67,22 +99,11 @@ def _apply(db, role, receipt, week, operation, change):
         raise ValueError("Missing transaction ID")
 
     def stage(state):
-        avatar = state["avatars"][str(role)]
-        bag = avatar.setdefault("fishing", {
-            "fish": {}, "tokens": 0, "makeshift": 0, "receipts": {},
-            "week": week, "earned": 0, "bundles": 0,
-        })
-        receipts = bag["receipts"]
-        if receipt in receipts:
-            if receipts[receipt] != operation:
-                raise ValueError("Transaction ID reused for a different operation")
+        bag = inventory.stage(state, role, week, receipt, operation)
+        if bag is None:
             return False
-        if week < _count(bag["week"]):
-            raise ValueError("Outdated period")
-        if week > bag["week"]:
-            bag.update(week=week, earned=0, bundles=0)
         change(bag)
-        receipts[receipt] = operation
+        bag["fishing"]["receipts"][receipt] = operation
         return True
 
     return db.transact(stage)

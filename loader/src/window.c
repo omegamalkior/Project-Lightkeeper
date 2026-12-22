@@ -8,6 +8,8 @@ void input_touch(int action, float x, float y);
 void input_scroll(float x, float y, float vscroll);
 void input_key(int keycode, bool down, int repeat);
 int input_keycode_from_vk(unsigned vk);
+void fishing_attach(HWND window);
+BOOL fishing_command(HWND window, WPARAM command);
 
 static HWND g_hwnd;
 static HANDLE g_ready;
@@ -17,6 +19,9 @@ static int g_req_w = 1280, g_req_h = 720;
 
 static LRESULT CALLBACK wndproc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
     switch (msg) {
+    case WM_SYSCOMMAND:
+        if (fishing_command(h, wp)) return 0;
+        break;
     case WM_SIZE:
         if (wp == SIZE_MINIMIZED || !LOWORD(lp) || !HIWORD(lp)) return 0;  // keep the last real size
         InterlockedExchange(&g_cw, LOWORD(lp));
@@ -78,6 +83,7 @@ static DWORD WINAPI window_thread(void *p) {
     g_hwnd = CreateWindowExW(0, wc.lpszClassName, L"Destiny Rising (drloader)", style, CW_USEDEFAULT, CW_USEDEFAULT,
                              r.right - r.left, r.bottom - r.top, NULL, NULL, wc.hInstance, NULL);
     if (g_hwnd) {
+        fishing_attach(g_hwnd);
         RECT c;
         GetClientRect(g_hwnd, &c);
         g_cw = c.right; g_ch = c.bottom;

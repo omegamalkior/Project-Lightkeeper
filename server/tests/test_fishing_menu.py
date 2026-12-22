@@ -1,0 +1,215 @@
+"""Exercise the local menu without a game, network, user profile or permanent save."""
+import json
+import os
+from pathlib import Path
+import sys
+import tempfile
+import unittest
+from unittest.mock import patch
+
+
+class FishingInventoryTests(unittest.TestCase):
+    def setUp(self):
+        self.folder = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.save = self.folder / "test.json"
+        self.offer = self.folder / "offer.txt"
+        self.request = self.folder / "request.txt"
+        self.enterContext(patch.dict(os.environ, DRGATE_DB=str(self.save)))
+        os.environ.pop("LIGHTKEEPER_FISHING_RATES", None)
+        self.enterContext(patch.object(sys, "path", [str(Path(__file__).resolve().parents[1]), *sys.path]))
+        self.enterContext(patch.dict(sys.modules))
+        sys.modules.pop("gate", None)
+        import gate
+        from fishing_menu import FishingMenu
+        from fishing import FishingShop
+        self.Menu = FishingMenu
+        self.reload = lambda: gate.GateDb(self.save)
+        self.db = self.reload()
+        self.shop = FishingShop()
+        for key in ("1", "2"):
+            self.db.add_avatar({"roleid": key, "name": "Example"})
+        self.policy = self.folder / "rates.json"
+        self.policy.write_text(json.dumps({"week": 3, "weekly_cap": 24,
+                                           "payouts": {"5800998": 7, "5800999": 5}}))
+
+    def seed(self, items, **other):
+        self.db.data["equipment_v1"] = {"1": {"items": items, **other}}
+        self.db.save()
+
+    def items(self):
+        return self.reload().data["equipment_v1"]["1"]["items"]
+
+    def select(self, label):
+        ticket, *rows = self.offer.read_text(encoding="utf-8").splitlines()
+        choices = [row.split("\t")[0] for row in rows if label in row]
+        self.assertEqual(len(choices), 1, label)
+        self.assertNotEqual(choices[0], "0", label)
+        return (ticket + " " + choices[0] + "\n").encode()
+
+    def submit(self, menu, request):
+        self.request.write_bytes(request)
+        result = menu.poll()
+        self.assertFalse(self.request.exists())
+        return result
+
+    def test_pending_basket_and_purchase_reload(self):
+        self.seed({"5800998": 2, "5800999": 2, "other": 15},
+                  primary={"101": "a"}, weapons={"a": 301})
+        menu = self.Menu(self.db, 1, self.folder)
+        self.assertEqual(menu.owned_items(), {5800998: 2, 5800999: 2})
+        menu.propose_sale({5800998: 2, 5800999: 2})
+        request = self.select("Confirm inventory")
+        self.assertNotIn("2500017", self.items())
+        self.assertEqual(self.submit(menu, request), ("sale", 4))
+        self.assertIsNone(self.submit(menu, request))
+        self.assertEqual(self.items(), {"2500017": 24, "other": 15})
+        menu.propose_purchase(110, 11020, 2)
+        buy = self.select("Confirm 10")
+        self.assertEqual(self.submit(menu, buy), ("purchase", 2))
+        self.assertEqual(self.items(), {"2500017": 4, "5810001": 10, "other": 15})
+        restored = self.Menu(self.reload(), "1", self.folder)
+        self.assertIsNone(self.submit(restored, buy))
+        self.assertEqual(restored.owned_items(), {2500017: 4, 5810001: 10})
+        self.assertIn("(0 left)", self.offer.read_text())
+        self.assertEqual(self.Menu(self.reload(), "2", self.folder).owned_items(), {})
+        equipment = self.reload().data["equipment_v1"]["1"]
+        self.assertEqual(equipment["primary"], {"101": "a"})
+        self.assertEqual(equipment["weapons"], {"a": 301})
+
+    def test_wrong_offer_quantity_price_or_inventory(self):
+        self.seed({"5800998": 1, "2500017": 10})
+        menu = self.Menu(self.db, "1", self.folder)
+        saved = self.save.read_bytes()
+        for arg in ({}, {"5800998": 1}, {5800998: True}, {5800998: 0}, {5800998: -1},
+                    {5800998: 1, 5800999: 1}, {5800998: 2}, {2500017: 1}, [5800998, 1]):
+            with self.assertRaises(ValueError):
+                menu.propose_sale(arg)
+        for args in ((110, 11020, 2), (110, 11008, 1), (110, 11009, 1), (999, 11020, 1),
+                     (110, 11020, True), (110, 11020, -1), (110.0, 11020, 1)):
+            with self.assertRaises(ValueError):
+                menu.propose_purchase(*args)
+        self.assertNotIn("Confirm", self.offer.read_text())
+        self.assertEqual(self.save.read_bytes(), saved)
+
+    def test_failed_purchase_then_retry(self):
+        self.seed({"2500017": 10})
+        menu = self.Menu(self.db, 1, self.folder)
+        saved = self.save.read_bytes()
+        replace = os.replace
+
+        def fail(source, target):
+            if Path(target) == self.save:
+                raise OSError("test")
+            return replace(source, target)
+
+        with patch.object(os, "replace", fail):
+            self.assertIsNone(self.submit(menu, self.select("Buy 5")))
+        self.assertEqual(self.save.read_bytes(), saved)
+        self.assertEqual(menu.owned_items(), {2500017: 10})
+        self.assertEqual(self.submit(menu, self.select("Buy 5")), ("purchase", 1))
+        self.assertEqual(self.items(), {"5810001": 5})
+
+    def test_same_name_missing_label_and_external_rates(self):
+        self.seed({"5800998": 1, "5800999": 1, "5800997": 1})
+        path = self.folder / "external.json"
+        path.write_text(json.dumps({"payouts": {"5800998": 7, "5800999": 5, "5800997": 8}}))
+        os.environ["LIGHTKEEPER_FISHING_RATES"] = str(path)
+        catalog = self.folder / "names.json"
+        labels = {f"TID_CA.ItemData.{item}.useTypeDescription": "Sell"
+                  for item in ("5800997", "5800998", "5800999")}
+        for item in ("5800998", "5800999"):
+            labels[f"TID_CA.ClanFishData.{item}.name"] = "Shared label"
+        catalog.write_text(json.dumps(labels))
+        menu = self.Menu(self.db, 1, self.folder, catalog)
+        self.assertEqual(self.offer.read_text().count("Shared label"), 2)
+        self.assertNotIn("local limit", self.offer.read_text())
+        self.submit(menu, self.select("#5800999"))
+        self.submit(menu, self.select("#5800997"))
+        self.assertEqual(self.items(), {"5800998": 1, "2500017": 13})
+
+    def test_stale_selection_and_bad_request(self):
+        self.shop.record_catch(self.db, "1", "first", 3, "5800998")
+        menu = self.Menu(self.db, 1, self.folder)
+        request = self.select("#5800998")
+        self.shop.record_catch(self.db, "1", "second", 3, "5800999")
+        self.assertIsNone(self.submit(menu, request))
+        self.assertIsNone(self.submit(menu, (menu.ticket + " -1\n").encode()))
+        self.assertEqual(self.items(), {"5800998": 1, "5800999": 1})
+
+    def test_save_succeeded_but_offer_could_not_refresh(self):
+        self.seed({"2500017": 20})
+        menu = self.Menu(self.db, "1", self.folder)
+        self.request.write_bytes(self.select("Buy 5"))
+        with patch.object(menu, "publish", side_effect=OSError("interrupted")), self.assertRaises(OSError):
+            menu.poll()
+        self.assertEqual(self.items(), {"2500017": 10, "5810001": 5})
+        restarted = self.Menu(self.reload(), "1", self.folder)
+        self.assertIsNone(restarted.poll())
+        self.assertEqual(self.items(), {"2500017": 10, "5810001": 5})
+
+    def test_order_independent_replay_and_limit(self):
+        self.seed({"5800998": 2, "5800999": 2})
+        shop = self.Menu(self.db, "1", self.folder).shop
+        self.assertTrue(shop.sell_stacks(self.db, 1, "mix", 3, {"5800998": 1, "5800999": 1}))
+        self.assertFalse(shop.sell_stacks(self.reload(), 1, "mix", 4, {"5800999": 1, "5800998": 1}))
+        self.assertEqual(self.items(), {"2500017": 12, "5800998": 1, "5800999": 1})
+        with self.assertRaises(ValueError):
+            shop.sell_stacks(self.reload(), 1, "mix", 4, {"5800998": 1})
+        self.assertEqual(self.reload().data["equipment_v1"]["1"]["fishing"]["week"], 3)
+
+    def test_token_holding_limit_is_not_the_earnings_limit(self):
+        self.seed({"2500017": 999994, "5800999": 2})
+        menu = self.Menu(self.db, 1, self.folder)
+        self.submit(menu, self.select("#5800999"))
+        self.assertEqual(self.items(), {"2500017": 999999, "5800999": 1})
+        with self.assertRaisesRegex(ValueError, "inventory full"):
+            menu.propose_sale({5800999: 1})
+        self.submit(menu, self.select("Buy 5"))
+        menu.propose_sale({5800999: 1})
+        self.submit(menu, self.select("Confirm inventory"))
+        self.assertEqual(self.items(), {"2500017": 999994, "5810001": 5})
+
+    def test_malformed_legacy_stacks_are_not_imported(self):
+        self.db.data["avatars"]["1"]["fishing"] = {
+            "fish": {"5810002": 20}, "tokens": 10, "makeshift": 0,
+            "week": 0, "bundles": 0, "earned": 10, "receipts": {}}
+        self.db.save()
+        saved = self.save.read_bytes()
+        with self.assertRaisesRegex(ValueError, "legacy fish"):
+            self.shop.buy_makeshift(self.db, 1, "buy", 3)
+        self.assertEqual(self.save.read_bytes(), saved)
+
+    def test_conflicting_balances_fail_closed(self):
+        self.db.data["avatars"]["1"]["fishing"] = {
+            "fish": {}, "tokens": 7, "makeshift": 0, "week": 2, "bundles": 0,
+            "earned": 7, "receipts": {}}
+        self.seed({"2500017": 8})
+        with self.assertRaises(ValueError):
+            self.Menu(self.db, 1, self.folder)
+        self.assertEqual(self.items(), {"2500017": 8})
+
+    def test_no_rates_or_invalid_policy(self):
+        self.seed({"5800999": 2})
+        self.policy.unlink()
+        menu = self.Menu(self.db, 1, self.folder)
+        self.assertIn("Sales unavailable", self.offer.read_text())
+        self.assertFalse(menu.choices)
+        self.policy.write_text('{"payouts":{"5800998":true}}')
+        with self.assertRaises(ValueError):
+            self.Menu(self.db, 1, self.folder)
+
+    def test_cap_reached_and_period_change(self):
+        self.seed({"5800998": 3, "5800999": 1})
+        menu = self.Menu(self.db, "1", self.folder)
+        menu.propose_sale({5800998: 3})
+        self.submit(menu, self.select("Confirm inventory"))
+        self.submit(menu, self.select("Buy 5"))
+        self.assertIn("Over weekly limit", self.offer.read_text())
+        with self.assertRaises(ValueError):
+            menu.propose_sale({5800999: 1})
+        policy = json.loads(self.policy.read_text())
+        policy["week"] += 1
+        self.policy.write_text(json.dumps(policy))
+        menu = self.Menu(self.reload(), "1", self.folder)
+        self.submit(menu, self.select("#5800999"))
+        self.assertEqual(self.items(), {"2500017": 16, "5810001": 5})
