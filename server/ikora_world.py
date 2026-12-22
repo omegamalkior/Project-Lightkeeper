@@ -265,6 +265,11 @@ def role_grant(authorized_source, details, controls, role, owned):
             type(role.get("roleItem")) is not int or role["roleItem"] <= 0 or
             not isinstance(owned, Mapping)):
         raise Unresolved("Expected a verified formal role and the current roster")
+    # A selected character can appear before the formal roster is available.
+    # Looking for a role key in the enclosing player map would miss every owner.
+    if any(field in owned for field in ("Role_roleID", "Reliquary_nowReliquaryID",
+                                       "Role_roleData", "roleData", "roleID", "roleId")):
+        raise Unresolved("Expected the formal roster itself")
     if ROLE in owned:
         raise Unresolved("Existing role needs the duplicate reward policy")
     control = claim_control(authorized_source, controls)

@@ -58,10 +58,16 @@ on the target build. Keep game files and generated tables outside the repo.
 5. Use `stage_preview` only to identify the current stage. At the independently
    verified join event use `join_bundle` to resolve a formal role, supplies
    and one level-dependent weapon. Both helpers take the avatar's existing
-   claim controls. The inventory owner must validate the full bundle,
-   replacements, seasonal level, capacity and existing ownership. Commit
-   the roster, items, receipt and progress together. The receipt has to
-   survive a reconnect. Existing ownership needs a separate conversion rule.
+   claim controls. Pass the trusted formal roster itself as `owned`.
+   `Role_roleID` identifies the selection. Neither that field nor an enclosing
+   player map establishes ownership. If the roster is unavailable, wait for
+   it. An explicit empty roster is valid only when verified by its owner.
+   The inventory owner must validate the full bundle, replacements, seasonal
+   level, capacity and existing ownership. Commit the roster, items, receipt
+   and progress together at the join, before the preparation objective.
+   A completion-only checkpoint cannot represent this transition. Reopen
+   before preparation and check that replay pays nothing and leaves other
+   characters unchanged. Existing ownership needs a separate conversion rule.
 6. Use `preparation` for the chapter hint. Use `chapter_review` with trusted
    sets of completed and claimed target IDs, the current handbook level and
    the set of chapters still awaiting a reward. Its output lists incomplete

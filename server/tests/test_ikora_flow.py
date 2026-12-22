@@ -334,6 +334,25 @@ class RewardTests(unittest.TestCase):
         with self.assertRaises(Unresolved):
             self.plan(3)
 
+    def test_selection_or_nested_roster_cannot_authorize_a_join(self):
+        for player in ({"Role_roleID": ROLE}, {"Role_roleID": "other"},
+                       {"Reliquary_nowReliquaryID": 4},
+                       {"Role_roleData": {ROLE: {}}},
+                       {"Role_roleID": "other", "Role_roleData": {ROLE: {}}},
+                       {"roleData": {ROLE: {}}}, {"roleId": ROLE}, {"roleID": "other"}):
+            with self.subTest(player=player):
+                before = deepcopy(player)
+                with self.assertRaises(Unresolved):
+                    self.plan(owned=player)
+                self.assertEqual(player, before)
+
+    def test_only_the_formal_roster_with_the_joining_role_blocks_a_repeat(self):
+        roster = {"other": {}}
+        self.assertEqual(self.plan(owned=roster), self.plan(owned={}))
+        roster[ROLE] = {}
+        with self.assertRaises(Unresolved):
+            self.plan(owned=roster)
+
     def test_role_payment_requires_active_component_and_fresh_control(self):
         for changes in ({"task_data": book()}, {"task_data": book("prepare", [2, 7])},
                         {"claimed_controls": {51}}, {"claimed_controls": None},
