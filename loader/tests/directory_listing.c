@@ -15,6 +15,7 @@ void log_msg(int level, const char *tag, const char *fmt, ...) {}
 int elf_count(void) { abort(); }
 struct elf_lib *elf_get(int i) { abort(); }
 char *shim_strdup(const char *s) { abort(); }
+int64_t shim_clock_ns(int clk) { abort(); }  // epoll timeout dependency since PR 38
 int64_t net_fd_read(uintptr_t s, void *buf, size_t n, bool nb) { abort(); }
 int64_t net_fd_write(uintptr_t s, const void *buf, size_t n, bool nb) { abort(); }
 int net_fd_ready(uintptr_t s) { abort(); }
