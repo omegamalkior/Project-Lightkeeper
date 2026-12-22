@@ -11,7 +11,7 @@ from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from progress import Conflict, InvalidSave, Profile
-from progress.checkpoint import save_checkpoint
+from progress.checkpoint import save_checkpoint, set_reward_equipped
 
 
 def set_flag(draft):
@@ -185,7 +185,7 @@ class ProgressTest(unittest.TestCase):
         self.assertFalse(before.claimed("missions", "demo"))
         self.assertEqual(before.system("progress"), {})
         self.assertTrue(save_checkpoint(self.reopen(), 11, self.spec, FINAL, credit))
-        self.assertTrue(save_checkpoint(self.reopen(), 11, self.spec, dict(FINAL, equipped=False), credit))
+        self.assertTrue(set_reward_equipped(self.reopen(), 11, self.spec, False))
         raw = self.profile.path.read_bytes()
         script = """
 import sys
@@ -194,12 +194,31 @@ from test_progress import Profile, example, save_checkpoint, FINAL, credit
 profile = Profile(sys.argv[2])
 assert profile.read(11).claimed("missions", "demo")
 assert profile.read(11).system("progress")["count"] == 1
+assert not save_checkpoint(profile, 11, example(), FINAL, credit)
 assert not save_checkpoint(profile, 11, example(), dict(FINAL, equipped=False), credit)
+assert not profile.read(11).system("missions")["demo"]["equipped"]
 assert not profile.read(22).claimed("missions", "demo")
 """
         subprocess.run([sys.executable, "-IB", "-c", script, str(Path(__file__).resolve().parent),
                         str(self.directory)], check=True, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
         self.assertEqual(raw, self.profile.path.read_bytes())
+
+    def test_selection_and_replay_preserve_checkpoint_extensions(self):
+        save_checkpoint(self.profile, 11, self.spec, dict(PARTIAL, room={"opened": True}), credit)
+        with self.assertRaises(InvalidSave):
+            set_reward_equipped(self.profile, 11, self.spec, True)
+        save_checkpoint(self.profile, 11, self.spec, dict(step=1, line=1, position=[4, 5, 6]), credit)
+        self.assertEqual(self.reopen().read(11).system("missions")["demo"]["room"], {"opened": True})
+        save_checkpoint(self.profile, 11, self.spec, FINAL, credit)
+        self.assertTrue(set_reward_equipped(self.profile, 11, self.spec, False))
+        before = self.profile.path.read_bytes()
+        self.assertFalse(set_reward_equipped(self.profile, 11, self.spec, False))
+        self.assertFalse(save_checkpoint(self.profile, 11, self.spec, dict(FINAL, room={}), credit))
+        with self.assertRaises(InvalidSave):
+            set_reward_equipped(self.profile, 11, self.spec, 1)
+        self.assertEqual(self.profile.path.read_bytes(), before)
+        self.assertTrue(set_reward_equipped(self.profile, 11, self.spec, True))
+        self.assertEqual(self.reopen().read(11).system("missions")["demo"], dict(FINAL, room={"opened": True}))
 
     def test_invalid_checkpoint_never_grants_credit(self):
         before = self.profile.path.read_bytes()

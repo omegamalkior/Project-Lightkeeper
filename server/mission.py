@@ -5,6 +5,7 @@ import math
 from pathlib import Path
 import re
 
+from progress.checkpoint import set_reward_equipped
 from progress.world import read_position
 
 
@@ -193,8 +194,7 @@ def session_class(gate, mission):
             if record.get("unlocked") != mission.reward or type(enabled) is not bool:
                 return False
             if enabled != record.get("equipped"):
-                record["equipped"] = enabled
-                self._commit(record)
+                return set_reward_equipped(gate.DB.profile, self.role, mission, enabled)
             return True
 
     return MissionSession

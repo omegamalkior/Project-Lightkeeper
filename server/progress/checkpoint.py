@@ -5,6 +5,9 @@ import math
 from .store import check
 
 
+_CHECKPOINT_FIELDS = {"step", "line", "position", "unlocked", "target", "equipped"}
+
+
 def validate_checkpoint(definition, record):
     """The producer supplies its own mission definition. It is never serialized."""
     count = len(definition.steps)
@@ -68,9 +71,35 @@ def save_checkpoint(profile, role, definition, record, credit, *, imported_claim
             check(delta in (0, 1), "Cannot skip or rewind an objective")
             if old and not delta:
                 check(saved.get("line", 0) >= old.get("line", 0), "Cannot rewind dialogue")
+        # Replaying a completion must not restore an old equipment choice,
+        # position or extension field after a later edit.
+        if done and draft.claimed("missions", key):
+            check(old is not None and validate_checkpoint(definition, old),
+                  "Completion receipt has no valid checkpoint")
+            return False
+        if old:
+            for field, value in old.items():
+                if field not in _CHECKPOINT_FIELDS:
+                    saved.setdefault(field, value)
         missions[key] = saved
         if done and draft.claim("missions", key) and imported_claim is not True:
             check(credit(draft) is True, "Completion credit did not succeed")
         return True
 
     return profile.transact(role, write)
+
+
+def set_reward_equipped(profile, role, definition, enabled):
+    """Change only the selection on a completed mission in the current draft."""
+    check(type(enabled) is bool, "Invalid equipment selection")
+
+    def select(draft):
+        record = draft.system("missions").get(definition.key)
+        check(draft.claimed("missions", definition.key) and validate_checkpoint(definition, record),
+              "Mission reward has not been earned")
+        if record["equipped"] == enabled:
+            return False
+        record["equipped"] = enabled
+        return True
+
+    return profile.transact(role, select)

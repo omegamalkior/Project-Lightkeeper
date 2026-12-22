@@ -10,6 +10,7 @@ from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from progress import Conflict, InvalidSave
+from progress.checkpoint import set_reward_equipped
 from progress.game import CharacterStore, GameProfile, METADATA
 from progress.world import Checkpoints
 
@@ -190,7 +191,9 @@ class GameProfileTest(unittest.TestCase):
         self.assertEqual(fresh.resume_mission(11, self.quest), FINAL)
         self.assertTrue(fresh.profile.read(11).claimed("missions", self.quest.key))
         self.assertFalse(fresh.save_mission(11, self.quest, FINAL))
-        self.assertTrue(fresh.save_mission(11, self.quest, dict(FINAL, equipped=False)))
+        self.assertTrue(set_reward_equipped(fresh.profile, 11, self.quest, False))
+        self.assertFalse(self.reopen().save_mission(11, self.quest, FINAL))
+        self.assertFalse(self.reopen().resume_mission(11, self.quest)["equipped"])
         self.assertEqual(self.reopen().avatars()["11"]["pub_info"]["teamLevel"], 2)
         self.assertEqual(self.reopen().data["team_progress"]["11"]["receipts"], {"mission:demo": 100})
 

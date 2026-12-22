@@ -115,6 +115,13 @@ On the first valid final checkpoint, `credit(draft)` must stage the award in
 that draft and return `True`. The checkpoint, receipt and award share the same
 replacement. No unrelated write scans for rewards.
 
+After completion, another delivery of the final checkpoint leaves the saved
+record unchanged. To change the selection explicitly, use
+`progress.checkpoint.set_reward_equipped(profile, role, definition, enabled)`.
+It edits just the equipment flag and returns whether the choice changed.
+Checkpoint updates retain omitted extension fields. Store independently
+updated state in a separate role section.
+
 An older completion can lack a target. To import an already validated record,
 pass `imported_claim=True` if the original award receipt exists or `False` if
 it is known to be absent. Check the old receipt first. If its status is
