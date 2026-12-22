@@ -375,8 +375,13 @@ With `run.ps1 --run-seconds 90 --capture-frame 4500` the engine draws the full l
     - **Entering a map** (`DRGATE_SPACENO`, default 100101, the Tower; 0 = stay at the
       character list): the server calls `PlayerAvatar.OnTeleportIn(spaceno, spaceid, position,
       direction, pitchAngle, exData)`; `spaceid` must be an entity id (base64 ObjectId),
-      `TeleportIn` itself is not an RPC. The spawn point (`DRGATE_SPAWN`, default `-31,6,110`)
-      is a position the client recorded in that space; (0,0,0) is under water. The client then
+      `TeleportIn` itself is not an RPC. Only Haven (100101) defaults to the recorded
+      `-31,6,110` position. In Haven (0,0,0) is under water. Set `DRGATE_SPAWN_<space number>`
+      to three comma-separated coordinates (x,y,z with y up) per destination. This takes
+      precedence over `DRGATE_SPAWN`, which only applies to the configured login space.
+      Missing or invalid positions skip travel with a diagnostic. Numeric checks cannot
+      establish whether a landing is walkable. Run `python -B server/tests/test_spawn.py`
+      with Python 3.14 to check outgoing calls offline. On a successful Haven entry the client
       sends `update_pos_info`, `State.EnterState('Teleport')`, `SetSpaceChangeFinished`,
       `Space.OnTeleportDone`, `AvatarLogin.OnLoginProcessComplete`, ... and shows the season
       screen and then the HUD in Haven.
