@@ -15,7 +15,9 @@ content and generated tables outside this repository.
 * The chapter target points to task 10157. The predecessor is the completed
   task 10156. Later tasks distinguish full completion from reaching a specific
   index. In particular, the character chain checks index 6. A count of visible
-  objective labels cannot establish completion.
+  objective labels cannot establish completion. The client reads `notRun` in
+  its guide display check. It cannot establish quest availability. Keep
+  release, admission, tracking and completion as separate decisions.
 * The quest layout contains three NPC placements. Two share a prefab. Use the
   exact placement key from the active objective and the current world entity.
   Choosing the nearest copy can play the wrong conversation.
@@ -37,14 +39,17 @@ content and generated tables outside this repository.
    ID, avatar entity ID, journal revision and trusted bindings. Reconstruct
    this snapshot for each event. Invalidate it on any transition. No title
    matching, timeouts or preset node order are used here.
-3. Only for an eligible, in-range actor in the correct space, construct one
-   `Conversation` with its live entity ID and verified placement key. The NPC
+3. For an eligible, in-range actor, call `Conversation.from_world` with the
+   objective, live NPC ID, scene name, actor, task flow nodes and NPC export.
+   It checks the talk target's scene and list of allowed placement keys, then
+   verifies the actor's prefab against the exported placement. The guide
+   target alone cannot identify the speaker. Supply a fresh trusted snapshot
+   on every event and discard the interaction if its actor leaves. The NPC
    requests choices and selects a dialogue. Its player records an optional
    line and reports the end, including whether the player skipped it. The
    returned choice arguments and playback data follow the client's interaction
    and dialogue readers. Client-side delivery still needs integration by the
-   entity owner. Discard this object on leave, failure to deliver, cancellation
-   or reconnect.
+   entity owner. Discard this object on failed delivery, cancellation or reconnect.
 4. Use `finish` with a synchronous journal callback. Verify the expected transition
    and revision, including skip policy. Commit once per avatar and revision
    before returning true. The in-memory handler guards against duplicate events

@@ -17,8 +17,15 @@ class StoryTests(unittest.TestCase):
         self.assertFalse(has_predecessor(task, set()))
         self.assertFalse(has_predecessor(task, {PREVIOUS, TASK}))
         for changed in ({"frontTask": []}, {"frontTask": [f"{PREVIOUS}:1"]},
-                        {"ID": 7}, {"Formal": 0}, {"notRun": 1}):
+                        {"ID": 7}, {"ID": float(TASK)}):
             self.assertFalse(has_predecessor(dict(task, **changed), {PREVIOUS}))
+
+    def test_guide_flags_do_not_change_an_existing_story_link(self):
+        link = {"ID": TASK, "frontTask": [str(PREVIOUS)]}
+        for fields in ({}, {"notRun": 1}, {"notRun": 0}, {"Formal": 0}):
+            task = dict(link, **fields)
+            self.assertTrue(has_predecessor(task, {PREVIOUS}))
+            self.assertFalse(has_predecessor(task, set()))
 
 
 class JournalTests(unittest.TestCase):
@@ -74,6 +81,61 @@ class JournalTests(unittest.TestCase):
             self.task["finishIdxs"] = finished
             with self.assertRaises(Unresolved):
                 self.reward("award")
+
+
+class WorldTests(unittest.TestCase):
+    def setUp(self):
+        self.obj = Objective("player", 3, "talk", "west", "speech")
+        self.actor = {"id": "npc", "entityKey": "west", "prefabID": "speaker"}
+        self.export = {f"room_{side}": {"entityKey": side, "prefabID": "speaker",
+                                       "etsName": "room"} for side in ("west", "east")}
+        self.target = {"name": "room", "entity": ["west"]}
+        self.flow = {"talk": {"Type": "TaskTalk", "Param": {"npc": self.target}}}
+
+    def bind(self):
+        return Conversation.from_world(self.obj, "npc", "room", self.actor,
+                                       self.flow, self.export)
+
+    def test_targeted_actor_can_offer_the_active_talk(self):
+        self.assertEqual(self.bind().choices(self.obj, "npc")[1][0]["id"], "speech")
+        self.target["entity"] = ["east", "west"]
+        self.assertEqual(self.bind().choices(self.obj, "npc")[0], "npc")
+
+    def test_same_model_cannot_replace_a_specific_actor_or_scene(self):
+        for fields in ({"entityKey": "east"}, {"prefabID": "other"}, {"id": "stale"},
+                       {"etsName": "other-room"}):
+            original = self.actor
+            self.actor = dict(original, **fields)
+            with self.subTest(fields=fields), self.assertRaises(Unresolved):
+                self.bind()
+            self.actor = original
+        self.target["name"] = "different-room"
+        with self.assertRaises(Unresolved):
+            self.bind()
+
+    def test_export_must_agree_with_the_live_placement(self):
+        for key in ("etsName", "entityKey", "prefabID"):
+            original = self.export["room_west"]
+            self.export["room_west"] = dict(original, **{key: "other"})
+            with self.subTest(key=key), self.assertRaises(Unresolved):
+                self.bind()
+            self.export["room_west"] = original
+        del self.export["room_west"]
+        with self.assertRaises(Unresolved):
+            self.bind()
+
+    def test_no_inference_from_the_guide_or_another_node_type(self):
+        for keys in ([], ["east"], "west", None):
+            self.target["entity"] = keys
+            with self.subTest(keys=keys), self.assertRaises(Unresolved):
+                self.bind()
+        self.target["entity"] = ["west"]
+        self.flow["talk"]["Type"] = "TaskInteract"
+        with self.assertRaises(Unresolved):
+            self.bind()
+        self.flow["talk"] = {"Type": "TaskTalk", "Param": {"guideTargetEntity": self.target}}
+        with self.assertRaises(Unresolved):
+            self.bind()
 
 
 class DialogueTests(unittest.TestCase):

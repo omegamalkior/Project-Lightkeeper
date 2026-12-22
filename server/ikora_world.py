@@ -18,9 +18,9 @@ ROLE = "h102"
 
 def has_predecessor(task, finished):
     """Check only the known story link. Admission stays with the journal."""
-    if (not isinstance(task, Mapping) or task.get("ID") != TASK or
-            task.get("frontTask") != [str(PREVIOUS)] or type(task.get("notRun")) is not int or
-            task["notRun"] != 0 or type(task.get("Formal")) is not int or task["Formal"] != 1):
+    # Guide visibility (including notRun) and publication are separate checks.
+    if (not isinstance(task, Mapping) or type(task.get("ID")) is not int or
+            task["ID"] != TASK or task.get("frontTask") != [str(PREVIOUS)]):
         return False
     return TASK not in finished and prerequisites_met(task, finished, {})
 
@@ -109,6 +109,40 @@ class Conversation:
     Pass a fresh journal snapshot on every call. Delivery is the caller's job.
     This object never advances a quest, pays a reward or treats time as dialogue.
     """
+
+    @classmethod
+    def from_world(cls, objective, npc, scene, actor, flow_nodes, npc_export):
+        """Validate an active talk against the world owner's in-range actor.
+
+        TaskTalk.Init and TaskNodeBase._AddTaskCheckData use the name and
+        entity list in Param.npc. The export is keyed by scene and placement.
+        A guide marker, character ID or nearby copy is insufficient.
+        """
+        _text(scene)
+        if (not isinstance(objective, Objective) or not isinstance(actor, Mapping) or
+                not isinstance(flow_nodes, Mapping) or not isinstance(npc_export, Mapping)):
+            raise Unresolved("Missing world or quest evidence")
+        node = flow_nodes.get(objective.node)
+        if not isinstance(node, Mapping) or node.get("Type") != "TaskTalk":
+            raise Unresolved("Expected a talk node in this task flow")
+        params = node.get("Param")
+        if not isinstance(params, Mapping):
+            raise Unresolved("Missing parameters for this talk node")
+        target = params.get("npc")
+        if not isinstance(target, Mapping) or target.get("name") != scene:
+            raise Unresolved("Wrong scene for this interaction")
+        keys = target.get("entity")
+        if not isinstance(keys, (list, tuple)) or objective.placement not in keys:
+            raise Unresolved("Placement is not a talk target")
+        key, prefab = actor.get("entityKey"), actor.get("prefabID")
+        _text(key, prefab)
+        record = npc_export.get(f"{scene}_{key}")
+        if (actor.get("id", npc) != npc or actor.get("etsName", scene) != scene or
+                key != objective.placement or not isinstance(record, Mapping) or
+                record.get("etsName") != scene or record.get("entityKey") != key or
+                record.get("prefabID") != prefab):
+            raise Unresolved("Actor and NPC placement export disagree")
+        return cls(objective, npc, key)
 
     def __init__(self, objective, npc, placement):
         _text(npc, placement)
