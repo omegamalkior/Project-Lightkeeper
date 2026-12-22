@@ -40,6 +40,22 @@ jobs:
         shell: pwsh
         run: |
           $cc = 'C:/Program Files/LLVM/bin/clang.exe'
+          $libcSource = Test-Path -LiteralPath 'loader/tests/libc_test.c' -PathType Leaf
+          $libcTarget = Select-String -Quiet -LiteralPath 'loader/CMakeLists.txt' -Pattern '^\s*add_executable\(\s*libc_test\b'
+          if ($libcSource -or $libcTarget) {
+            if (!$libcSource -or !$libcTarget) { throw 'Incomplete libc regression target' }
+            cmake --build build --target libc_test
+            if ($LASTEXITCODE) { exit $LASTEXITCODE }
+            $summary = & ./build/libc_test.exe
+            $status = $LASTEXITCODE
+            $summary | Write-Host
+            if ($status) { exit $status }
+            if (!($summary -match '^[1-9][0-9]* checks, 0 failed$')) {
+              throw 'No successful libc checks were reported'
+            }
+          } else {
+            Write-Host 'This revision predates the libc test target.'
+          }
           $tests = @('input_smoke')
           foreach ($name in 'input_queue_test','audio_queue_test','audio_failure','orbit_list_test','text_input_test') {
             if (Test-Path "loader/tests/$name.c") { $tests += $name }
