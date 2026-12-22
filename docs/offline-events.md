@@ -20,7 +20,7 @@ python -I server\drserver.py --port 47000 --events docs\offline-events.json
 ```
 
 Both options are off by default. The server can run the calendar without the
-title. The title reader uses the loader's data root, which must match the
+title. Use one local player per display. The title reader uses the loader's data root, which must match the
 directory containing the server log. Both default to `runtime`. Keep one server
 per runtime. Stop the server and omit both options to disable the feature.
 Leave the database in place to preserve previously used entries.
@@ -43,6 +43,7 @@ Use a nonempty JSON array with one object per event.
 | `modes` | Nonempty list of display labels in rotation order. A one-time event has one label. |
 | `period` | Seconds between openings. Use 86400 for daily or 604800 for weekly. Omit for a one-time event. |
 | `duration` | Active seconds per period. Defaults to the whole period. Shorter values leave a gap. |
+| `maps` | Optional list of distinct positive space numbers. Omit for a global window. |
 | `limit` | Optional positive entry count per owner per opening. Omit for a display-only event. |
 
 Periods are fixed elapsed seconds. Explicit offsets convert to UTC once.
@@ -51,6 +52,33 @@ The schedule does not change the PC clock, login time zone or SDK time response.
 The day and week begin at each event's anchor, independently of the machine's
 local midnight. At the exact closing second an entry for the old slot is invalid.
 An offline interval skips missed slots. It creates no backlog of grants.
+
+## Check the handoff from the picker to a map
+
+The example public window uses space 100101 as an offline demonstration.
+A space number refers to a destination inside the game. Server directory
+entries and their region IDs have a different meaning.
+
+| Window title | Meaning |
+| --- | --- |
+| Preview | The calendar is available without a selected server or a loaded map. |
+| Loading map | The server requested a transfer. Events remain a preview. |
+| Map followed by a number | The local client reported both completion steps. The title now lists global windows and those for this destination. |
+
+The observer reads the emulator's existing lifecycle diagnostics in memory.
+It matches the documented [map entry sequence](port.md) for one local player.
+An outgoing `OnTeleportIn` starts travel. The same client and avatar must then
+send `SetSpaceChangeFinished` followed by `Space.OnTeleportDone`. The observer
+understands both logged names and their numeric method labels. It leaves the
+gate, the server directory and the SDK time response unchanged. A new transfer
+discards the previous map. Departure, restart or 90 seconds without matching
+movement or transfer updates returns the display to preview. No player
+identifiers, positions or diagnostic lines go into the calendar database.
+
+If the server list is empty, the preview can still rotate. Checking the
+directory or polling the clock cannot confirm arrival. An unfamiliar diagnostic
+format can also leave the title in preview. Use the display for progress only.
+The activity remains responsible for authorizing entry. It does not prove that an encounter spawned.
 
 ## Connect an offline activity
 
@@ -61,14 +89,23 @@ seconds. Each row has an ID, a phase (`upcoming`, `active`, `between` or
 read-only snapshot for host `drloader.local` and path `GET /offline-events`
 when the calendar is enabled. No additional port is opened.
 
+Each row of that local response also includes `map_stage` (preview, travelling,
+finishing or in_map), `map_id` (null until transfer) and `on_map` (whether the
+destination matches after arrival). The `phase` field describes the time
+window independently. A closed window can match the current map.
+
 Check the character's prerequisites in the owning activity. Keep the original
 opening time from the offer and a stable action ID through every retry.
 
 ```python
-accepted = board.schedule.claim(event_id, offered_opening, owner_id, action_id, now)
+accepted = board.schedule.claim(event_id, offered_opening, owner_id, action_id,
+                                now, map_id=confirmed_space)
 ```
 
-Only an active, limited event with a matching opening and available capacity
+For a destination-specific entry, supply the map verified by the activity.
+Omitting it or passing a different map leaves the entry unused. The title
+observer never calls `claim`. Global events still accept the original call
+without a map. Only an active, limited event with a matching opening and available capacity
 returns true. The owner ID sets the scope, such as a team or character.
 A repeated action ID for that event and owner fails even across a reset.
 The database transaction records an entry only. Do not treat it as an atomic
@@ -88,7 +125,7 @@ requests and at least once a minute when the loop can run. If the loop stalls,
 the next check selects the current window directly.
 
 ```powershell
-python -I -B -m unittest discover -s server/tests -p test_event_schedule.py
+python -I -B -m unittest discover -s server/tests -p 'test_event_*.py'
 ```
 
 For a manual check use a short repeating window in a disposable runtime.

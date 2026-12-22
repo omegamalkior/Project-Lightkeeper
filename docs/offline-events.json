@@ -26,6 +26,9 @@
     "duration": 360,
     "modes": [
       "Local public window"
+    ],
+    "maps": [
+      100101
     ]
   },
   {

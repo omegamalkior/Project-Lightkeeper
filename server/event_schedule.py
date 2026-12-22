@@ -2,6 +2,7 @@
 import asyncio
 import datetime as dt
 import json
+import math
 import os
 import re
 import sqlite3
@@ -9,6 +10,8 @@ import tempfile
 import time
 from dataclasses import dataclass
 from pathlib import Path
+
+from event_world import MapProgress
 
 
 EPOCH = dt.datetime(1970, 1, 1, tzinfo=dt.timezone.utc)
@@ -40,11 +43,12 @@ class Event:
     duration: int
     modes: tuple
     limit: int
+    maps: tuple = ()
 
     @classmethod
     def parse(cls, data):
         required = {"id", "start", "modes"}
-        optional = {"end", "period", "duration", "limit"}
+        optional = {"end", "period", "duration", "limit", "maps"}
         if not isinstance(data, dict) or not required <= data.keys() <= required | optional:
             raise ValueError("expected id, start, modes and only known calendar fields")
         name = data["id"]
@@ -61,13 +65,17 @@ class Event:
         if not isinstance(modes, list) or not modes or not all(
                 isinstance(s, str) and s.isprintable() and s.strip() and len(s) <= 80 for s in modes):
             raise ValueError(f"{name}: modes must be short nonempty labels")
+        maps = data.get("maps", [])
+        if "maps" in data and (not isinstance(maps, list) or not maps or not all(
+                type(m) is int and 0 < m <= 2**31 - 1 for m in maps) or len(set(maps)) != len(maps)):
+            raise ValueError(f"{name}: maps must be distinct positive space numbers")
         period = data.get("period", 0)
         if not period and (end is None or len(modes) != 1 or "duration" in data):
             raise ValueError(f"{name}: one-shot needs one mode, a fixed end and no duration")
         duration = data.get("duration", period)
         if duration > period:
             raise ValueError(f"{name}: duration exceeds period")
-        return cls(name, start, end, period, duration, tuple(modes), data.get("limit", 0))
+        return cls(name, start, end, period, duration, tuple(modes), data.get("limit", 0), tuple(maps))
 
     def at(self, now):
         # Half-open windows. Jump straight to the current slot after a long absence.
@@ -128,7 +136,7 @@ class Schedule:
             current = self._advance(now)
         return [event.at(current) for event in self.events.values()]
 
-    def claim(self, event_id, opened, owner, request, now):
+    def claim(self, event_id, opened, owner, request, now, *, map_id=None):
         """Record one eligible offline entry, never an inventory or currency grant.
 
         Called by trusted local code after eligibility checks. A request key must be
@@ -139,6 +147,9 @@ class Schedule:
         if type(opened) is not int:
             raise ValueError("provide the opening timestamp from an active window")
         event = self.events[event_id]
+        # Only the activity can supply the actual map. Never authorize via the display.
+        if event.maps and (type(map_id) is not int or map_id not in event.maps):
+            return False
         with self.db:
             current = self._advance(now)
             state = event.at(current)
@@ -156,29 +167,56 @@ class Schedule:
 class EventBoard:
     """Publish changes on the existing server loop. No extra listener or worker."""
 
-    def __init__(self, calendar, directory, log):
+    def __init__(self, calendar, directory, log, rpc_index=None):
         self.schedule = Schedule(read_calendar(calendar), directory / "event-schedule.sqlite")
         self.output = directory / "offline-events.txt"
         self.log = log
         self.previous = {}
+        self.progress = MapProgress(rpc_index)
         self.handle = None
         self.published = None
         self.renew_at = 0
         self.busy = 0
 
+    def gate_log(self, line):
+        # Forward existing diagnostics unchanged. Coalesce transitions and keep
+        # disk writes outside the game message callback.
+        self.log(line)
+        if self.progress.observe(line):
+            if self.handle:
+                self.handle.cancel()
+            self.handle = asyncio.get_running_loop().call_soon(self.tick, "map")
+
     def refresh(self, now, source):
+        self.progress.expire()
+        stage, map_id = self.progress.stage, self.progress.map_id
         states = self.schedule.snapshot(now)
-        active = [s["mode"] for s in states if s["phase"] == "active"]
-        boundary = min((s["next"] for s in states if s["next"] is not None), default=None)
+        for s in states:
+            maps = self.schedule.events[s["id"]].maps
+            s["map_stage"] = stage
+            s["map_id"] = map_id
+            s["on_map"] = stage == "in_map" and (not maps or map_id in maps)
+        visible = [s for s in states if stage != "in_map" or s["on_map"]]
+        active = [s["mode"] for s in visible if s["phase"] == "active"]
+        boundary = min((s["next"] for s in visible if s["next"] is not None), default=None)
+        # Keep transitions for other maps current in the read-only calendar too.
+        wake = min((s["next"] for s in states if s["next"] is not None), default=None)
         for s in states:
             if self.previous.get(s["id"]) != s:
                 self.log(f"events: {s['id']} {s['phase']} {s.get('mode', '')} "
-                         f"next={utc(s['next']) if s['next'] is not None else '-'}")
+                         f"next={utc(s['next']) if s['next'] is not None else '-'} "
+                         f"map_stage={stage} map={map_id or '-'} on_map={s['on_map']}")
         self.previous = {s["id"]: s for s in states}
         if source == "client":
             self.log(f"events: client clock checked, active={len(active)}")
         suffix = "  /  next " + utc(boundary) if boundary is not None else ""
         label = " | ".join(active) or "No events active"
+        if stage == "in_map":
+            label = f"Map {map_id} / {label}"
+        elif stage != "preview":
+            label = f"Loading map {map_id} / Preview: {label}"
+        elif active:
+            label = "Preview: " + label
         if len(label) > 180:
             label = label[:177] + "..."
         # An SDK poll often follows a timer tick. Avoid replacing a file being read
@@ -186,9 +224,12 @@ class EventBoard:
         caption = label + suffix
         if (self.published == caption and self.renew_at - 60 <= now < self.renew_at
                 and self.output.is_file()):
-            return boundary
+            return wake
         # Never display the old state beyond its boundary, even after an unexpected exit.
         until = min(now + 90, boundary) if boundary is not None else now + 90
+        remaining = self.progress.remaining()
+        if remaining is not None:
+            until = min(until, now + math.ceil(remaining))
         tmp = None
         try:
             with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=self.output.parent,
@@ -197,11 +238,11 @@ class EventBoard:
                 f.write(f"{until}\n{caption}\n")
             os.replace(tmp, self.output)
             self.published = caption
-            self.renew_at = now + 60
+            self.renew_at = min(now + 60, until)
         finally:
             if tmp is not None:
                 tmp.unlink(missing_ok=True)
-        return boundary
+        return wake
 
     def tick(self, source="timer", now=None):
         if self.handle:

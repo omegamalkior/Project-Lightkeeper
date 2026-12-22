@@ -358,13 +358,15 @@ async def main():
     async with srv:
         if a.events is not None:
             from event_schedule import EventBoard
-            EVENTS = EventBoard(a.events, directory, log)
+            EVENTS = EventBoard(a.events, directory, log, gate.rpc_index)
+            gate.LOGF = EVENTS.gate_log
         try:
             if EVENTS is not None:
                 EVENTS.tick("startup")
             await srv.serve_forever()
         finally:
             if EVENTS is not None:
+                gate.LOGF = log
                 EVENTS.close()
                 EVENTS = None
 
