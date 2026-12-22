@@ -63,6 +63,37 @@ Compare the writing on the same updater screen, then restart without
 `--show-language` alone cannot tell which text the client rendered.
 This check covers startup only. Test the in-game menu separately.
 
+## Check the installation before testing the menu
+
+The updater can display a translated message even when the title screen
+shows unresolved text IDs. On a second launch the loader can also return
+the correct saved locale while the main text catalog is unavailable.
+
+Run this optional check on an offline copy of the patch folder containing
+`loadJson.txt`. Keep game data outside the repository.
+
+```powershell
+python -I tools/check_language_coverage.py "D:\Copies\Patch"
+python -I tools/check_language_coverage.py "D:\Copies\Patch" --language ja
+```
+
+The report separates both startup tables from the main catalog. In one
+1.3 test installation all five choices had both startup tables, but only
+English had a main catalog entry. The other four reached the same title
+dialog with text IDs in place of translated labels.
+
+Exit 0 means the requested entries are listed with positive lengths.
+Exit 1 means at least one entry is absent or empty. Exit 2 means the
+check could not read or interpret the input. The checker looks only at
+this manifest. A missing entry does not rule out resources in other
+indexes. A listed entry does not prove the pack is intact or mounted.
+Use a matching installation with the optional packs installed through
+the game's supported download flow. Never combine packs by version
+label alone.
+
+Run the synthetic checks with
+`python -I tools/tests/test_language_coverage.py`.
+
 ## In-game acceptance test
 
 Use an isolated disposable profile and an authorized, matching offline
