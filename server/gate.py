@@ -19,6 +19,8 @@ the same prefix. Layers, as recorded from the real client (docs/port.md, M5 step
    session key (RC4 is the default crypter; the emulator checks the first decrypted frame).
 """
 import asyncio
+import tempfile
+from pathlib import Path
 import base64
 import hashlib
 import os
@@ -725,20 +727,51 @@ SPAWN = [float(v) for v in os.environ.get("DRGATE_SPAWN", "-31,6,110").split(","
 LOGIN_STEP_DONE = 30
 
 
+def _read_save(path):
+    try:
+        return Path(path).read_bytes()
+    except FileNotFoundError:
+        return None
+
+
+def _commit_save(path, snapshot, data):
+    """Serialize writers and reject stale snapshots, including unrelated saves."""
+    payload = json.dumps(data, indent=1).encode("utf-8")
+    path = Path(path)
+    # Keep the sidecar in place. Closing the handle releases the OS lock even
+    # after a crash. Removing it could let a third writer lock a different file.
+    with open(str(path) + ".lock", "a+b") as lock:
+        if os.name == "nt":
+            import msvcrt
+            lock.seek(0)
+            msvcrt.locking(lock.fileno(), msvcrt.LK_NBLCK, 1)
+        else:
+            import fcntl
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        if _read_save(path) != snapshot:
+            raise RuntimeError("Save changed on disk. Reload before retrying.")
+        tmp = tempfile.NamedTemporaryFile(dir=path.parent, delete=False)
+        try:
+            with tmp:
+                tmp.write(payload)
+                tmp.flush()
+                os.fsync(tmp.fileno())
+            os.replace(tmp.name, path)
+        except BaseException:
+            Path(tmp.name).unlink(missing_ok=True)
+            raise
+    return payload
+
+
 class GateDb:
-    """The emulator's saved state (characters), a JSON file in runtime/."""
+    """Saved offline characters and equipment."""
     def __init__(self, path):
-        self.path = path
-        self.data = {"avatars": {}}
-        if os.path.exists(path):
-            with open(path, encoding="utf-8") as f:
-                self.data = json.load(f)
+        self.path = os.fspath(path)
+        self._snapshot = _read_save(self.path)
+        self.data = json.loads(self._snapshot) if self._snapshot is not None else {"avatars": {}}
 
     def save(self):
-        tmp = self.path + ".tmp"
-        with open(tmp, "w", encoding="utf-8") as f:
-            json.dump(self.data, f, indent=1)
-        os.replace(tmp, self.path)
+        self._snapshot = _commit_save(self.path, self._snapshot, self.data)
 
     def avatars(self):
         for a in self.data["avatars"].values():
@@ -752,8 +785,9 @@ class GateDb:
         return self.data["avatars"]
 
     def add_avatar(self, avatar):
-        self.data["avatars"][avatar["roleid"]] = avatar
-        self.save()
+        updated = {**self.data, "avatars": {**self.data["avatars"], avatar["roleid"]: avatar}}
+        self._snapshot = _commit_save(self.path, self._snapshot, updated)
+        self.data = updated
 
     def primary_weapon(self, roleid, character):
         """Resolve the equipped copy in this role's own bag on every login."""
@@ -769,7 +803,7 @@ class GateDb:
     def grant_and_equip_primary(self, roleid, character, copy_id, definition):
         """Trusted offline grant. Reuse the copy ID when retrying an award.
 
-        A swap changes the selected copy without consuming the previous one.
+        Replays never select an existing copy. Use equip_primary to swap.
         The caller is responsible for confirming the weapon fits this character.
         """
         role = str(roleid)
@@ -782,22 +816,35 @@ class GateDb:
         store = self.data.get("equipment_v1", {})
         state = store.get(role, {})
         weapons = state.get("weapons", {})
-        slots = state.get("primary", {})
         if copy_id in weapons and weapons[copy_id] != definition:
             raise ValueError("Weapon copy ID already assigned")
-        if weapons.get(copy_id) == definition and slots.get(str(character)) == copy_id:
-            return
-        updated = {**state, "weapons": {**weapons, copy_id: definition},
+        if copy_id in weapons:
+            return False
+        self._select_primary(role, character, copy_id, {**weapons, copy_id: definition})
+        return True
+
+    def equip_primary(self, roleid, character, copy_id):
+        """Intentionally switch to an already owned copy."""
+        role = str(roleid)
+        if role not in self.data["avatars"] or type(character) is not int or character <= 0:
+            raise ValueError("Unknown role or invalid character")
+        state = self.data.get("equipment_v1", {}).get(role, {})
+        weapons = state.get("weapons", {})
+        if not isinstance(copy_id, str) or copy_id not in weapons:
+            raise ValueError("Weapon not owned by this role")
+        self._select_primary(role, character, copy_id, weapons)
+
+    def _select_primary(self, role, character, copy_id, weapons):
+        store = self.data.get("equipment_v1", {})
+        state = store.get(role, {})
+        slots = state.get("primary", {})
+        updated = {**state, "weapons": weapons,
                    "primary": {**slots, str(character): copy_id}}
         # Commit ownership and selection in the same replacement as the rest
         # of the save. A failed write must not change the live session.
-        previous = self.data
-        self.data = {**previous, "equipment_v1": {**store, role: updated}}
-        try:
-            self.save()
-        except Exception:
-            self.data = previous
-            raise
+        updated_db = {**self.data, "equipment_v1": {**store, role: updated}}
+        self._snapshot = _commit_save(self.path, self._snapshot, updated_db)
+        self.data = updated_db
 
 
 DB = GateDb(os.environ.get("DRGATE_DB", os.path.join(os.path.dirname(os.path.abspath(__file__)), "..",

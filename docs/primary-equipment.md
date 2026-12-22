@@ -12,6 +12,10 @@ The last three values are the playable character number, a local identifier for 
 
 Restart the local server with the same database and playable character. On role login, the server restores the selection into GateSession.primary_weapon as a (copy ID, definition) pair. A role with no assignment starts empty. The new equipment_v1 section is outside the character roster. Items belong to one saved role, while the Primary selection is per playable character within that role. This is an offline storage convention, not a claim about the original service.
 
+Repeating an award preserves the current selection even after a swap. To switch intentionally, use the same command with --equip-owned and the matching copy ID and definition. This operation never creates a new item.
+
+Writers use a shared .lock file and compare the original save with the current contents before replacement. Leave the lock file in place. If another writer has updated the save, reopen the database and revalidate the operation before retrying. Older tools that ignore this lock must stay stopped.
+
 ## Verify
 
     python -I -m unittest discover -s server/tests -v

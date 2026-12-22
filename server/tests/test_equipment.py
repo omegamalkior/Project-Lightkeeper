@@ -65,6 +65,44 @@ assert player.primary_weapon is None
         self.assertEqual(state["equipment_v1"]["11"]["weapons"], {"award-a": 101})
         self.assertNotIn("equipment_v1", state["avatars"]["11"])
 
+    def test_replay_after_swap(self):
+        self.db.grant_and_equip_primary(11, 10, "a", 101)
+        self.db.grant_and_equip_primary(11, 10, "b", 102)
+        before = self.path.read_bytes()
+        self.db.grant_and_equip_primary(11, 10, "a", 101)
+        self.assertEqual(before, self.path.read_bytes())
+        reopened = self.gate.GateDb(self.path)
+        self.assertEqual(reopened.primary_weapon(11, 10), ("b", 102))
+        self.assertEqual(reopened.data["equipment_v1"]["11"]["weapons"], {"a": 101, "b": 102})
+        with self.assertRaises(ValueError):
+            reopened.equip_primary(22, 10, "a")
+        reopened.equip_primary(11, 10, "a")
+        self.assertEqual(self.gate.GateDb(self.path).primary_weapon(11, 10), ("a", 101))
+
+    def test_command_retry_and_explicit_swap(self):
+        command = [sys.executable, "-I", str(self.server / "equip_primary.py"),
+                   str(self.path), "11", "10"]
+        for item in ("a", "b", "a"):
+            subprocess.run([*command, item, "101"], check=True, capture_output=True)
+        self.assertEqual(self.gate.GateDb(self.path).primary_weapon(11, 10), ("b", 101))
+        subprocess.run([*command, "a", "101", "--equip-owned"], check=True, capture_output=True)
+        self.assertEqual(self.gate.GateDb(self.path).primary_weapon(11, 10), ("a", 101))
+
+    def test_stale_writer(self):
+        stale = self.gate.GateDb(str(self.path))
+        self.db.grant_and_equip_primary(11, 10, "a", 101)
+        before = self.path.read_bytes()
+        with self.assertRaisesRegex(RuntimeError, "Reload"):
+            stale.grant_and_equip_primary(11, 10, "b", 102)
+        self.assertNotIn("equipment_v1", stale.data)
+        with self.assertRaises(RuntimeError):
+            stale.save()
+        self.assertEqual(before, self.path.read_bytes())
+        fresh = self.gate.GateDb(self.path)
+        fresh.grant_and_equip_primary(11, 10, "b", 102)
+        self.assertEqual(self.gate.GateDb(self.path).data["equipment_v1"]["11"]["weapons"],
+                         {"a": 101, "b": 102})
+
     def test_swap(self):
         self.db.grant_and_equip_primary(11, 10, "a", 101)
         self.db.grant_and_equip_primary(11, 10, "b", 101)

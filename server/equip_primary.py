@@ -12,6 +12,8 @@ def main():
     parser.add_argument("character", type=int, help="Selected playable character ID")
     parser.add_argument("copy_id", help="Unique local award ID. Reuse for retries.")
     parser.add_argument("definition", type=int, help="Primary weapon definition ID")
+    parser.add_argument("--equip-owned", action="store_true",
+                        help="Switch to an owned copy without granting anything.")
     args = parser.parse_args()
     if not args.database.is_file():
         parser.error("Choose an existing local character save.")
@@ -20,8 +22,15 @@ def main():
     import gate
 
     try:
-        gate.DB.grant_and_equip_primary(args.role, args.character, args.copy_id, args.definition)
-    except (ValueError, OSError) as exc:
+        if args.equip_owned:
+            state = gate.DB.data.get("equipment_v1", {}).get(args.role, {})
+            if state.get("weapons", {}).get(args.copy_id) != args.definition:
+                parser.error("No matching weapon in this role's bag.")
+            gate.DB.equip_primary(args.role, args.character, args.copy_id)
+        elif not gate.DB.grant_and_equip_primary(args.role, args.character, args.copy_id, args.definition):
+            print("Award already recorded. Selection unchanged.")
+            return
+    except (ValueError, OSError, RuntimeError) as exc:
         parser.error(str(exc))
     restored = gate.GateDb(gate.DB.path).primary_weapon(args.role, args.character)
     if restored != (args.copy_id, args.definition):
