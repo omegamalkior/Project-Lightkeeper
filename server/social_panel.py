@@ -31,7 +31,7 @@ class Panel:
         root.configure(bg=INK, padx=18, pady=14)
         root.minsize(520, 440)
         root.bind("<Escape>", lambda _: root.destroy())
-        root.bind("<F8>", lambda _: root.destroy())
+        root.bind("<F7>", lambda _: root.destroy())
         bar = tk.Frame(root, bg=INK)
         bar.pack(fill="x")
         label(bar, "Social", 19).pack(side="left")

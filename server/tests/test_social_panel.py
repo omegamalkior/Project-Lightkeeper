@@ -45,6 +45,8 @@ class PanelTests(unittest.TestCase):
 
     def test_widgets(self):
         a, b = self.panels
+        self.assertTrue(a.root.bind("<F7>"))
+        self.assertFalse(a.root.bind("<F8>"))
         a.entry.insert(0, "202")
         self.click(a, "Add friend")
         self.click(b, "Requests")

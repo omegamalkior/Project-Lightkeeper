@@ -4,8 +4,9 @@
 
 Install Python 3 with Tk and put its pythonw.exe on PATH. In PowerShell
 set `$env:LIGHTKEEPER_ROLE = '101'` before using the normal loader/run.ps1
-launch. F8 opens Social above the loader window. Escape, F8 or Close
-dismisses the panel. To disable, remove the variable before the next launch.
+launch. F7 opens Social above the loader window. Escape, F7 or Close
+dismisses the panel. F8 stays available for the PC controls mouse toggle.
+To disable, remove the variable before the next launch.
 Use windowed mode. Exclusive fullscreen and controller navigation are untested.
 
 The operator chooses a local role ID. The panel does not detect or authenticate
@@ -23,9 +24,10 @@ With the local tool below, specify this same database to use the same world.
 The overlay is an original Windows tool. It shares the loader window's
 ownership and uses the local store directly. It does not modify character
 saves or connect to game services. The widget tests require an isolated
-Windows session with LIGHTKEEPER_PANEL_TEST set to 1. A test host exercised
-the actual F8 handler and checked the panel's owner, visible style and close
-in an isolated session. Live gameplay presentation remains unverified.
+Windows session with LIGHTKEEPER_PANEL_TEST set to 1. To check integration,
+verify that F7 opens just one panel when held, F8 still reaches PC controls
+and both keys pass through with the role unset. Live gameplay presentation
+remains unverified.
 
 ## Local social tool
 

@@ -2,22 +2,16 @@
 // the engine receives, and the Vulkan bridge turns it into a VkSurfaceKHR.
 #include "common.h"
 #include <windows.h>
-#include <windowsx.h>
 #include <wchar.h>
+#include <windowsx.h>
 
 void input_touch(int action, float x, float y);
 void input_scroll(float x, float y, float vscroll);
 void input_key(int keycode, bool down, int repeat);
 int input_keycode_from_vk(unsigned vk);
 
-static HWND g_hwnd;
-static HANDLE g_ready;
-static volatile LONG g_closed;
-static volatile LONG g_cw, g_ch;
-static int g_req_w = 1280, g_req_h = 720;
-
-// Opt-in local panel. Only the window thread owns this process handle.
-static void social_open(HWND owner) {
+// Keep launch buffers and stack probes off the normal window message path.
+static __declspec(noinline) void social_open(HWND owner) {
     static HANDLE panel;
     if (panel && WaitForSingleObject(panel, 0) == WAIT_TIMEOUT) return;
     if (panel) { CloseHandle(panel); panel = NULL; }
@@ -40,6 +34,12 @@ static void social_open(HWND owner) {
     CloseHandle(pi.hThread);
     panel = pi.hProcess;
 }
+
+static HWND g_hwnd;
+static HANDLE g_ready;
+static volatile LONG g_closed;
+static volatile LONG g_cw, g_ch;
+static int g_req_w = 1280, g_req_h = 720;
 
 static LRESULT CALLBACK wndproc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
     switch (msg) {
@@ -77,11 +77,12 @@ static LRESULT CALLBACK wndproc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
     }
     case WM_KEYDOWN: case WM_SYSKEYDOWN:
     case WM_KEYUP: case WM_SYSKEYUP: {
-        bool down = msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN;
-        if (wp == VK_F8 && GetEnvironmentVariableW(L"LIGHTKEEPER_ROLE", NULL, 0)) {
-            if (down && !(lp & (1 << 30))) social_open(h);
+        // PC controls owns F8. Consume both halves of the opt-in F7 shortcut.
+        if (wp == VK_F7 && GetEnvironmentVariableW(L"LIGHTKEEPER_ROLE", NULL, 0)) {
+            if (msg == WM_KEYDOWN && !(lp & (1 << 30))) social_open(h);
             return 0;
         }
+        bool down = msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN;
         if (wp == VK_F4 && (GetKeyState(VK_MENU) & 0x8000)) break;  // keep Alt+F4
         input_key(input_keycode_from_vk((unsigned)wp), down, down && (lp & (1 << 30)) ? 1 : 0);
         return 0;
