@@ -168,13 +168,17 @@ class GameProfileTest(unittest.TestCase):
             self.db.save_mission(11, self.quest, dict(FINAL, step=1, position=[1, 2, 3]))
         before = self.file.read_bytes()
         real = os.replace
+        # Windows can return a short TEMP path for the same file that the
+        # store resolves to its long name. Intercept the writer's actual path.
+        primary = self.db.profile.path
+        self.assertTrue(self.file.samefile(primary))
 
         def fail_primary(source, target):
-            if Path(target) == self.file:
+            if Path(target) == primary:
                 raise OSError("primary blocked")
             real(source, target)
 
-        with patch.object(os, "replace", side_effect=fail_primary), self.assertRaises(OSError):
+        with patch.object(os, "replace", side_effect=fail_primary), self.assertRaisesRegex(OSError, "primary blocked"):
             self.db.save_mission(11, self.quest, FINAL)
         self.assertEqual(self.file.read_bytes(), before)
         self.assertNotIn("team_progress", self.db.data)
