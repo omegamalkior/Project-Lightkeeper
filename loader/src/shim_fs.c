@@ -855,9 +855,12 @@ static void dir_collect(l_DIR *d, const wchar_t *dir, bool lower) {
 
 static l_DIR *dir_open(const char *path, int fd) {
     wchar_t up[2048], low[2048];
-    vfs_translate_write(path, up, 2048, false);
-    bool has_up = GetFileAttributesW(up) != INVALID_FILE_ATTRIBUTES;
+    // A directory lookup must not create parents or clear a directory whiteout.
+    if (!vfs_translate(path, up, 2048)) { SET_ERRNO(L_ENOENT); return NULL; }
     bool has_low = vfs_lower_dir(path, low, 2048);
+    // A read can fall back to the dump. Enumerate it only as the lower
+    // layer so dir_collect still filters deleted children.
+    bool has_up = (!has_low || wcscmp(up, low) != 0) && GetFileAttributesW(up) != INVALID_FILE_ATTRIBUTES;
     if (!has_up && !has_low) { SET_ERRNO(L_ENOENT); return NULL; }
     const wchar_t *probe = has_up ? up : low;
     if (!(GetFileAttributesW(probe) & FILE_ATTRIBUTE_DIRECTORY)) { SET_ERRNO(L_ENOTDIR); return NULL; }
