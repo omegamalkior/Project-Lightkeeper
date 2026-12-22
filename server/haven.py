@@ -34,6 +34,7 @@ class Member:
     direction: tuple = (0., 0., 0.)
     last_stamp: int | None = None
     ready: bool = False
+    teleported: bool = False
 
 
 class Haven:
@@ -61,6 +62,9 @@ class Haven:
         if args[0] != 100101:
             return args
         m = Member(player, props["uid"], eid, player.guids[eid], props, tuple(args[2]), self.clock())
+        if getattr(player, "space_id", None) == args[1] and getattr(player, "spaceno", None) == args[0]:
+            # Fast-travel handlers use this ID for subsequent in-space entities.
+            player.space_id = self.space
         if len(args) > 3 and type(args[3]) in (int, float) and abs(args[3]) <= 3.4028234e38:
             m.direction = (args[3], 0., 0.)
         # Keep per-client load flags and entities separate. Only the space ID is shared.

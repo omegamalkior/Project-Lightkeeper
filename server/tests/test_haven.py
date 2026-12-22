@@ -316,6 +316,35 @@ class TestHaven(unittest.TestCase):
         self.assertEqual(list(a.visible), [b.avatar_id])
         self.assertEqual(list(b.visible), [a.avatar_id])
 
+    def test_map_handler_and_peer_share_placement(self):
+        arrivals = []
+
+        class Travel(View):
+            def entity_call(self, name, *args, eid=None):
+                if name == "OnTeleportIn":
+                    self.spaceno, self.space_id = args[:2]
+                return super().entity_call(name, *args, eid=eid)
+
+            def cs_Space__OnTeleportDone(self, eid, *rest):
+                arrivals.append(self.space_id)
+
+        a, b = self.a, Travel(self.world, 3)
+        a.ready()
+        b.ready(eid=b"wrong")
+        self.assertFalse(arrivals)
+        b.step((1, 2, 3), 1)
+        b.ready()
+        b.ready()
+        self.assertEqual(arrivals, [a.wire_space])
+        self.assertEqual(b.space_id, b.wire_space)
+        self.assertEqual(a.visible, {b.avatar_id: (1, 2, 3)})
+        create = parse(a.creates[b.avatar_id][6:])
+        props = parse(create[6][0])
+        initial = parse(props[2][0])
+        self.assertEqual(initial[1], create[3])
+        pos = parse(initial[4][0])
+        self.assertEqual(tuple(struct.unpack("<f", pos[i][0])[0] for i in (1, 2, 3)), (1, 2, 3))
+
     def test_repeat_selection(self):
         self.a.ready()
         self.b.ready()

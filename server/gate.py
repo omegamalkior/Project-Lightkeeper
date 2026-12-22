@@ -468,8 +468,19 @@ class GateSession:
         self.log(f"<- {eid.decode(errors='replace')}.{name}({', '.join(repr(a)[:80] for a in args)})"
                  + (f" other fields {extra}" if extra else ""))
         handler = getattr(self, "cs_" + name.replace(".", "__"), None)  # "Comp.Method" -> cs_Comp__Method
+        member = self.haven_member
+        if member and name == "Space.OnTeleportDone":
+            if eid != member.eid or member.teleported:
+                return
         if handler:
             handler(eid, *args)
+        # Compose with a map's own arrival handler (for example NPC population).
+        if member and self.haven_member is member and eid == member.eid:
+            if name == "Space.OnTeleportDone":
+                member.teleported = True
+                self.haven.ready(self, eid)
+            elif name == "AvatarLogin.OnLoginProcessComplete":
+                self.haven.ready(self, eid)
 
     def entity_call(self, name, *args, eid=None):
         """Call a method of a client entity (IGateClient.entity_method, AreaMessage MT_GAME_CLIENT)."""
@@ -548,12 +559,6 @@ class GateSession:
                                  eid=self.avatar_id)
 
     # ---- opt-in Haven player visibility ----
-    def cs_Space__OnTeleportDone(self, eid, *args):
-        if self.haven:
-            self.haven.ready(self, eid)
-
-    cs_AvatarLogin__OnLoginProcessComplete = cs_Space__OnTeleportDone
-
     def _dispatch_position(self, body, handler):
         # Dispatch the same accepted sample to the existing map/mission handler.
         if self._haven_retired or (not self.haven_member and not handler):
@@ -571,7 +576,7 @@ class GateSession:
     def show_peer(self, peer, space):
         # A remote character is a spatial entity, never a second local PlayerAvatar.
         self._send_area_entity(os.environ.get("DRGATE_PEER_CLASS", "Avatar"), peer.props,
-                               peer.eid, peer.guid, space)
+                               peer.eid, peer.guid, space, peer.position)
         self.call("update_aoi_guid", pb_field(1, self.guids[self.avatar_id]) + pb_field(3, peer.guid))
         self.move_peer(peer)
 
@@ -690,14 +695,21 @@ class GateSession:
             self._haven_retired = False
         return eid
 
-    def _send_area_entity(self, cls, props, eid, guid, space=None):
+    def _send_area_entity(self, cls, props, eid, guid, space=None, position=None):
         if space is None:
             placement = pb_field(4, 1) + pb_field(11, 1)  # global, no space
         else:
             placement = pb_field(4, 0) + pb_field(11, 0) + pb_field(12, space.encode())
         body = pb_field(1, cls.encode()) + pb_field(2, eid) + pb_field(3, guid) + placement
+        initial = b""
+        if position is not None:
+            # Spatial entities carry the initial XYZ in AoiProp.pos before AOI updates.
+            xyz = b"".join(struct.pack("<Bf", 13 + 8*i, v) for i, v in enumerate(position))
+            initial = pb_field(2, pb_field(1, guid) + pb_field(4, xyz))
         if props and os.environ.get("DRGATE_PROPS_IN", "aoi") == "param":
             body += pb_field(5, prop_item(props))
+            if initial:
+                body += pb_field(6, pb_field(1, guid) + initial)
         elif props:
             # Entity properties: AoiProp.props, one PropItem {name, value} each, applied by the
             # native area manager before init_from_dict (libGame.so+0x33d6b1b -> +0x3012f30).
@@ -705,7 +717,7 @@ class GateSession:
             # PropItem.oper selects the operation (switch at +0x3012fde); 0 is ignored.
             items = b"".join(pb_field(3, pb_field(1, prop_oper(v)) + pb_field(2, prop_value(k)) + prop_item(v, top=False))
                              for k, v in props.items())
-            body += pb_field(6, pb_field(1, guid) + items)
+            body += pb_field(6, pb_field(1, guid) + items + initial)
         self.log(f"create {cls} {eid.decode()}")
         self.call("area_create_entity", body)
 

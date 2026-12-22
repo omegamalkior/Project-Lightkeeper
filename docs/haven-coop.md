@@ -37,6 +37,14 @@ to that player's copy of the hook list. The adapter should mark the space
 loaded and invoke each hook with the player after sending the initial roster.
 The adapter retains ownership of map readiness and its own entities.
 
+On versions that populate NPCs after fast travel, preserve the map's
+`Space.OnTeleportDone` handler. The gate calls it before announcing peers.
+Keep the destination's `space_id` equal to the outgoing teleport ID. Each
+peer's creation message includes its initial position, followed by the
+normal movement update. When combining with a newer property encoder,
+keep its nested property encoding and append the initial position to the
+same property message.
+
 ## Local client check
 
 Set these variables in the local emulator's environment before starting it.
