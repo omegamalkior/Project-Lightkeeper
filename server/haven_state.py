@@ -4,14 +4,19 @@ Each caller supplies a definition loaded by the local server. The save never
 defines its own completion threshold or reward. No client data is bundled.
 """
 import math
-import sys
 
 
 def checkpoint(mission, record):
     """Return an independent checkpoint after checking its revision and location."""
-    if not isinstance(record, dict):
+    if (not mission.steps or len(mission.points) != len(mission.steps)
+            or len(mission.conversations) != len(mission.steps)
+            or not isinstance(mission.key, str) or not mission.key.strip()):
+        raise ValueError("Incomplete mission definition.")
+    if type(record) is not dict:
         raise ValueError("Invalid mission record.")
-    step = record.get("step", 0)
+    if not record:
+        return {}  # No objective accepted yet.
+    step = record.get("step")
     if type(step) is not int or not 0 <= step <= len(mission.steps):
         raise ValueError("Unexpected mission checkpoint.")
     done = step == len(mission.steps)
@@ -21,7 +26,9 @@ def checkpoint(mission, record):
     if done:
         # Older completions omitted the target. An explicit value must match.
         target = record.get("target", mission.target)
-        if (type(record.get("unlocked")) is not int or record["unlocked"] != mission.reward or
+        if (type(mission.reward) is not int or mission.reward <= 0 or
+                type(mission.target) is not int or mission.target <= 0 or
+                type(record.get("unlocked")) is not int or record["unlocked"] != mission.reward or
                 type(record.get("equipped")) is not bool or
                 type(target) is not int or target != mission.target):
             raise ValueError("Inconsistent reward record.")
@@ -31,12 +38,12 @@ def checkpoint(mission, record):
         xyz = record.get("position")
         marker = mission.points[step if line else step-1]
         if (not isinstance(xyz, list) or len(xyz) != 3 or
-                not all(type(v) in (int, float) and abs(v) <= sys.float_info.max for v in xyz) or
-                math.dist(xyz, marker.xyz) > marker.radius):
+                not all(type(v) in (int, float) and abs(v) <= 3.4028234663852886e38 for v in xyz) or
+                not math.isfinite(marker.radius) or not 0 <= math.dist(xyz, marker.xyz) <= marker.radius):
             raise ValueError("Invalid saved position.")
         return dict(record, position=xyz.copy())
-    if "position" in record:
-        raise ValueError("Position without a checkpoint.")
+    if set(record) != {"step"}:
+        raise ValueError("Invalid acceptance checkpoint.")
     return record.copy()
 
 

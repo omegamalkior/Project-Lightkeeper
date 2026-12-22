@@ -61,6 +61,20 @@ class HavenChecks(unittest.TestCase):
                 self.assertIs(state.settle(self.data, self.trial, grant, 100, roleid=11), self.data)
         grant.assert_not_called()
 
+    def test_definition_and_checkpoint_are_required(self):
+        for bad in ({"line": 0}, {"step": 0, "position": [1, 2, 3]}, {"step": 0, "line": 0}):
+            with self.assertRaises(ValueError):
+                state.checkpoint(self.trial, bad)
+        self.assertEqual(state.checkpoint(self.trial, {"step": 0}), {"step": 0})
+        for update in (dict(key=""), dict(steps=()), dict(target=0), dict(reward=True),
+                       dict(points=()), dict(conversations=())):
+            definition = Obj(**{**vars(self.trial), **update})
+            with self.assertRaises(ValueError):
+                state.checkpoint(definition, self.done)
+        self.trial.points[-1].radius = float("nan")
+        with self.assertRaises(ValueError):
+            state.checkpoint(self.trial, self.done)
+
     def test_one_action_per_prompt(self):
         session = Mock()
         session.progress.return_value = {"step": 0}
