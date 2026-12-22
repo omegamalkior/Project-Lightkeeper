@@ -156,6 +156,10 @@ static SYSV int64_t sh_syscall(int64_t nr, int64_t a, int64_t b, int64_t c, int6
         typedef int (SYSV *close_t)(int);
         return ((close_t)shim_lookup("close"))((int)a);
     }
+    case 21: {                                                                       // access
+        typedef int (SYSV *access_t)(const char *, int);
+        return ((access_t)shim_lookup("access"))((const char *)(uintptr_t)a, (int)b);
+    }
     case 186: return (int64_t)GetCurrentThreadId();             // gettid
     case 39: return (int64_t)GetCurrentProcessId();             // getpid
     case 24: SwitchToThread(); return 0;                        // sched_yield

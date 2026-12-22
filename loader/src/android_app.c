@@ -46,6 +46,41 @@ static jobj *file_obj(const char *path) {
 #define RET_INT(v) do { jval r_ = { 0 }; r_.i = (v); return r_; } while (0)
 #define RET_BOOL(v) do { jval r_ = { 0 }; r_.z = (v); return r_; } while (0)
 
+// The announcements view has no renderer. Return a distinct handle so the native
+// failure callback can find the right listener. Never open or log the requested URL.
+#define WEBVIEW "com/netease/messiah/MessiahWebView"
+typedef SYSV void (*web_fail_fn)(void *env, jclass_s *cls, int32_t id, jobj *url);
+static web_fail_fn web_fail;
+
+H(h_web_create) {
+    static LONG next_id;
+    int id = InterlockedIncrement(&next_id);
+    LOGI("webview: create %d", id);
+    RET_INT(id);
+}
+H(h_web_config) {
+    LOGD("webview: %s on %d", m->name, a[0].i);
+    return (jval){ 0 };
+}
+H(h_web_load) {
+    LOGI("webview: offline, reporting didFailLoading for %d", a[0].i);
+    web_fail(g_jni_env, jni_class(WEBVIEW), a[0].i, a[1].l);
+    return (jval){ 0 };
+}
+
+static void register_webview(struct elf_lib *game) {
+    web_fail = (web_fail_fn)elf_sym(game, "Java_com_netease_messiah_MessiahWebView_didFailLoading");
+    if (!web_fail) {
+        LOGW("webview: didFailLoading unavailable");
+        return;
+    }
+    jni_register(WEBVIEW, "createWebView", "(Ljava/lang/String;)I", h_web_create);
+    jni_register(WEBVIEW, "setBackgroundColor", "(II)V", h_web_config);
+    jni_register(WEBVIEW, "setVisible", "(IZZ)V", h_web_config);
+    jni_register(WEBVIEW, "setJavascriptInterfaceScheme", "(ILjava/lang/String;)V", h_web_config);
+    jni_register(WEBVIEW, "loadUrl", "(ILjava/lang/String;Z)V", h_web_load);
+}
+
 H(h_getFilesDir) { RET_OBJ(file_obj(INTERNAL_DIR "/files")); }
 H(h_getCacheDir) { RET_OBJ(file_obj(INTERNAL_DIR "/cache")); }
 H(h_getDataDir) { RET_OBJ(file_obj(INTERNAL_DIR)); }
@@ -131,6 +166,14 @@ H(h_getTotalMemory) {  // MB of physical memory
     MEMORYSTATUSEX ms = { sizeof ms };
     RET_INT(GlobalMemoryStatusEx(&ms) ? (int)(ms.ullTotalPhys >> 20) : 8192);
 }
+// Dump.getDeviceInfo: "key=value" pairs separated by commas; the launcher (LaunchRule.getMemory) looks
+// for total_mem, in GB.
+H(h_dump_device_info) {
+    MEMORYSTATUSEX ms = { sizeof ms };
+    char s[48];
+    snprintf(s, sizeof s, "total_mem=%.1fGB", GlobalMemoryStatusEx(&ms) ? ms.ullTotalPhys / 1073741824.0 : 8.0);
+    RET_OBJ(jni_new_string(s));
+}
 H(h_getNetworkType) { RET_INT(1); }  // ConnectivityManager.TYPE_WIFI
 H(h_getCountryCode) { RET_OBJ(jni_new_string("US")); }
 H(h_getLanguage) { RET_OBJ(jni_new_string("en")); }
@@ -196,6 +239,11 @@ static void register_handlers(void) {
     jni_register("com/netease/game/MessiahNativeActivity", "isGameInMultiWindowMode", "*", h_ret_false);
     jni_register("com/netease/game/MessiahNativeActivity", "unzipAssets", "*", h_void);
     jni_register("com/netease/game/MessiahNativeActivity", "GetBuildId", "*", h_empty_string);
+    jni_register("com/netease/messiah/Dump", "getDeviceInfo", "()Ljava/lang/String;", h_dump_device_info);
+    jni_register("com/netease/messiah/Dump", "setEntityParam", "*", h_void);  // labels for crash reports
+    jni_register("com/netease/messiah/Platform", "getIpInfo", "*", h_empty_string);
+    // The launcher only looks for test switches in it: never hand over the user's real clipboard.
+    jni_register("com/netease/messiah/Platform", "getClipboardText", "*", h_empty_string);
     jni_register("com/netease/messiah/Platform", "getOsVersion", "*", h_getOsVersion);
     jni_register("com/netease/messiah/Platform", "isSystemSilent", "*", h_ret_false);
     jni_register("com/netease/game/MessiahNativeActivity", "getAvailableSize", "*", h_getAvailableSize);
@@ -257,9 +305,14 @@ static void clear_vulkan_fallback_marker(void) {
 int android_run(struct elf_lib *game, int seconds, int width, int height) {
     clear_vulkan_fallback_marker();
     jni_init();
+    void cclive_register(struct elf_lib *game);
+    cclive_register(game);
     void sdk_register(void);
     sdk_register();
+    register_webview(game);
     register_handlers();
+    void gamepad_register(struct elf_lib *game);
+    gamepad_register(game);
 
     g_activity = jni_new_object("com/netease/game/MessiahNativeActivity", "MessiahNativeActivity");
     g_app_context = jni_new_object("android/app/Application", "Application");
