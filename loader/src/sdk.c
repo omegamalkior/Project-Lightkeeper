@@ -5,6 +5,7 @@
 // Nothing here reuses the phone's identity: the device id is generated locally.
 #include "common.h"
 #include "jni.h"
+#include "installed_manifest.h"
 #include <windows.h>
 #include <bcrypt.h>
 #include <stdio.h>
@@ -60,8 +61,21 @@ H(h_drpf) {  // SDK telemetry: kept in our log only
 // com.netease.download.listener.DownloadListenerProxy, plus "type" that the engine requires: code, finished, size, bytes, filename, filepath,
 // error, sessionid, downloadid, orbitid, freespace; code 0 = success), then a final message whose
 // filepath is "__DOWNLOAD_END__". In "rammode" the file content goes to the engine in memory.
-// Here every file comes from the local server emulator (net_local_http_get: loopback only).
+// Orbit can read installed update metadata offline. Other requests use the local emulator only.
 int net_local_http_get(const char *url, char **body, size_t *len);
+extern int g_net_server_port;
+
+// Use the same overlay, tombstones and read-only dump as the game.
+static bool orbit_installed_update(const char *file_path, char **body, size_t *size) {
+    wchar_t path[2048];
+    if (!vfs_translate(file_path, path, 2048)) return false;
+    FILE *file = _wfopen(path, L"rb");
+    if (!file) return false;
+    bool loaded = read_installed_update(file, body, size);
+    fclose(file);
+    return loaded;
+}
+
 jobj *android_singleton(const char *cls);  // android_app.c: what X.getInstance() returns
 extern void *g_jni_env;
 static struct elf_lib *g_game;
@@ -131,9 +145,12 @@ static DWORD WINAPI orbit_task(void *arg) {
         total++;
         char *data = NULL;
         size_t len = 0;
-        int status = net_local_http_get(url, &data, &len);
-        int code = status == 200 ? 0 : 11;  // 11: connection error (DownloadListenerProxy.getErrorMessage)
-        LOGI("sdk: orbit %s -> HTTP %d, %zu bytes%s", url, status, len, in_ram ? " (in memory)" : "");
+        const char *record = installed_update_path(url, in_ram, g_net_server_port);
+        bool installed = record && orbit_installed_update(record, &data, &len);
+        int status = installed ? 0 : net_local_http_get(url, &data, &len);
+        int code = (installed || status == 200) ? 0 : 11;  // 11: connection error (DownloadListenerProxy.getErrorMessage)
+        if (installed) LOGI("sdk: orbit installed %s, %zu bytes (in memory)", strrchr(record, '/') + 1, len);
+        else LOGI("sdk: orbit %s -> HTTP %d, %zu bytes%s", url, status, len, in_ram ? " (in memory)" : "");
         if (!code) { ok++; total_bytes += (long long)len; }
         else { free(data); data = NULL; len = 0; }
         if (code == 0 && !in_ram) {

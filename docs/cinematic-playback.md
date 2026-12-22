@@ -53,3 +53,38 @@ These tests use synthetic byte strings only and require no game installation.
 ```powershell
 python -I -B -m unittest discover -s tools -p test_playback_check.py
 ```
+
+## Local update checks before a story test
+
+With `--server` omitted, the launcher now reads two installed records through
+the loader's normal read-only file lookup. It accepts just the in-memory
+requests for `patchmd5_android64_emulator.txt` and
+`hotfix_login_middle_file.txt` in the emulator's global update list. The game
+receives the original bytes and performs its own checks. The loader leaves
+other URLs, disk transfers and configured emulator requests on the existing
+path. Missing, empty, unreadable or oversized records (over 1 MiB) cannot
+report a successful local read.
+
+Use a fresh writable overlay and a matching package, native libraries and
+installed patch set. On loaders that reopen the virtual package by name,
+check that the virtual package and `--apk` resolve to the same file. If the
+dump contains a different build, map the package directory in the test
+profile's `vfs.ini` with a disposable writable upper directory and the
+matching package directory as the read-only lower layer.
+
+On a matched 1.3 installation, loading only the first record left error 1030.
+Loading both reached the title with networking disabled. The test used silent
+audio support and a separate writable profile. The selector remained empty.
+A login player start was still unhandled. No story timeline was observed.
+A repeated cache initialization loop and an empty selector require separate
+checks.
+
+### Test the file lookup
+
+Run from the repository root in a Windows developer shell. The test uses
+synthetic files only.
+
+```powershell
+cl /nologo /std:c17 /W4 /WX /D_CRT_SECURE_NO_WARNINGS loader/tests/installed_manifest_test.c
+.\installed_manifest_test.exe
+```
