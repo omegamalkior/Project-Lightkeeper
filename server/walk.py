@@ -38,7 +38,9 @@ def install(gate, archive):
 
         def prompt(self):
             state = self.progress()
-            step, line = state.get("step", 0), state.get("line", 0)
+            if not state:
+                return ("accept", mission.key), f"{mission.title}\nF8  Accept mission"
+            step, line = state["step"], state.get("line", 0)
             if step == len(mission.steps):
                 selected = mission.name if state["equipped"] else "starting character"
                 return ("equip", state["equipped"]), (
@@ -60,6 +62,8 @@ def install(gate, archive):
                 header += f"\n{actor}  |  {speech}"
             if line < len(scene):
                 verb = "Next" if line else "Listen" if step == 1 else "Talk"
+            elif step == 0:
+                verb = "Confirm arrival"
             elif step == len(mission.steps)-1:
                 verb = f"Recruit {mission.name}"
             else:
@@ -79,7 +83,9 @@ def install(gate, archive):
                     if (self.token and expected is not None and self.key == expected
                             and ticket == self.token):
                         self.token = None
-                        if expected[0] == "equip":
+                        if expected[0] == "accept":
+                            self.accept()
+                        elif expected[0] == "equip":
                             self.equip(not expected[1])
                         else:
                             self.interact(expected[0])

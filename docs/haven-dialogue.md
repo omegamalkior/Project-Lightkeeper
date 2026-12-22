@@ -22,10 +22,12 @@ Use the default Haven and avatar settings. Closing both terminals and starting n
 
 ## Play and verify
 
-1. Create or select a trial avatar. Bring the game window to the foreground. Move in Haven. Distance and signed world-coordinate offsets lead to the next objective. If position is unavailable the panel waits. Compressed-only updates are unsupported.
-2. Press F8 at the first marker and follow each prompt. The central two interactions have smaller ranges to avoid overlap. Holding F8 or standing still should never finish a scene.
+1. Create or select a trial avatar. With the game window in front, press F8 on **Accept mission**. The panel shows the first objective from the local archive. Reconnecting resumes that objective. Existing checkpoints continue without a new offer.
+2. Move in Haven and follow the distance and offsets to the Throne Room. Press F8 again on **Confirm arrival**. The trial uses a three-unit radius around the layout start. Compressed-only movement updates are unsupported. The central two interactions have smaller ranges to avoid overlap.
 3. Read each line and press F8 to continue. Only the final recruitment action grants the companion. Reconnect and move near the saved location to resume a conversation.
 4. Completing the quest saves a local unlock and selects the companion on the next avatar login. After completion F8 toggles which character to use on the next login. The unlock stays on that avatar.
+
+The trial offers the mission to every logged-in trial avatar. Original prerequisites and the exact arrival boundary remain unverified. Acceptance is stored per avatar in the local mission record. The companion panel displays progress independently of the native quest journal.
 
 ## Limits
 

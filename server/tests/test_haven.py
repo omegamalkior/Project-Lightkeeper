@@ -65,13 +65,31 @@ def exercise(root, archive):
 
     s = login()
     uid = s.role
-    press()
-    assert not s.progress()
+    assert "Accept mission" in panel.read_text(encoding="utf-8")
     move(data.points[0].xyz)
+    assert not s.interact(0) and not s.progress()
+    before = db.read_bytes()
+    with patch.object(gate.DB, "save", side_effect=OSError("test")):
+        press()
+    assert not s.progress() and db.read_bytes() == before
+    s.keepalive()
+    offer = press()
+    accepted = db.read_bytes()
+    assert s.progress() == {"step": 0}
+    assert data.steps[0] in panel.read_text(encoding="utf-8")
+    press(offer)
+    assert not s.accept() and db.read_bytes() == accepted
+    s = login(uid)
+    assert s.progress() == {"step": 0} and s.position is None
+    assert data.steps[0] in panel.read_text(encoding="utf-8")
+    press()
+    assert not s.interact(0) and not s.interact(1)
+    move(data.points[0].xyz)
+    assert "Confirm arrival" in panel.read_text(encoding="utf-8")
     old = panel.read_bytes()[:32]
     move((0,0,0))
     press(old)
-    assert not s.progress()
+    assert not s.interact(0) and db.read_bytes() == accepted
     for step, scene in enumerate(data.conversations):
         point = data.points[step].xyz
         move(point, step % 2)
@@ -96,6 +114,9 @@ def exercise(root, archive):
             s.keepalive()
         old = press()
         assert s.progress()["step"] == step+1
+        assert not s.accept()
+        if step == 0:
+            assert data.steps[1] in panel.read_text(encoding="utf-8")
         before = db.read_bytes()
         press(old)
         assert db.read_bytes() == before
@@ -115,6 +136,9 @@ def exercise(root, archive):
     assert not s.progress()["equipped"] and s.progress()["unlocked"] == data.reward
     s = login()
     assert uid != s.role and not s.progress()
+    assert "Accept mission" in panel.read_text(encoding="utf-8")
+    press(offer)
+    assert not s.progress()
     assert not (root/"runtime"/"gate_db.json").exists()
 
 

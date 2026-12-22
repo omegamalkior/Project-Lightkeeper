@@ -146,11 +146,18 @@ def session_class(gate, mission):
         def progress(self):
             if self.role is None:
                 raise ValueError("No active trial character.")
-            record = gate.DB.data.get("local_missions", {}).get(self.role, {}).get(mission.key, {})
-            step = record.get("step", 0)
+            records = gate.DB.data.get("local_missions", {}).get(self.role, {})
+            if mission.key not in records:
+                return {}
+            record = records[mission.key]
+            if not isinstance(record, dict):
+                raise ValueError("Invalid mission record. The save was left alone.")
+            step = record.get("step")
             if type(step) is not int or not 0 <= step <= len(mission.steps):
                 raise ValueError("Unexpected mission checkpoint. The save was left alone.")
             done = step == len(mission.steps)
+            if step == 0 and set(record) != {"step"}:
+                raise ValueError("Invalid acceptance checkpoint. The save was left alone.")
             line = record.get("line", 0)
             if type(line) is not int or not 0 <= line <= (0 if done else len(mission.conversations[step])):
                 raise ValueError("Invalid conversation checkpoint. The save was left alone.")
@@ -203,9 +210,17 @@ def session_class(gate, mission):
                 gate.DB.data = previous
                 raise
 
+        def accept(self):
+            # The opt-in trial offers the quest to each logged-in avatar.
+            # Step zero is active only after this write succeeds.
+            if self.role is None or self.progress():
+                return False
+            self._commit({"step": 0})
+            return True
+
         def interact(self, step):
             record = self.progress()
-            if type(step) is not int or not 0 <= step < len(mission.steps) or step != record.get("step", 0):
+            if type(step) is not int or step != record.get("step") or step >= len(mission.steps):
                 return False
             target = mission.points[step]
             if self.position is None or math.dist(self.position, target.xyz) > target.radius:
