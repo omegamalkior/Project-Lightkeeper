@@ -1,5 +1,33 @@
 # Checking Wwise playback
 
+## Silent startup and self-test
+
+Use `--silent-audio` to run the mixer without opening a Windows sound device.
+The self-test accepts the flag in either order. It parses the full command
+line before starting playback and initializes the log clock without a data folder.
+An invalid option exits with status 2 before the self-test starts.
+
+```console
+drloader --test-audio --silent-audio
+drloader --silent-audio --test-audio
+```
+
+Run the regression from the repository root on Windows with Python 3,
+CMake, Ninja, the loader build dependencies and LLVM including `llvm-readobj`.
+Use `--cc` to choose the same Clang executable as the loader build.
+
+```console
+python -I -B loader/tests/audio_startup.py --cc clang
+```
+
+The test builds a disposable loader with a mock sound device. It checks
+the import table before running. A request to open the device exits with
+status 86 in this build. Both silent orders must complete the self-test
+without that request. This verifies startup and callback progress only.
+It provides no evidence about a specific game scene or audible output. -AA
+
+## Reading the counters
+
 Use `--log-level 3` and look for `audio stats` in the local loader log. Each OpenSL ES player
 reports roughly every five seconds. The diagnostics store counts and a peak value, no audio.
 
