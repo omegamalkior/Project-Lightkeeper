@@ -59,8 +59,15 @@ static bool keys_down[256];  // input_keycode_from_vk returns codes below 256
 static bool g_touching;
 static float g_last_x, g_last_y;
 
-static bool admit_event(in_event *e) {
+static bool admit_event(in_event *e, int pad_delta) {
     int available = QUEUE_LIMIT - g_queue.pending - reserved_ups;
+    // The pad producer tracks the last accepted state per device. Reserve one
+    // release per button and one neutral snapshot for all axes together.
+    if (pad_delta) {
+        if (available < 1 + pad_delta) return false;
+        reserved_ups += pad_delta;
+        return true;
+    }
     bool *held = NULL;
     if (e->source == 0x101) {
         if ((unsigned)e->keycode >= sizeof keys_down / sizeof keys_down[0]) return false;
@@ -91,14 +98,15 @@ static bool admit_event(in_event *e) {
     return available > 0;
 }
 
-static void push(in_event *e) {
-    if (!g_queue_live) { free(e); return; }  // nobody listening yet
+static bool enqueue(in_event *e, int pad_delta) {
+    // Honor reserved releases even if the looper detaches during a reset.
+    if (!g_queue_live && pad_delta >= 0) { free(e); return false; }
     e->time_ns = now_ns();
     AcquireSRWLockExclusive(&g_queue.lock);
-    if (!admit_event(e)) {
+    if (!admit_event(e, pad_delta)) {
         ReleaseSRWLockExclusive(&g_queue.lock);
         free(e);
-        return;
+        return false;
     }
     if (g_queue.tail) g_queue.tail->next = e; else g_queue.head = e;
     g_queue.tail = e;
@@ -106,7 +114,10 @@ static void push(in_event *e) {
     ReleaseSRWLockExclusive(&g_queue.lock);
     uint64_t one = 1;
     shim_fd_write(g_queue.fd, &one, 8);
+    return true;
 }
+
+static void push(in_event *e) { enqueue(e, 0); }
 
 // ---- producers (window thread) ----
 void input_touch(int action, float x, float y) {  // action: 0 down, 1 up, 2 move
@@ -239,9 +250,9 @@ static void pad_events(int id, pad_state *p, XINPUT_GAMEPAD g, bool reset) {
         e->device = 10 + id;
         e->keycode = buttons[i].key;
         e->action = !(b & mask);
-        push(e);
+        // Leave rejected changes pending for the next XInput snapshot.
+        if (enqueue(e, (b & mask) ? 1 : -1)) p->held ^= mask;
     }
-    p->held = b;
     float a[19] = {0};
     stick(&a[0], &a[1], g.sThumbLX, g.sThumbLY, XINPUT_GAMEPAD_LEFT_THUMB_DEADZONE);
     stick(&a[11], &a[14], g.sThumbRX, g.sThumbRY, XINPUT_GAMEPAD_RIGHT_THUMB_DEADZONE);
@@ -260,8 +271,12 @@ static void pad_events(int id, pad_state *p, XINPUT_GAMEPAD g, bool reset) {
     e->x[0] = a[0];
     e->y[0] = a[1];
     memcpy(e->axes, a, sizeof a);
-    memcpy(p->axes, a, sizeof a);
-    push(e);
+    bool was_active = false, active = false;
+    for (size_t i = 0; i < _countof(a); ++i) {
+        was_active |= p->axes[i] != 0;
+        active |= a[i] != 0;
+    }
+    if (enqueue(e, active - was_active)) memcpy(p->axes, a, sizeof a);
 }
 
 // Scripted slot zero uses the same connection delay and state differencing as hardware.

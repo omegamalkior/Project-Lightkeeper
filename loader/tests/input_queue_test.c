@@ -2,6 +2,9 @@
 #include "../src/input.c"
 
 int g_log_level;
+bool gamepad_connect(int id) { (void)id; abort(); }
+void gamepad_disconnect(int id) { (void)id; abort(); }
+void *window_hwnd(void) { abort(); }
 void log_msg(int level, const char *tag, const char *fmt, ...) { (void)level; (void)tag; (void)fmt; }
 int android_looper_add_fd(void *loop, int fd, int id, void *cb, void *data) {
     (void)loop; (void)fd; (void)id; (void)cb; (void)data;
@@ -51,9 +54,77 @@ static void drain(in_queue *q, int expected) {
     CHECK(!held && presses == expected && releases == expected);
 }
 
+// Exercise the real snapshot producer, never the device polling thread.
+static void check_pads(in_queue *q) {
+    pad_state pads[2] = {0};
+    XINPUT_GAMEPAD held = {.wButtons = XINPUT_GAMEPAD_A, .sThumbLY = 32767, .bRightTrigger = 255};
+    XINPUT_GAMEPAD zero = {0};
+    in_event *e;
+    for (int id = 0; id < 2; ++id) pad_events(id, &pads[id], held, false);
+    CHECK(tokens == 4);
+    // Consume the presses first. Both controllers still need room to stop.
+    while (sh_AInputQueue_getEvent(q, &e) == 0) {
+        if (e->type == 1) CHECK(e->keycode == 96 && e->action == 0);
+        else CHECK(e->axes[1] == -1 && e->axes[18] == 1);
+        sh_AInputQueue_finishEvent(q, e, 1);
+    }
+    for (int i = 0; i < 900; ++i) input_scroll(0, 0, 1);
+    pad_events(0, &pads[0], zero, false);
+    pad_events(1, &pads[1], zero, true); // focus loss or disconnect
+    CHECK(tokens == 512);
+    int ups[2] = {0}, stops[2] = {0};
+    while (sh_AInputQueue_getEvent(q, &e) == 0) {
+        int id = e->device - 10;
+        if (id == 0 || id == 1) {
+            if (e->type == 1 && e->keycode == 96 && e->action == 1) ups[id]++;
+            if (e->source == JOYSTICK && !e->axes[1] && !e->axes[18]) stops[id]++;
+        }
+        sh_AInputQueue_finishEvent(q, e, 1);
+    }
+    CHECK(ups[0] == 1 && ups[1] == 1);
+    CHECK(stops[0] == 1 && stops[1] == 1);
+    CHECK(!tokens && !reserved_ups);
+
+    // A full queue cannot accept a new press. Retry the identical sample later.
+    for (int i = 0; i < 512; ++i) input_scroll(0, 0, 1);
+    pad_events(0, &pads[0], held, false);
+    while (sh_AInputQueue_getEvent(q, &e) == 0) sh_AInputQueue_finishEvent(q, e, 1);
+    pad_events(0, &pads[0], held, false);
+    CHECK(tokens == 2);
+    pad_events(0, &pads[0], zero, false);
+    pad_events(0, &pads[0], zero, false);
+    CHECK(tokens == 4);
+    while (sh_AInputQueue_getEvent(q, &e) == 0) sh_AInputQueue_finishEvent(q, e, 1);
+    CHECK(!tokens && !reserved_ups);
+
+    // Keep the previous accepted axes when a change is rejected, then retry.
+    XINPUT_GAMEPAD turn = {.sThumbRX = 32767};
+    pad_events(0, &pads[0], held, false);
+    for (int i = 0; i < 900; ++i) input_scroll(0, 0, 1);
+    pad_events(0, &pads[0], turn, false); // release A, but no room for motion
+    CHECK(tokens == 511 && reserved_ups == 1);
+    while (sh_AInputQueue_getEvent(q, &e) == 0) sh_AInputQueue_finishEvent(q, e, 1);
+    pad_events(0, &pads[0], turn, false);
+    CHECK(tokens == 1);
+    if (sh_AInputQueue_getEvent(q, &e) == 0) {
+        CHECK(e->axes[11] == 1 && !e->axes[1] && !e->axes[18]);
+        sh_AInputQueue_finishEvent(q, e, 1);
+    }
+    sh_AInputQueue_detachLooper(q);
+    pad_events(0, &pads[0], zero, true);
+    InterlockedExchange(&g_queue_live, 1);
+    CHECK(tokens == 1 && !reserved_ups);
+    if (sh_AInputQueue_getEvent(q, &e) == 0) {
+        CHECK(e->source == JOYSTICK && !e->axes[11]);
+        sh_AInputQueue_finishEvent(q, e, 1);
+    }
+    CHECK(!tokens && !reserved_ups);
+}
+
 int main(void) {
     in_queue *q = input_queue();
-    sh_AInputQueue_attachLooper(q, NULL, 0, NULL, NULL);
+    InterlockedExchange(&g_queue_live, 1); // attachLooper would poll physical devices
+    check_pads(q);
     const int loads[] = {0, 510, 511, 512, 4096};
     for (int key = 0; key < 2; ++key) {
         for (size_t i = 0; i < sizeof loads / sizeof loads[0]; ++i) {
