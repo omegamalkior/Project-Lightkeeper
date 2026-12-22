@@ -1,0 +1,72 @@
+name: Windows build and regression tests
+
+on:
+  push:
+    branches: ['**']
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  windows:
+    if: github.repository == 'omegamalkior/Project-Lightkeeper'
+    runs-on: windows-2025
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
+        with:
+          python-version: '3.14'
+      - name: Get Vulkan headers only
+        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          repository: KhronosGroup/Vulkan-Headers
+          ref: 9a0f3099c8a9607a7c0f3127d8abfdc19a93e8c5 # v1.4.328
+          path: vulkan-headers
+          sparse-checkout: include
+          persist-credentials: false
+      - name: Build Windows x64 loader
+        shell: pwsh
+        run: |
+          $env:VULKAN_SDK = "$PWD/vulkan-headers"
+          $cc = 'C:/Program Files/LLVM/bin/clang.exe'
+          cmake -S loader -B build -G Ninja "-DCMAKE_C_COMPILER=$cc" "-DCMAKE_ASM_COMPILER=$cc"
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          cmake --build build
+      - name: Run offline native tests
+        shell: pwsh
+        run: |
+          $cc = 'C:/Program Files/LLVM/bin/clang.exe'
+          $tests = @('input_smoke')
+          foreach ($name in 'input_queue_test','audio_queue_test','audio_failure','orbit_list_test','text_input_test') {
+            if (Test-Path "loader/tests/$name.c") { $tests += $name }
+          }
+          foreach ($name in $tests) {
+            Write-Host "Testing $name"
+            & $cc -std=c17 -D_CRT_SECURE_NO_WARNINGS "loader/tests/$name.c" -luser32 -lgdi32 -lwinmm -o "build/$name.exe"
+            if ($LASTEXITCODE) { exit $LASTEXITCODE }
+            Push-Location build
+            try {
+              & "./$name.exe"
+              if ($LASTEXITCODE) { exit $LASTEXITCODE }
+            } finally { Pop-Location }
+          }
+      - name: Check Python and run offline regressions
+        shell: pwsh
+        run: |
+          python -I -m compileall -q server
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          if (!(Test-Path server/tests/test_mpack.py)) { throw 'Missing format regression suite' }
+          python -I -B server/tests/test_haven_dialogue.py
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          python -I -m unittest discover -s server/tests -p 'test_*.py' -v
+      - name: Save tested loader
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: drloader-windows-x64
+          path: build/drloader.exe
+          if-no-files-found: error
+          retention-days: 14
