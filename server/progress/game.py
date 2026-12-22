@@ -25,6 +25,11 @@ def _positive(value):
     return type(value) is int and 0 < value <= 0x7fffffff
 
 
+def _check_costs(costs, level):
+    check(type(costs) is list and costs and all(map(_positive, costs))
+          and _positive(level) and level <= len(costs) + 1, "Invalid saved XP costs")
+
+
 def _validate_game(game):
     check(type(game) is dict and type(game.get("avatars")) is dict, "Invalid character database")
     avatars = game["avatars"]
@@ -59,8 +64,7 @@ def _validate_game(game):
         rate, xp, receipts = team.get("xp_per_level"), team.get("xp"), team.get("receipts")
         if "xp_costs" in team:
             costs = team["xp_costs"]
-            check(type(costs) is list and costs and all(map(_positive, costs))
-                  and level <= len(costs) + 1, "Invalid saved XP costs")
+            _check_costs(costs, level)
             expected = costs[level - 1] if level <= len(costs) else None
             check("xp_per_level" in team and type(rate) is type(expected) and rate == expected,
                   "Saved XP rate disagrees with the team level")
@@ -227,9 +231,14 @@ class GameProfile(Profile):
         return GameProfile(destination)
 
 
-def _credit(draft, event, amount):
+def _credit(draft, event, amount, *, first_completion=False):
     """Use the role's stored costs, including the progression producer's final level."""
     check(type(event) is str and event.strip() and _positive(amount), "Invalid team credit")
+    # save_checkpoint reserves the journal entry before calling its credit
+    # callback. Outside that callback a journal-only import is already paid.
+    if (not first_completion and event.startswith("mission:")
+            and draft.claimed("missions", event.removeprefix("mission:"))):
+        return False
     team = draft.system("team")
     receipts = team.setdefault("receipts", {})
     if event in receipts:
@@ -237,6 +246,12 @@ def _credit(draft, event, amount):
     info = draft.system("avatar").setdefault("pub_info", {})
     level = info.get("teamLevel", 1)
     check(_positive(level), "Invalid team level")
+    if first_completion and "xp_per_level" not in team and "xp_costs" not in team:
+        source = os.environ.get("DRGATE_TEAM_XP_CURVE")
+        if source:
+            costs = store.parse(Path(source).read_bytes())
+            _check_costs(costs, level)
+            team["xp_costs"] = costs
     xp = team.get("xp", 0) + amount
     if "xp_costs" in team:
         costs = team["xp_costs"]
@@ -282,6 +297,43 @@ class CharacterStore:
     def transact(self, change):
         """Legacy handlers receive a private copy in the original format."""
         return self.profile._write(lambda draft: change(draft["_game"]))
+
+    def commit_equipment(self, path, snapshot, updated):
+        """Route an older equipment producer's (path, snapshot, data) callback through this store.
+
+        Prefer equip_primary and grant_and_equip_primary in new code. The
+        producer uses the returned bytes as its next expected snapshot.
+        """
+        check(Path(path).resolve() == self.profile.path, "Unexpected equipment profile")
+        check(type(snapshot) is bytes and type(updated) is dict
+              and type(updated.get("equipment_v1")) is dict, "Expected an existing equipment profile")
+
+        def edit(game):
+            if self.profile._snapshot != snapshot:
+                raise store.Conflict("Reload equipment before editing newer progress")
+            owners = game.setdefault("equipment_v1", {})
+            for role, proposed in updated["equipment_v1"].items():
+                if owners.get(role) == proposed:
+                    continue
+                current = owners.setdefault(role, {})
+                check(type(proposed) is dict and type(proposed.get("weapons")) is dict
+                      and type(proposed.get("primary")) is dict, "Invalid equipment update")
+                check(current.get("weapons", {}).items() <= proposed["weapons"].items()
+                      and current.get("primary", {}).keys() <= proposed["primary"].keys(),
+                      "Equipment update would drop owned items or slots")
+                current.update(weapons=proposed["weapons"], primary=proposed["primary"])
+            # bool and int compare equal in Python but differ on disk.
+            check(json.dumps(game, sort_keys=True) == json.dumps(updated, sort_keys=True),
+                  "Equipment update changed unrelated progress")
+            return True
+
+        with self.profile._lock:
+            self.transact(edit)
+            # The older caller keeps updated as its in-memory document. Give
+            # it the committed generation only after successful replacement.
+            if METADATA in self.data:
+                updated[METADATA] = copy.deepcopy(self.data[METADATA])
+            return self.profile._snapshot
 
     def save(self):
         """Compatibility for older code that edits data and then calls save."""
@@ -339,7 +391,7 @@ class CharacterStore:
             if event in draft.system("team").get("receipts", {}):
                 return True
             amount = int(os.environ.get("DRGATE_MISSION_XP", "100"))
-            return _credit(draft, event, amount)
+            return _credit(draft, event, amount, first_completion=True)
 
         return save_checkpoint(self.profile, role, definition, record, credit,
                                imported_claim=imported_claim)

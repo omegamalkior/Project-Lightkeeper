@@ -35,6 +35,45 @@ claim history. Existing handlers using `gate.DB.transact(edit)` can still edit
 the original layout. New handlers should use `gate.DB.profile.transact(role,
 edit)`. Register characters through the gate's normal creation flow.
 
+## One writer for equipment and XP
+
+Keep one `CharacterStore` for each character file. The gate already supplies
+one as `gate.DB`. Use `db.grant_and_equip_primary(role, character, copy_id,
+definition)` for a new copy and `db.equip_primary(role, character, copy_id)`
+for an explicit switch. A repeated grant leaves the current choice alone.
+
+An older equipment producer that stages a complete document can pass its
+three arguments directly to the shared store on its equipment path.
+
+```python
+snapshot = db.commit_equipment(path, snapshot, updated)
+```
+
+Pass the original file bytes as `snapshot` and a separate proposed document
+as `updated`. The callback accepts only weapon grants and slot changes for
+existing roles. It checks the file, keeps ownership and unrelated progress,
+then returns the committed bytes and refreshes the proposal's revision.
+On `Conflict`, discard the proposal and re-read the role before retrying.
+Do not follow this call with another file replacement. A separate writer can
+leave the correct selection on disk but an obsolete previous generation.
+
+For missions use **one** of the following calls per checkpoint. Both use
+the shared transaction. The second form is for a checkout with Team XP.
+
+```python
+db.save_mission(role, definition, record)
+# Or, when using the Team XP adapter
+team_xp.save_mission_with_xp(db.profile, role, definition, record)
+```
+
+Both accept `imported_claim=True` for a validated, already paid completion.
+Even without a separate XP receipt, retrying that mission through
+`db.award_team_xp` cannot pay it again. Never run a standalone settlement
+writer against a shared file. Direct XP awards are for trusted events with
+stable IDs and do not validate objectives.
+
+## Character restoration
+
 On login, the server reads the saved avatar level and the role's selected
 character in `system("play")["character"]`. The starting character setting is
 the fallback. A selected trial reward takes precedence. The final selection
@@ -64,9 +103,12 @@ dialogue controls and native presentation remain separate.
 Trial credits retain the fork's provisional defaults of 100 XP per mission
 and 100 XP per team level. `DRGATE_MISSION_XP` and
 `DRGATE_TEAM_XP_PER_LEVEL` configure positive amounts. A saved rate remains
-in effect. For roles already carrying `xp_costs` from Team XP, each transition
-uses its own saved cost. At the final level the rate is null and surplus XP
-remains on that role. Choosing a curve for a new role belongs to Team XP.
+in effect. A first mission credit with no saved rate uses the positive
+integer costs in the JSON array selected by `DRGATE_TEAM_XP_CURVE` when
+configured. Invalid costs abort the entire checkpoint. The array is stored
+per role in `xp_costs`. Later edits to the file cannot reprice saved XP.
+At the final level the rate is null and surplus XP remains on that role.
+Direct legacy awards with no saved costs still start with a fixed rate.
 A matching, validated legacy completion is credited only when its
 receipt is absent. If an old build already credited a partial checkpoint,
 the server only clears the premature unlock when the receipt, objective

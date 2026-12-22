@@ -31,7 +31,7 @@ class GameProfileTest(unittest.TestCase):
         self.folder = Path(self.enterContext(tempfile.TemporaryDirectory()))
         self.file = self.folder / "characters.json"
         self.enterContext(patch.dict(os.environ, DRGATE_DB=str(self.file), DRGATE_TEAM_XP_PER_LEVEL="100",
-                                    DRGATE_MISSION_XP="100"))
+                                    DRGATE_MISSION_XP="100", DRGATE_TEAM_XP_CURVE=""))
         self.legacy = {"avatars": {"11": {"roleid": "11", "level": 4, "name": "one"}},
                        "unrelated": {"opaque": [11, False]}}
         self.file.write_text(json.dumps(self.legacy), encoding="utf8")
@@ -78,6 +78,64 @@ class GameProfileTest(unittest.TestCase):
                 self.file.write_bytes(before)
                 with self.assertRaises(InvalidSave):
                     self.reopen()
+                self.assertEqual(self.file.read_bytes(), before)
+
+    def test_equipment_callback_returns_a_reusable_snapshot_and_exact_previous_generation(self):
+        self.db.grant_and_equip_primary(11, 9, "a", 10)
+        self.db.grant_and_equip_primary(11, 9, "b", 10)
+        self.db.award_team_xp(11, "first", 50)
+        raw = self.file.read_bytes()
+        proposal = json.loads(raw)
+        for choice in ("a", "b"):
+            revision = self.db.profile.revision
+            proposal["equipment_v1"]["11"]["primary"]["9"] = choice
+            prior = raw
+            raw = self.db.commit_equipment(str(self.file), prior, proposal)
+            self.assertEqual(json.loads(raw), proposal)
+            self.assertEqual(self.file.read_bytes(), raw)
+            self.assertEqual(self.reopen().primary_weapon(11, 9), (choice, 10))
+            self.assertEqual(self.db.profile.revision, revision + 1)
+            self.assertEqual(self.db.commit_equipment(self.file, raw, proposal), raw)
+            recovered = GameProfile.recover_to(self.file, self.folder / (choice + ".json"))
+            self.assertEqual(recovered.path.read_bytes(), prior)
+            self.assertEqual(recovered.read(11).system("team")["xp"], 50)
+
+    def test_equipment_callback_does_not_publish_failed_or_stale_updates(self):
+        proposed = json.loads(self.before)
+        proposed["equipment_v1"] = {"11": {"weapons": {"new": 1}, "primary": {"9": "new"}}}
+        with patch.object(os, "replace", side_effect=OSError("blocked")), self.assertRaises(OSError):
+            self.db.commit_equipment(self.file, self.before, proposed)
+        self.assertEqual(self.file.read_bytes(), self.before)
+        self.assertNotIn(METADATA, proposed)
+        self.assertIsNone(self.db.primary_weapon(11, 9))
+        raw = self.db.commit_equipment(self.file, self.before, proposed)
+        self.assertEqual(proposed[METADATA]["revision"], 1)
+        stale = self.reopen()
+        self.db.award_team_xp(11, "newer", 12)
+        paid = self.file.read_bytes()
+        for db in (self.db, stale):
+            with self.assertRaises(Conflict):
+                db.commit_equipment(self.file, raw, proposed)
+        self.assertEqual(self.file.read_bytes(), paid)
+
+    def test_equipment_callback_keeps_ownership_and_unrelated_state(self):
+        self.db.grant_and_equip_primary(11, 9, "owned", 1)
+        before = self.file.read_bytes()
+        with self.assertRaises(InvalidSave):
+            self.db.commit_equipment(self.folder / "other.json", before, json.loads(before))
+        for change in ("drop", "level", "metadata", "type"):
+            with self.subTest(change=change):
+                proposal = json.loads(before)
+                if change == "drop":
+                    proposal["equipment_v1"]["11"] = {"weapons": {}, "primary": {}}
+                elif change == "level":
+                    proposal["avatars"]["11"]["level"] = 77
+                elif change == "metadata":
+                    del proposal[METADATA]
+                else:
+                    proposal["equipment_v1"]["11"]["weapons"]["owned"] = True
+                with self.assertRaises(InvalidSave):
+                    self.db.commit_equipment(self.file, before, proposal)
                 self.assertEqual(self.file.read_bytes(), before)
 
     def test_equipment_handler_cannot_erase_newer_claims_or_reselect_old_copy(self):
@@ -222,6 +280,43 @@ class GameProfileTest(unittest.TestCase):
         self.assertFalse(self.reopen().resume_mission(11, self.quest)["equipped"])
         self.assertEqual(self.reopen().avatars()["11"]["pub_info"]["teamLevel"], 2)
         self.assertEqual(self.reopen().data["team_progress"]["11"]["receipts"], {"mission:demo": 100})
+
+    def test_first_mission_credit_pins_configured_costs_without_repricing_other_roles(self):
+        curve = self.folder / "costs.json"
+        os.environ.update(DRGATE_TEAM_XP_CURVE=str(curve), DRGATE_MISSION_XP="27")
+        self.db.add_avatar({"roleid": "22"})
+        self.db.award_team_xp(22, "earlier", 94)
+        self.db.save_mission(11, self.quest, PARTIAL)
+        before = self.file.read_bytes()
+        curve.write_text("[20,0]", encoding="utf8")
+        with self.assertRaises(InvalidSave):
+            self.db.save_mission(11, self.quest, FINAL)
+        self.assertEqual(self.file.read_bytes(), before)
+        self.assertFalse(self.db.profile.read(11).claimed("missions", "demo"))
+        revision = self.db.profile.revision
+        curve.write_text("[20,40]", encoding="utf-8-sig")
+        self.assertTrue(self.db.save_mission(11, self.quest, FINAL))
+        self.assertEqual(self.db.profile.revision, revision + 1)
+        self.assertEqual(self.reopen().data["team_progress"]["11"], {
+            "xp": 7, "xp_per_level": 40, "xp_costs": [20, 40], "receipts": {"mission:demo": 27}})
+        self.assertEqual(self.reopen().avatars()["11"]["pub_info"]["teamLevel"], 2)
+        curve.unlink()
+        self.assertTrue(self.reopen().save_mission(22, self.quest, FINAL, imported_claim=False))
+        self.assertEqual(self.reopen().data["team_progress"]["22"]["xp"], 21)
+        self.assertTrue(self.reopen().award_team_xp(11, "second", 34))
+        self.assertEqual(self.reopen().data["team_progress"]["11"]["xp"], 1)
+
+    def test_journal_only_payment_blocks_direct_credit_after_restart_for_its_role(self):
+        self.db.add_avatar({"roleid": "22"})
+        self.assertTrue(self.db.save_mission(11, self.quest, FINAL, imported_claim=True))
+        before = self.file.read_bytes()
+        for amount in (27, 300):
+            self.assertFalse(self.reopen().award_team_xp(11, "mission:demo", amount))
+        self.assertEqual(self.file.read_bytes(), before)
+        self.assertNotIn("team_progress", self.reopen().data)
+        self.assertTrue(self.reopen().award_team_xp(22, "mission:demo", 27))
+        self.assertTrue(self.reopen().award_team_xp(11, "other", 3))
+        self.assertEqual(self.reopen().data["team_progress"]["11"]["xp"], 3)
 
     def test_import_legacy_completion_with_or_without_existing_credit(self):
         for paid in (False, True):
