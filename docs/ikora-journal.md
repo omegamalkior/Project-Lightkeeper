@@ -21,9 +21,12 @@ python -I server/drserver.py --port 47000
 
 Use the normal local loader with the same port, without the panel variable.
 The trial uses a separate `runtime/ikora-journal/avatars.json` database.
-Each new test avatar starts at a **synthetic checkpoint** after task 10156.
+Each finished test character starts at a **synthetic checkpoint** after task 10156.
 The trial never imports existing campaign progress. A saved record
 missing that prerequisite or already past Ikora receives no assignment.
+An unfinished character reserved by the creation screen receives no quest.
+Leave the selected character's `uid` out of `DRGATE_PROPS`. Other avatar
+properties pass through, including an existing journal supplied by its owner.
 To return to normal, start the server in a fresh terminal without the flag.
 
 ## What to check
@@ -35,8 +38,10 @@ To return to normal, start the server in a fresh terminal without the flag.
    message or HUD notification alone cannot confirm the journal entry.
 3. Reconnect with the same character. Check for one restored entry and no
    duplicate mission. The server initializes each new client entity once.
-4. Check for premature completion at spawn. Approach the target and look
-   for `Task.TryFinishTaskNode`. The trial logs the first request matching
+4. Check the player against the target entity's current position. A fixed
+   coordinate from the task record can give the opposite range result.
+   Try starting outside the target and restoring a character inside it.
+   Look for `Task.TryFinishTaskNode`. The trial logs the first request matching
    the current avatar, task and objective. It never awards progress or
    treats a request as proof of arrival or journal visibility.
 
@@ -56,9 +61,21 @@ marker, quest ID and reward step are separate from the objective ID.
 The trial puts one unfinished node in `nodeMap` on creation and reconnect.
 The client's initialization references the map values, `nodeID` and
 `customData`. The trial avoids a second start event. The map key is the
-objective ID for this experiment. Its runtime key type and any required
-numeric index still need client verification. No numeric index is inferred
-from table order. Completion history stays empty.
+objective ID for this experiment. The position node has index 1 in the
+task flow, so the trial sends `idx` 1 and `currentNodeIdxs` [1]. Completion
+history stays empty. Verify the map key type and display in the client.
+
+With a transactional character store, admission checks the store's draft
+and commits only a new assignment. A rejected write cannot publish a new
+quest. Reconnecting to an active assignment needs no write. The original
+store still uses its save method and restores its prior state on failure.
+
+Keep the journal branch's initial property encoding when testing with
+another server revision. The outer map needs one assignment operation.
+An additional nested map operation on that same field fails the wire test.
+The server's typed node has a Boolean `finished`. The property encoding
+represents it as integer zero. A raw message reader needs the field type
+before passing the node to a consumer that requires an actual Boolean.
 
 Run `python -I -B server/tests/test_ikora_journal.py` with Python 3.14
 to check the server in a temporary directory. Tests use synthetic characters

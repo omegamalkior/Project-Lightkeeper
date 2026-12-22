@@ -1,5 +1,6 @@
 """Isolated admission, reconnect and outgoing journal packet tests. -AA"""
 from contextlib import contextmanager
+from copy import deepcopy
 import json
 import os
 from pathlib import Path
@@ -35,6 +36,53 @@ def trial(*, wire=False):
 
 
 class Admission(unittest.TestCase):
+    def test_transactional_admission_and_refusal(self):
+        class Store:
+            def __init__(self):
+                self.snapshot = {"avatars": {"4": {"login_step": 30}}, "other": [7]}
+                self.writable = False
+                self.commits = 0
+
+            @property
+            def data(self):
+                return self.snapshot
+
+            def transact(self, update):
+                draft = deepcopy(self.snapshot)
+                if not update(draft) or not self.writable:
+                    return False
+                self.snapshot = draft
+                self.commits += 1
+                return True
+
+        with trial() as (_, journal):
+            db = Store()
+            self.assertFalse(journal.admit(db, "4"))
+            self.assertNotIn("ikora_journals", db.data)
+            db.writable = True
+            self.assertTrue(journal.admit(db, "4"))
+            self.assertTrue(journal.admit(db, "4"))
+            self.assertFalse(journal.admit(db, "absent"))
+            self.assertEqual(db.commits, 1)
+            self.assertEqual(db.data["other"], [7])
+            self.assertEqual(db.data["ikora_journals"]["4"],
+                             {"completed": [10156], "active": 10157})
+
+    def test_pending_role_is_admitted_only_after_creation(self):
+        with trial() as (_, journal):
+            db = Mock()
+            character = {"roleid": "4", "login_step": 29}
+            db.data = {"avatars": {"4": character}}
+            for step in (29, 0, False, "30", 30.0, None):
+                character["login_step"] = step
+                self.assertFalse(journal.admit(db, "4"))
+            self.assertNotIn("ikora_journals", db.data)
+            db.save.assert_not_called()
+            character["login_step"] = 30
+            self.assertTrue(journal.admit(db, "4"))
+            self.assertTrue(journal.admit(db, "4"))
+            db.save.assert_called_once_with()
+
     def test_eligibility_and_retry(self):
         with trial() as (_, journal):
             db = Mock()
@@ -75,22 +123,35 @@ class Admission(unittest.TestCase):
             for key, value in (("LIGHTKEEPER_HAVEN_TRIAL", "unused"),
                                ("LIGHTKEEPER_HAVEN_PANEL", "unused"),
                                ("LIGHTKEEPER_IKORA_JOURNAL", "unknown"),
-                               ("DRGATE_SPACENO", "0"), ("DRGATE_PROPS_IN", "param")):
+                               ("DRGATE_SPACENO", "0"), ("DRGATE_PROPS_IN", "param"),
+                               ("DRGATE_PROPS", '{"uid":42}')):
                 with patch.dict(os.environ, {key: value}), self.assertRaises(ValueError):
                     journal.prepare(root / "server")
             self.assertFalse((root / "runtime").exists())
+            with patch.dict(os.environ, DRGATE_PROPS='{"level":7}'):
+                journal.prepare(root / "server")
+            self.assertTrue((root / "runtime" / "ikora-journal").is_dir())
 
 
 class JournalWire(unittest.TestCase):
+    @staticmethod
+    def seed(root, journals=None):
+        # Use a fresh file so a read-only store can load its own copy.
+        path = root / "runtime" / "ikora-journal" / "avatars.json"
+        path.parent.mkdir(parents=True)
+        avatars = {role: {"roleid": role, "login_step": step}
+                   for role, step in (("41", 30), ("42", 30), ("43", 29))}
+        path.write_text(json.dumps({"avatars": avatars, "ikora_journals": journals or {}}),
+                        encoding="utf-8")
+        return path
+
     def test_avatar_and_restart(self):
         with trial(wire=True) as (root, _):
+            path = self.seed(root, {"42": {"completed": []}})
             import drserver
             gate = drserver.gate
             pb = gate.pb_parse
-            path = root / "runtime" / "ikora-journal" / "avatars.json"
             self.assertEqual(Path(gate.DB.path), path)
-            gate.DB.data = {"avatars": {"41": {}, "42": {}},
-                            "ikora_journals": {"42": {"completed": []}}}
 
             def login(uid):
                 avatar = gate.GateSession(None, ("127.0.0.1", 0), bytes(6))
@@ -129,6 +190,10 @@ class JournalWire(unittest.TestCase):
                 self.assertEqual(pb(node[2][0])[4], [first])
                 detail = {pb(f[2][0])[4][0]: f for f in entries(node)}
                 self.assertEqual(pb(detail[b"nodeID"][3][0])[4], [first])
+                self.assertEqual(pb(detail[b"idx"][3][0])[1], [1])
+                self.assertEqual(fields[b"currentNodeIdxs"][1], [44])
+                current, = entries(fields[b"currentNodeIdxs"])
+                self.assertEqual(pb(current[3][0])[1], [1])
                 self.assertEqual(detail[b"customData"][1], [45])
                 self.assertFalse(entries(detail[b"customData"]))
                 self.assertEqual(pb(detail[b"finished"][3][0])[1], [0])
@@ -147,6 +212,10 @@ class JournalWire(unittest.TestCase):
             _, props, calls = login(42)
             self.assertNotIn(b"Task_taskData", props)
             self.assertEqual(len(calls), 1)
+            _, props, calls = login(43)
+            self.assertNotIn(b"Task_taskData", props)
+            self.assertEqual(len(calls), 1)
+            self.assertNotIn("43", gate.DB.data["ikora_journals"])
             self.assertFalse((root / "runtime" / "haven-dialogue").exists())
             self.assertNotIn("walk", sys.modules)
 
@@ -161,10 +230,10 @@ class JournalWire(unittest.TestCase):
                 self.assertEqual(outer[4], nested[4])
 
     def test_finish_request_is_evidence_only(self):
-        with trial(wire=True) as (_, journal):
+        with trial(wire=True) as (root, journal):
+            self.seed(root)
             import drserver
             gate = drserver.gate
-            gate.DB.data["avatars"] = {"41": {}, "42": {}}
             player = gate.GateSession(None, ("127.0.0.1", 0), bytes(6))
             messages = []
             player.log = messages.append

@@ -1,4 +1,5 @@
 """Opt-in, local Ikora journal admission experiment. No overlay or game assets. -AA"""
+import json
 import os
 from pathlib import Path
 
@@ -6,9 +7,12 @@ from pathlib import Path
 PREVIOUS = 10156
 IKORA = 10157
 ACCEPTED = 2
+CREATION_DONE = 30
 # The activation node leads to this position objective. The activation
 # marker itself has no journal text and is not a playable objective.
 FIRST_OBJECTIVE = "PnMNYdxFfMKp4z4uNzMWJM"
+# The position node's own index, independent of its order in the table.
+FIRST_INDEX = 1
 
 
 def prepare(server_dir):
@@ -17,6 +21,9 @@ def prepare(server_dir):
         raise ValueError("Expected LIGHTKEEPER_IKORA_JOURNAL=after-10156")
     if os.environ.get("LIGHTKEEPER_HAVEN_TRIAL") or os.environ.get("LIGHTKEEPER_HAVEN_PANEL"):
         raise ValueError("Run the journal trial with both Haven panel options unset.")
+    overrides = json.loads(os.environ.get("DRGATE_PROPS") or "{}")
+    if not isinstance(overrides, dict) or "uid" in overrides:
+        raise ValueError("The journal trial needs the selected character's own uid.")
     if (os.environ.get("DRGATE_AVATAR", "1") != "1"
             or os.environ.get("DRGATE_PROPS_IN", "aoi") != "aoi"
             or os.environ.get("DRGATE_SPACENO", "100101") != "100101"
@@ -27,11 +34,17 @@ def prepare(server_dir):
     os.environ["DRGATE_DB"] = str(folder / "avatars.json")
 
 
-def admit(db, role):
-    """Commit once before publishing to a client. Never advance a completed quest."""
-    if role not in db.data["avatars"]:
-        return False
-    journals = db.data.get("ikora_journals", {})
+def _admit_draft(data, role):
+    """Return (accepted, changed). Replace only the draft's journal section."""
+    avatar = data["avatars"].get(role)
+    if not isinstance(avatar, dict):
+        return False, False
+    # Creation can reserve a role before the player finishes it. Legacy
+    # records omit this field and the server treats them as complete.
+    step = avatar.get("login_step", CREATION_DONE)
+    if type(step) is not int or step != CREATION_DONE:
+        return False, False
+    journals = data.get("ikora_journals", {})
     # Only this isolated test database starts after the prerequisite. Existing
     # records must qualify on their own, even if the character reconnects.
     if not isinstance(journals, dict):
@@ -43,11 +56,35 @@ def admit(db, role):
     if not isinstance(done, list) or any(type(n) is not int for n in done):
         raise ValueError("Invalid journal history")
     if PREVIOUS not in done or IKORA in done:
-        return False
+        return False, False
     if "active" in record:
-        return type(record["active"]) is int and record["active"] == IKORA
+        return type(record["active"]) is int and record["active"] == IKORA, False
+    data["ikora_journals"] = {**journals, role: {**record, "active": IKORA}}
+    return True, True
+
+
+def admit(db, role):
+    """Publish only a persisted admission or an already active quest."""
+    if callable(getattr(type(db), "transact", None)):
+        # CharacterStore exposes read-only data. Check eligibility on the
+        # store's own draft, so a refused commit never counts as admission.
+        resumed = False
+
+        def update(draft):
+            nonlocal resumed
+            accepted, changed = _admit_draft(draft, role)
+            resumed = accepted and not changed
+            return changed
+
+        return db.transact(update) is True or resumed
+
+    # The original store publishes a replacement on save.
     before = db.data
-    db.data = {**before, "ikora_journals": {**journals, role: {**record, "active": IKORA}}}
+    draft = before.copy()
+    accepted, changed = _admit_draft(draft, role)
+    if not changed:
+        return accepted
+    db.data = draft
     try:
         db.save()
     except Exception:
@@ -74,9 +111,11 @@ def install(gate):
 
             # The client reads the current node from the initial avatar map
             # during PostInit. Sending a second node start could run it twice.
-            node = {"nodeID": FIRST_OBJECTIVE, "finished": False, "customData": {}}
+            node = {"nodeID": FIRST_OBJECTIVE, "idx": FIRST_INDEX,
+                    "finished": False, "customData": {}}
             task = {"taskID": IKORA, "taskAcceptStatus": ACCEPTED, "firstShow": 1,
-                    "nodeMap": {FIRST_OBJECTIVE: node}, "finishIdxs": []}
+                    "nodeMap": {FIRST_OBJECTIVE: node},
+                    "currentNodeIdxs": [FIRST_INDEX], "finishIdxs": []}
             eid = super().area_create(cls, dict(props, Task_taskData={IKORA: task}))
             # Initialize the new client entity, even on reconnect. This does
             # not complete an objective, replay a reward or require F8.
