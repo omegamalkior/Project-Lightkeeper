@@ -57,6 +57,7 @@ enum { QUEUE_LIMIT = 512 };
 static int reserved_ups;
 static bool keys_down[256];  // input_keycode_from_vk returns codes below 256
 static bool g_touching;
+enum { TOUCH_CAPTURE_LOST = -1 }; // internal only, translated before queueing
 static float g_last_x, g_last_y;
 
 static bool admit_event(in_event *e, int pad_delta) {
@@ -75,7 +76,8 @@ static bool admit_event(in_event *e, int pad_delta) {
         if (e->repeat && !*held) return false;  // the initial press was dropped
     } else if (e->source == 0x1002) {
         held = &g_touching;
-        if (e->action == 1 && e->x[0] < 0) {
+        if (e->action == TOUCH_CAPTURE_LOST) {
+            e->action = 1;
             e->x[0] = g_last_x;
             e->y[0] = g_last_y;
         }
@@ -104,9 +106,21 @@ static bool enqueue(in_event *e, int pad_delta) {
     e->time_ns = now_ns();
     AcquireSRWLockExclusive(&g_queue.lock);
     if (!admit_event(e, pad_delta)) {
+        // A long drag can fill the queue before reaching its target. Replace
+        // only an adjacent move from the same contact, never a press or key.
+        // The existing queue entry already owns its semaphore token.
+        in_event *tail = g_queue.tail;
+        bool replace = g_touching && e->source == 0x1002 && e->action == 2 &&
+                       tail && tail->source == e->source && tail->device == e->device &&
+                       tail->action == 2 && tail->ids[0] == e->ids[0];
+        if (replace) {
+            tail->x[0] = e->x[0];
+            tail->y[0] = e->y[0];
+            tail->time_ns = e->time_ns;
+        }
         ReleaseSRWLockExclusive(&g_queue.lock);
         free(e);
-        return false;
+        return replace;
     }
     if (g_queue.tail) g_queue.tail->next = e; else g_queue.head = e;
     g_queue.tail = e;
@@ -132,6 +146,9 @@ void input_touch(int action, float x, float y) {  // action: 0 down, 1 up, 2 mov
     e->y[0] = y;
     push(e);
 }
+
+// Captured mouse releases can have negative client coordinates.
+void input_touch_capture_lost(void) { input_touch(TOUCH_CAPTURE_LOST, 0, 0); }
 
 void input_scroll(float x, float y, float vscroll) {
     in_event *e = calloc(1, sizeof *e);

@@ -207,9 +207,63 @@ static void check_ranges(void) {
 }
 
 
+// Drag through two targets, then release. The last move must still reach
+// the reader when a long gesture fills the queue and capture is lost.
+static void check_drag(in_queue *q) {
+    in_event *e;
+    input_touch(0, 30, 900);
+    for (int y = 899; y >= 100; --y) input_touch(2, 30, y);
+    input_touch_capture_lost(); // lost capture
+    int last = -1, moves = 0, ups = 0;
+    while (sh_AInputQueue_getEvent(q, &e) == 0) {
+        if (e->action == 2) {
+            CHECK(!moves || e->y[0] < last);
+            last = (int)e->y[0];
+            moves++;
+        } else if (e->action == 1) {
+            CHECK(e->y[0] == 100 && last == 100);
+            ups++;
+        }
+        sh_AInputQueue_finishEvent(q, e, 1);
+    }
+    CHECK(moves == QUEUE_LIMIT - 2 && ups == 1 && !tokens && !reserved_ups);
+
+    // Windows can report a real pointer release outside the left edge.
+    input_touch(0, 30, 80);
+    input_touch(2, 5, 40);
+    input_touch(1, -5, 20);
+    input_touch_capture_lost(); // lost capture
+    ups = 0;
+    while (sh_AInputQueue_getEvent(q, &e) == 0) {
+        if (e->action == 1) {
+            CHECK(e->x[0] == -5 && e->y[0] == 20);
+            ups++;
+        }
+        sh_AInputQueue_finishEvent(q, e, 1);
+    }
+    CHECK(ups == 1 && !tokens && !reserved_ups);
+
+    // Never move an earlier sample across an intervening key.
+    input_touch(0, 1, 2);
+    input_touch(2, 3, 4);
+    input_key(30, true, 0);
+    for (int i = 0; i < QUEUE_LIMIT; ++i) input_key(30, true, 1);
+    input_touch(2, 5, 6);
+    input_key(30, false, 0);
+    input_touch_capture_lost(); // lost capture
+    while (sh_AInputQueue_getEvent(q, &e) == 0) {
+        if (e->type == 2 && e->action == 2) CHECK(e->x[0] == 3 && e->y[0] == 4);
+        if (e->type == 2 && e->action == 1) CHECK(e->x[0] == 5 && e->y[0] == 6);
+        sh_AInputQueue_finishEvent(q, e, 1);
+    }
+    CHECK(!tokens && !reserved_ups);
+}
+
+
 int main(void) {
     in_queue *q = input_queue();
     InterlockedExchange(&g_queue_live, 1); // attachLooper would poll physical devices
+    check_drag(q);
     check_partial_stops(q);
     check_axis_swap(q);
     check_ranges();
@@ -262,7 +316,7 @@ int main(void) {
     CHECK(e->action == 0);
     sh_AInputQueue_finishEvent(q, e, 1);
     for (int i = 0; i < 4096; ++i) input_touch(2, i, 20);
-    input_touch(1, -1, -1);  // lost capture
+    input_touch_capture_lost();  // lost capture
     CHECK(tokens == 512);
     int ups = 0;
     while (sh_AInputQueue_getEvent(q, &e) == 0) {

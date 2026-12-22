@@ -126,3 +126,17 @@ The standalone input queue test exercises five partial stops, a simultaneous
 stop and start, both stick dead zones and the trigger range. It never opens a
 device. These tests check Android event delivery. Confirm actual bindings,
 vehicle deceleration and camera response separately in a playable scene.
+
+## Touch drag regression checks
+
+The mouse supplies a single touch. For movement gestures that depend on
+reaching a target before release, a full queue could keep a stale move even
+though the release reached the correct point. Under pressure the loader now
+updates the final queued move only if it belongs to the same uninterrupted
+drag. A key, button or other intervening event prevents replacement.
+
+A real pointer release can occur left of the window. Only capture loss uses
+the last known position. The queue test covers both paths, including a second
+capture notification after a real release. It checks event delivery without
+a game window. Confirm sprint and vehicle summoning separately with an active
+touch layout in a playable scene.

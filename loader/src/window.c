@@ -5,6 +5,7 @@
 #include <windowsx.h>
 
 void input_touch(int action, float x, float y);
+void input_touch_capture_lost(void);
 void input_scroll(float x, float y, float vscroll);
 void input_key(int keycode, bool down, int repeat);
 int input_keycode_from_vk(unsigned vk);
@@ -41,7 +42,7 @@ static LRESULT CALLBACK wndproc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
         ReleaseCapture();
         return 0;
     case WM_CAPTURECHANGED:
-        input_touch(1, -1, -1);  // ignored unless a touch is active: lifts the finger if capture is lost
+        input_touch_capture_lost();
         return 0;
     case WM_MOUSEWHEEL: {
         POINT pt = { GET_X_LPARAM(lp), GET_Y_LPARAM(lp) };

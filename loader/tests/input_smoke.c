@@ -31,8 +31,8 @@ int main(void) {
     InterlockedExchange(&g_queue_live, 1);
     input_touch(0, 1, 2);
     input_touch(2, 30, 40);
-    input_touch(1, -1, -1);
-    input_touch(1, -1, -1);  // already released
+    input_touch_capture_lost();
+    input_touch_capture_lost();  // already released
     input_key(62, true, 0);
     input_key(62, false, 0);
     const int actions[] = {0, 2, 1, 0, 1};
