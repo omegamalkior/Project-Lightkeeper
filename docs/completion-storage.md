@@ -1,21 +1,37 @@
 # Completion storage check
 
-Run from the repository root with Python 3.12.
+Run with Python 3.12 from the repository root.
 
     python -I server/tests/test_completion_storage.py -v
 
-The check isolates GateDb from the module initialization that opens the default
-database. It uses a temporary file and two synthetic characters. On the reviewed
-main revision, writing an identical snapshot twice preserved the counter and
-unlock flag, discovery history distinct from items held, and a claimed flag.
-Two fresh Python processes read those fields before and after an unrelated
-name update. The second character stayed separate. The existing reader emitted
-a ResourceWarning because its input file is opened without a context manager.
+The test isolates GateDb to avoid opening the default database. It only uses
+disposable characters. The legacy store at 7c415f8 replaces the whole character
+when add_avatar receives an existing ID. A synthetic partial replacement erased
+the omitted completion fields. The only caller found on that revision creates
+characters, so this is a storage hazard, not evidence of a live reset.
 
-GateDb.add_avatar replaces an entire character. A partial replacement can
-discard omitted progress. Preserve existing fields when updating a character
-and settle account versus character scope before choosing where progress lives.
-The initial avatar properties in avatar_login do not forward arbitrary fields.
+## Partial writes
+
+Use completion_update.update_completion only with a transactional store and
+an existing permanent completion record. The caller supplies a trusted role,
+field and nested mapping of absolute nonnegative counts or boolean flags.
+The helper preserves omitted fields and unknown siblings. It rejects unknown
+paths and invalid leaf values. Never use it for event deltas, revocable goals,
+current inventory, seasonal resets or untrusted input.
+
+A repeated or older value is a no-op. On stale-write rejection, reopen and
+revalidate the operation. Do not retry by replacing a character. An absent
+transaction API causes a refusal before any write. The module has no production
+caller in this branch and introduces no database fields.
+
+## Verification
+
+On 7c415f8 the merge test passed and the integration check reported a skip
+after reproducing the legacy loss and checking the refusal. On the fork's
+fixes/economy-save-safety storage at 058d257 both checks passed. Duplicate
+creation was rejected. A partial claim update survived a fresh Python read,
+a repeated update did nothing, and a stale writer could not erase the claim.
+The second character remained separate. No game process was started.
 
 ## Still to verify in an integrated build
 
@@ -26,5 +42,5 @@ The initial avatar properties in avatar_login do not forward arbitrary fields.
 - Complete the last requirement of a group. Repeat the claim after restart.
   Check for one grant and one score change, with the earned state still visible.
 
-The fixture has no production schema. Repeated snapshot writes do not exercise
-event deduplication, unlock conditions, user interface refresh or game restarts.
+The fixture has no production schema. Snapshot tests do not exercise event
+deduplication, unlock conditions, user interface refresh or game restarts.
