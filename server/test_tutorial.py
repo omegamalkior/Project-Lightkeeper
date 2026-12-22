@@ -7,6 +7,15 @@ import unittest
 from unittest.mock import Mock, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+import tutorial_mission
+
+try:
+    import mission
+except ModuleNotFoundError as error:
+    if error.name != "mission":
+        raise
+    mission = None
+
 with tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ, DRGATE_DB=str(Path(tmp) / "empty.json")):
     import gate
 
@@ -109,6 +118,94 @@ class TutorialTest(unittest.TestCase):
         del os.environ["DRGATE_TUTORIAL"]
         self.create()
         self.assertEqual(self.client.entity_call.call_args.args[0], "OnTeleportIn")
+
+
+@unittest.skipIf(mission is None, "Requires the local mission adapter on the import path")
+class MissionHandoffTest(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.path = str(Path(self.tmp.name) / "players.json")
+        self.enterContext(patch.dict(os.environ, DRGATE_SKIP_INTRO="0"))
+        self.enterContext(patch.object(gate, "DB", gate.GateDb(self.path)))
+        gate.DB.add_avatar(dict(roleid="42", login_step=10, first_game=True))
+        self.bindings = {10: "first", 20: "second"}
+        self.start("first")
+
+    def start(self, key):
+        gate.DB = gate.GateDb(self.path)
+        point = mission.Point((1, 2, 3), 1, "test")
+        spec = mission.Mission(key, "sample", ("a", "b"), ("", ""), (point, point),
+                               7, "fixture", ((), ("line",)), 9)
+        cls = tutorial_mission.session_class(gate, mission, spec, self.bindings)
+        self.client = object.__new__(cls)
+        self.client.entity_call = Mock()
+        self.client.area_create = Mock()
+        self.client.avatar_login(42)
+        self.client.position = point.xyz
+
+    def stage(self):
+        return gate.DB.avatars()["42"]["login_step"]
+
+    def before_last_action(self):
+        self.assertTrue(self.client.accept())
+        self.assertFalse(self.client.interact(1))
+        self.assertTrue(self.client.interact(0))
+        self.assertTrue(self.client.interact(1))  # dialogue only
+
+    def test_restart_before_completion(self):
+        self.before_last_action()
+        self.start("first")
+        self.assertEqual(self.stage(), 10)
+        self.assertEqual(self.client.progress()["line"], 1)
+        self.assertTrue(self.client.interact(1))
+        self.assertEqual(self.stage(), 20)
+        self.start("first")
+        self.assertEqual(self.stage(), 20)
+        self.start("second")
+        self.before_last_action()
+        self.assertTrue(self.client.interact(1))
+        self.assertEqual(self.stage(), 29)
+        self.client.area_create.assert_not_called()
+
+    def test_unrelated_mission(self):
+        self.start("other")
+        self.before_last_action()
+        self.assertTrue(self.client.interact(1))
+        self.assertEqual(self.stage(), 10)
+
+    def test_future_mission_and_temporary_skip(self):
+        self.start("second")
+        self.assertFalse(self.client.accept())
+        self.start("first")
+        self.before_last_action()
+        with patch.dict(os.environ, DRGATE_SKIP_INTRO="1"):
+            self.assertFalse(self.client.interact(1))
+        self.assertEqual(self.stage(), 10)
+        self.assertTrue(self.client.interact(1))
+        self.assertEqual(self.stage(), 20)
+
+    def test_recover_between_writes(self):
+        self.before_last_action()
+        save = gate.DB.save
+        def fail_stage_write():
+            if self.stage() == 20:
+                raise OSError("simulated interruption")
+            save()
+        with patch.object(gate.DB, "save", fail_stage_write), self.assertRaises(OSError):
+            self.client.interact(1)
+        self.assertEqual(self.stage(), 10)
+        self.start("first")
+        self.assertEqual(self.stage(), 20)
+        self.assertEqual(self.client.progress()["step"], 2)
+        self.start("first")
+        self.assertEqual(self.stage(), 20)
+
+    def test_reject_ambiguous_or_role_screen_mapping(self):
+        for bindings in ({10: "first", 20: "first"}, {29: "first"}, {10: ""}):
+            self.bindings = bindings
+            with self.assertRaises(ValueError):
+                self.start("first")
 
 
 if __name__ == "__main__":
