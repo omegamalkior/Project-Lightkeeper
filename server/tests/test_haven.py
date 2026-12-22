@@ -146,5 +146,5 @@ if __name__ == "__main__":
     if not __debug__:
         raise RuntimeError("Assertions must be enabled")
     with tempfile.TemporaryDirectory() as tmp:
-        exercise(Path(tmp), sys.argv[1])
+        exercise(Path(tmp).resolve(), sys.argv[1])
     print("PASS: all checkpoints, reconnects, stale actions, rollback, selection and isolation")
