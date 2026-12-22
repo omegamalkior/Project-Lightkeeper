@@ -30,6 +30,7 @@ import json
 from compression import zstd
 
 import mpack
+import team_xp
 
 LOGF = print  # replaced by drserver.log
 
@@ -485,6 +486,8 @@ class GateSession:
         roleid = random.randrange(10 ** 9, 10 ** 10)
         avatar = dict(param, roleid=str(roleid), name=name, prefabID=prefab_id, level=1, login_step=LOGIN_STEP_DONE,
                       tutorial_complete=False, first_game=True, createTime=int(time.time()))
+        # Progress is owned by the server, not the character creation form.
+        avatar.pop("pub_info", None)
         DB.add_avatar(avatar)
         self.entity_call("OnCreateAvatarResult", 0, roleid)
         self.avatar_login(roleid)
@@ -722,23 +725,33 @@ LOGIN_STEP_DONE = 30
 class GateDb:
     """The emulator's saved state (characters), a JSON file in runtime/."""
     def __init__(self, path):
-        self.path = path
-        self.data = {"avatars": {}}
-        if os.path.exists(path):
-            with open(path, encoding="utf-8") as f:
-                self.data = json.load(f)
+        self.path = os.fspath(path)
+        self._snapshot = team_xp.read(self.path)
+        self.data = json.loads(self._snapshot) if self._snapshot is not None else {"avatars": {}}
 
     def save(self):
-        tmp = self.path + ".tmp"
-        with open(tmp, "w", encoding="utf-8") as f:
-            json.dump(self.data, f, indent=1)
-        os.replace(tmp, self.path)
+        # A completed checkpoint and its XP receipt must land in the same save.
+        updated = team_xp.settle(self.data)
+        self._snapshot = team_xp.commit(self.path, self._snapshot, updated)
+        self.data = updated
+
+    def award_team_xp(self, roleid, reward_id, amount):
+        """For trusted local completion handlers only. Never expose as a client RPC."""
+        updated = team_xp.award(self.data, str(roleid), reward_id, amount)
+        if updated is self.data:
+            return False
+        self._snapshot = team_xp.commit(self.path, self._snapshot, updated)
+        self.data = updated
+        return True
 
     def avatars(self):
         for a in self.data["avatars"].values():
             # LoginManager.UploadLoginInfo reads pub_info["teamLevel"/"region"/"name"/"lastOnline"]
-            a.setdefault("pub_info", {"teamLevel": 1, "region": 0, "name": a.get("name", ""),
-                                      "lastOnline": int(time.time())})
+            info = a.setdefault("pub_info", {})
+            info.setdefault("teamLevel", 1)
+            info.setdefault("region", 0)
+            info.setdefault("name", a.get("name", ""))
+            info.setdefault("lastOnline", int(time.time()))
             a.setdefault("region", 0)
             # LoginManager.OnUnDoneAvatarLogin: 0 is not a step ("UnKnown AvatarLoginStep")
             if not a.get("login_step"):
@@ -746,8 +759,16 @@ class GateDb:
         return self.data["avatars"]
 
     def add_avatar(self, avatar):
-        self.data["avatars"][avatar["roleid"]] = avatar
-        self.save()
+        roles = self.data["avatars"]
+        key = avatar["roleid"]
+        if key in roles:
+            raise ValueError("Duplicate avatar ID")
+        roles[key] = avatar
+        try:
+            self.save()
+        except Exception:
+            del roles[key]
+            raise
 
 
 DB = GateDb(os.environ.get("DRGATE_DB", os.path.join(os.path.dirname(os.path.abspath(__file__)), "..",

@@ -14,7 +14,7 @@ class AvatarLevelTest(unittest.TestCase):
             # Keep gate's import-time file lookups away from the user's runtime.
             server = Path(tmp) / "server"
             server.mkdir()
-            for name in ("gate.py", "mpack.py"):
+            for name in ("gate.py", "mpack.py", "team_xp.py"):
                 shutil.copyfile(Path(__file__).resolve().parents[1] / name, server / name)
             path = str(Path(tmp) / "avatars.json")
             with patch.dict(os.environ, DRGATE_DB=path, DRGATE_AVATAR="1", DRGATE_SPACENO="0"), \
