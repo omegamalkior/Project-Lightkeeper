@@ -237,6 +237,8 @@ def now_ms():
 class GateSession:
     def __init__(self, proto, addr, prefix):
         self.proto, self.addr, self.prefix = proto, addr, prefix
+        self.haven = getattr(proto, "haven", None)
+        self.haven_member = None
         ip = ".".join(str(x) for x in prefix[:4])
         self.name = f"{ip}:{prefix[4] << 8 | prefix[5]}"
         self.conv = None          # raw 4 conv bytes the client last used
@@ -492,11 +494,23 @@ class GateSession:
     def cs_ReqAvatarLogin(self, eid, uid, *rest):
         """Log in with an existing character: Account.OnLoginAvatarResult(erroCode, roleId,
         detailStr), 0 = LoginAvatarDefines.LOGIN_AVATAR_SUCC (assumed)."""
+        if self.haven:
+            try:
+                uid = int(uid)
+            except (TypeError, ValueError, OverflowError):
+                return
+            if str(uid) not in DB.avatars():
+                self.log("Haven: ignoring unknown character")
+                return
+            if self.haven_member and self.haven_member.role == uid:
+                return
         self.entity_call("OnLoginAvatarResult", 0, int(uid), "")
         self.avatar_login(int(uid))
 
     def avatar_login(self, roleid):
         """Experimental: create the player's entity (PlayerAvatar). DRGATE_AVATAR=0 turns it off."""
+        if self.haven:
+            self.haven.leave(self, clear_view=True)
         if os.environ.get("DRGATE_AVATAR", "1") == "1":
             avatar = DB.avatars().get(str(roleid), {})
             props = {"charid": avatar.get("prefabID", ""), "name": avatar.get("name", ""),
@@ -512,8 +526,49 @@ class GateSession:
             if spaceno:
                 # Experimental: PlayerAvatar.TeleportIn(spaceno, spaceid, position, direction,
                 # pitchAngle, exData, checkSpace) loads a map on the client.
-                self.entity_call(os.environ.get("DRGATE_TELEPORT", "OnTeleportIn"), spaceno, base64.b64encode(object_id()).decode(), SPAWN, 0.0, 0.0, {},
+                if self.haven and spaceno == 100101:
+                    self.haven.enter(self, props, SPAWN)
+                    space = self.haven.space
+                else:
+                    space = base64.b64encode(object_id()).decode()
+                self.entity_call(os.environ.get("DRGATE_TELEPORT", "OnTeleportIn"), spaceno, space, SPAWN, 0.0, 0.0, {},
                                  eid=self.avatar_id)
+
+    # ---- opt-in Haven player visibility ----
+    def cs_Space__OnTeleportDone(self, eid, *args):
+        if self.haven:
+            self.haven.ready(self, eid)
+
+    cs_AvatarLogin__OnLoginProcessComplete = cs_Space__OnTeleportDone
+
+    def on_game_update_pos_info(self, fields):
+        if self.haven:
+            self.haven.move(self, fields, pb_parse)
+
+    on_update_pos_info = on_game_update_pos_info
+
+    def on_game_client_lose_connection(self, fields):
+        if self.haven:
+            self.haven.leave(self)
+
+    def show_peer(self, peer, space):
+        # A remote character is a spatial entity, never a second local PlayerAvatar.
+        self.area_create(os.environ.get("DRGATE_PEER_CLASS", "Avatar"), peer.props,
+                         spatial=(peer.eid, peer.guid, space))
+        self.call("update_aoi_guid", pb_field(1, self.guids[self.avatar_id]) + pb_field(3, peer.guid))
+        self.move_peer(peer)
+
+    def move_peer(self, peer):
+        # AoiInfo.pos -> PositionInfo. Send a complete transform even on first sight.
+        pos = b"".join(struct.pack("<Bd", (i << 3) | 1, v) for i, v in enumerate(peer.position, 4))
+        direction = b"".join(struct.pack("<Bf", (i << 3) | 5, v) for i, v in enumerate(peer.direction, 1))
+        info = (pb_field(1, peer.guid) + pb_field(4, pos) + pb_field(5, direction) +
+                pb_field(7, peer.stamp) + pb_field(9, peer.eid))
+        self.call("update_aoi_info", pb_field(1, info))
+
+    def hide_peer(self, peer):
+        self.call("update_aoi_guid", pb_field(1, self.guids[self.avatar_id]) + pb_field(4, peer.guid))
+        self.call("destroy_entity", pb_field(3, peer.eid))
 
     # ---- server-side PlayerAvatar ----
     def cs_System__ClientPing(self, eid, ts, *rest):
@@ -597,16 +652,18 @@ class GateSession:
         if name == "Account" and os.environ.get("DRGATE_LOGIN", "1") == "1":
             self.account_login()
 
-    def area_create(self, cls, props=None):
+    def area_create(self, cls, props=None, *, spatial=None):
         """Create a client entity of class cls with initial properties props; returns its id."""
         # Entity ids are text: a BSON ObjectId in base64 (16 characters), like the clientid the client
         # sends in connect_server; the client decodes ids as UTF-8.
-        eid = base64.b64encode(object_id())
-        guid = self.guids[eid] = random.randrange(1, 1 << 62)
-        # type CT_GLOBAL (1): CT_ENTITY needs a loaded space (area manager lambda at
-        # libGame.so+0x349c6f0); a global entity goes straight to the class lookup (+0x33d6660).
-        body = (pb_field(1, cls.encode()) + pb_field(2, eid) + pb_field(3, guid) +
-                pb_field(4, 1) + pb_field(11, 1))  # nospace
+        if spatial is None:
+            eid = base64.b64encode(object_id())
+            guid = self.guids[eid] = random.randrange(1, 1 << 62)
+            placement = pb_field(4, 1) + pb_field(11, 1)  # global, no space
+        else:
+            eid, guid, space = spatial
+            placement = pb_field(4, 0) + pb_field(11, 0) + pb_field(12, space.encode())
+        body = pb_field(1, cls.encode()) + pb_field(2, eid) + pb_field(3, guid) + placement
         if props and os.environ.get("DRGATE_PROPS_IN", "aoi") == "param":
             body += pb_field(5, prop_item(props))
         elif props:
@@ -759,6 +816,12 @@ def object_id():
 class GateUdp(asyncio.DatagramProtocol):
     def __init__(self):
         self.sessions = {}
+        self.haven = None
+        if os.environ.get("DRGATE_HAVEN_COOP") == "1":
+            from haven import Haven
+            self.haven = Haven(base64.b64encode(object_id()).decode(), now_ms)
+            for name in ("Space.OnTeleportDone", "AvatarLogin.OnLoginProcessComplete"):
+                RPC_NAMES.setdefault(rpc_index(name), name)
 
     def connection_made(self, transport):
         self.transport = transport
@@ -789,6 +852,8 @@ class GateUdp(asyncio.DatagramProtocol):
             for key, s in list(self.sessions.items()):
                 if t - s.last_seen > 120:
                     s.log("session idle for 120 s: dropped")
+                    if self.haven:
+                        self.haven.leave(s)
                     del self.sessions[key]
                     continue
                 if s.snd_buf:
