@@ -1,0 +1,110 @@
+"""Single-use, in-memory team match. Only the host advances time or credits defeats."""
+
+from dataclasses import dataclass
+
+
+@dataclass
+class Slot:
+    team: str
+    kills: int = 0
+    deaths: int = 0
+    returns: int = 0
+    ready_at: int | None = None
+
+
+class Arena:
+    """A deterministic host for a generic two-team score race, in integer ticks."""
+
+    def __init__(self, *, size, target, duration, delay, points):
+        if any(type(n) is not int or n < 1 for n in (size, target, duration, delay, points)):
+            raise ValueError("rules must be positive integers")
+        self.size, self.target, self.duration = size, target, duration
+        self.delay, self.points = delay, points
+        self.phase = "lobby"
+        self.time = 0
+        self.players = {}
+        self.score = {"Red": 0, "Blue": 0}
+        self._credited = set()
+        self._remaining = set()
+        self.reason = self.winner = None
+
+    def join(self, *party):
+        if self.phase != "lobby" or not 1 <= len(party) <= self.size:
+            return False
+        if any(type(p) is not str or not p or p in self.players for p in party):
+            return False
+        if len(set(party)) != len(party):
+            return False
+        sizes = {t: sum(p.team == t for p in self.players.values()) for t in self.score}
+        team = min(sizes, key=sizes.get)
+        if sizes[team] + len(party) > self.size:
+            return False
+        self.players.update({name: Slot(team) for name in party})
+        return True
+
+    def start(self):
+        if self.phase != "lobby" or len(self.players) != self.size * 2:
+            return False
+        self.phase = "active"
+        self._remaining = set(self.players)
+        return True
+
+    def advance(self, tick):
+        """Process returns before this tick's credits. Deadline wins exact ties."""
+        if type(tick) is not int or tick < self.time:
+            raise ValueError("invalid tick")
+        if self.phase != "active":
+            return False
+        self.time = min(tick, self.duration)
+        for p in self.players.values():
+            if p.ready_at is not None and p.ready_at <= self.time and p.ready_at < self.duration:
+                p.ready_at = None
+                p.returns += 1
+        if self.time == self.duration:
+            self._finish("timeout")
+        return True
+
+    def credit(self, event_id, attacker, victim):
+        """Accept one host-validated defeat at the current tick."""
+        if self.phase != "active" or not event_id or event_id in self._credited:
+            return False
+        a, b = self.players.get(attacker), self.players.get(victim)
+        if not a or not b or a.team == b.team:
+            return False
+        if a.ready_at is not None or b.ready_at is not None:
+            return False
+        self._credited.add(event_id)
+        a.kills += 1
+        b.deaths += 1
+        b.ready_at = self.time + self.delay
+        self.score[a.team] += self.points
+        if self.score[a.team] >= self.target:
+            self._finish("target")
+        return True
+
+    def _finish(self, reason):
+        self.reason = reason
+        self.phase = "finished"
+        if self.score["Red"] != self.score["Blue"]:
+            self.winner = max(self.score, key=self.score.get)
+        else:
+            self.phase = "tie_unresolved"
+        for p in self.players.values():
+            p.ready_at = None
+        self._credited.clear()
+
+    def snapshot(self):
+        return dict(phase=self.phase, time=self.time, score=self.score.copy(),
+                    reason=self.reason, winner=self.winner,
+                    players={name: vars(p).copy() for name, p in self.players.items()})
+
+    def leave(self, name):
+        if self.phase == "lobby":
+            return self.players.pop(name, None) is not None
+        if self.phase not in ("finished", "tie_unresolved") or name not in self._remaining:
+            return False
+        self._remaining.remove(name)
+        if not self._remaining:
+            self.phase = "closed"
+            self.players.clear()
+        return True
