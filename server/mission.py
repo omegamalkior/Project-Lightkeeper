@@ -189,6 +189,10 @@ def session_class(gate, mission):
                 record = self.progress()
                 if record.get("equipped") and record.get("unlocked") == mission.reward:
                     props = dict(props, Reliquary_nowReliquaryID=mission.reward)
+                    # Equipment-enabled login already loaded the default character.
+                    # Replace that selection even when the reward has an empty slot.
+                    if hasattr(gate.DB, "primary_weapon"):
+                        self.primary_weapon = gate.DB.primary_weapon(self.role, mission.reward)
             return super().area_create(cls, props)
 
         def on_game_update_pos_info(self, fields):
