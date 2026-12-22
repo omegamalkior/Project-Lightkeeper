@@ -186,6 +186,13 @@ With `run.ps1 --run-seconds 90 --capture-frame 4500` the engine draws the full l
      - The server serves `g108na.update.easebar.com/pl/Global_<x>` from the dump's copy `LocalData/Patch/<x>`. `runtime/server_content/<host>/<path>` takes precedence. `Global_patch_forbidden.txt` → 404, as it should.
      - Result: **"patchmd5 version equal, skip patch ^_^"** → refresh-repository → shaders → **start-gameplay**.
      - If a matching installation requests a fresh list and reports **1028**, check the preserved patch directory for the original `shaderDriver` file. On 1.3.61482375 with Vulkan, a partial copy missing this file requested 38 blocks. Restoring the file from the same installation let the launcher recognize its installed patch. This does not establish that every 1028 has the same cause. Keep the APK, native libraries and local data from the same installation.
+     - To restore this setting without editing the dump, start the offline server with
+       `python -I server/drserver.py --installed-patch "D:\archive\LocalData\Patch" --log runtime/server.log`.
+       Point the loader's `--data-root` at that same fresh `runtime` directory. Start the server first.
+       This option compares the original package version and both saved list records against the dump.
+       It copies only a missing graphics setting into the writable layer. Existing settings, archives
+       and version files stay untouched. A different APK may still require a package update.
+       Test the restore independently with `python -I -B server/tests/test_installed_patch.py`.
      - For an asset descriptor, the byte offset and the open file must refer to the same APK. To check this offline, point `--apk` at a matching package and use a disposable dump with a different `apk/base.apk`. Loading uncompressed resource metadata should behave exactly as it does with a matching dump. The descriptor has its own seek position. -AA
   7. **Game start.** Script errors arrive through `Dump.PostInfoWithIdentifier` and are now logged in full (`sdk: game report`). Two loader bugs were fixed:
      - `localtime(0)` failed west of UTC (1969), because the CRT rejects dates before 1970. It raised `OSError EINVAL` in `Client/Public/Utils/TimeUtil.py`. `shim_time.c` now uses its own calendar arithmetic with Windows' time-zone rules; it also adds `timegm`.

@@ -328,7 +328,17 @@ async def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--port", type=int, default=47000)
     ap.add_argument("--log", default="runtime/server.log")
+    ap.add_argument("--installed-patch", metavar="DIR",
+                    help="restore a missing shaderDriver from a matching LocalData/Patch directory")
     a = ap.parse_args()
+    if a.installed_patch:
+        from installed_patch import restore_shader_driver
+        try:
+            restored = restore_shader_driver(a.installed_patch, DUMP_PATCH_DIR,
+                                             os.path.dirname(os.path.abspath(a.log)))
+        except (OSError, ValueError) as error:
+            ap.error(f"cannot restore installed patch setting: {error}")
+        print("Restored shaderDriver in runtime" if restored else "Existing shaderDriver matches")
     global PKI
     LOG = open(a.log, "a", encoding="utf-8")
     PKI = Pki(os.path.join(os.path.dirname(os.path.abspath(a.log)), "server_pki"))
