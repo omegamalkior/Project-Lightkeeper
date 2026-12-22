@@ -17,15 +17,21 @@ class EquipmentTest(unittest.TestCase):
         self.root = Path(temp.name)
         self.server = self.root / "server"
         self.server.mkdir()
+        source = Path(__file__).resolve().parents[1]
         for name in ("gate.py", "mpack.py", "equip_primary.py"):
-            shutil.copyfile(Path(__file__).resolve().parents[1] / name, self.server / name)
+            shutil.copyfile(source / name, self.server / name)
+        if (source / "progress").is_dir():
+            (self.server / "progress").mkdir()
+            for module in (source / "progress").glob("*.py"):
+                shutil.copyfile(module, self.server / "progress" / module.name)
         self.path = self.root / "db.json"
         self.enterContext(patch.dict(os.environ, DRGATE_DB=str(self.path),
                                      DRGATE_RELIQUARY="10", DRGATE_AVATAR="1", DRGATE_SPACENO="0"))
         self.enterContext(patch.object(sys, "path", [str(self.server), *sys.path]))
         self.enterContext(patch.dict(sys.modules))
-        for name in ("gate", "mpack"):
-            sys.modules.pop(name, None)
+        for name in tuple(sys.modules):
+            if name in ("gate", "mpack", "progress") or name.startswith("progress."):
+                sys.modules.pop(name)
         import gate
         self.gate = gate
         self.db = gate.DB
@@ -87,6 +93,43 @@ assert player.primary_weapon is None
         self.assertEqual(self.gate.GateDb(self.path).primary_weapon(11, 10), ("b", 101))
         subprocess.run([*command, "a", "101", "--equip-owned"], check=True, capture_output=True)
         self.assertEqual(self.gate.GateDb(self.path).primary_weapon(11, 10), ("a", 101))
+
+    def test_command_preserves_recovery_or_refuses_migrated_save(self):
+        command = [sys.executable, "-I", str(self.server / "equip_primary.py"),
+                   str(self.path), "11", "10", "a", "101", "--equip-owned"]
+        for role, character, definition in ((11, 10, 101), (22, 20, 102)):
+            for copy_id in ("a", "b"):
+                self.db.grant_and_equip_primary(role, character, copy_id, definition)
+        if not (self.server / "progress").is_dir():
+            # Standalone builds must leave a newer writer's metadata untouched.
+            self.db.data["lightkeeper_progress"] = {"revision": 7}
+            self.db.save()
+            before = self.path.read_bytes()
+            result = subprocess.run(command, capture_output=True, text=True)
+            self.assertEqual(result.returncode, 2)
+            self.assertIn("progress", result.stderr)
+            self.assertEqual(self.path.read_bytes(), before)
+            return
+
+        from progress.game import CharacterStore, GameProfile
+        db = CharacterStore(self.path)
+        def clear(draft):
+            del draft.system("equipment")["primary"]["20"]
+            return True
+        db.profile.transact("22", clear)
+        before = self.path.read_bytes()
+        subprocess.run(command, check=True, capture_output=True)
+        active = CharacterStore(self.path)
+        recovered = self.root / "recovered.json"
+        GameProfile.recover_to(self.path, recovered)
+        self.assertEqual(recovered.read_bytes(), before)
+        previous = CharacterStore(recovered)
+        self.assertEqual(active.profile.revision, previous.profile.revision + 1)
+        self.assertEqual(active.primary_weapon(11, 10), ("a", 101))
+        self.assertEqual(previous.primary_weapon(11, 10), ("b", 101))
+        for store in (active, previous):
+            self.assertIsNone(store.primary_weapon(22, 20))
+            self.assertEqual(store.data["equipment_v1"]["22"]["weapons"], {"a": 102, "b": 102})
 
     def test_stale_writer(self):
         stale = self.gate.GateDb(str(self.path))
