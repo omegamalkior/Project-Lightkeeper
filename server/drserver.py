@@ -202,6 +202,25 @@ def cdn_file(host, path):
     f = os.path.join(CONTENT_DIR, host, rel)
     if os.path.isfile(f):
         return f
+    # The Android launcher requests this list from a versioned URL, but saves
+    # it under a flat name. Never substitute another build's list.
+    if host == "g108na.gph.easebar.com" and path.endswith("/shadercachelist_vlk.txt"):
+        try:
+            with open(os.path.join(DUMP_PATCH_DIR, "patchmd5_android64_emulator.txt"), "rb") as meta:
+                build = meta.readline(32).strip()
+                if (len(build) != 12 or not build.isdigit()
+                        or path != f"/Global/{build.decode('ascii')}/shadercachelist_vlk.txt"):
+                    return None
+                body = meta.read()
+                manifest = json.loads(body[body.index(b"{"):])
+                expected = manifest["@metadata@"]["@shadercachelistmd5@"]["shadercachelist_vlk.txt"]
+            cached = os.path.join(DUMP_PATCH_DIR, "shadercachelist_vlk.txt")
+            with open(cached, "rb") as shader_list:
+                digest = hashlib.md5(shader_list.read(), usedforsecurity=False).hexdigest()
+            if isinstance(expected, str) and digest == expected.lower():
+                return cached
+        except (OSError, ValueError, TypeError, KeyError):
+            return None
     if host.endswith(".update.easebar.com") and path.startswith("/pl/Global_"):
         f = os.path.join(DUMP_PATCH_DIR, path[len("/pl/Global_"):])
         if os.path.isfile(f):
