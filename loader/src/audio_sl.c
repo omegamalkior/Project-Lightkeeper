@@ -31,6 +31,7 @@ typedef struct { const void *vt; sl_obj *o; } sl_itf;
 typedef SYSV void (*bq_callback)(void *caller, void *ctx);
 
 #define NBUF 32
+bool g_audio_silent;  // Set at startup, before any player is created.
 enum { K_ENGINE, K_MIX, K_PLAYER };
 struct sl_obj {
     int kind;
@@ -43,11 +44,19 @@ struct sl_obj {
     WAVEHDR hdr[NBUF];
     size_t cap[NBUF];
     int head, count;
+    uint32_t play_index;  // completed buffers since Clear, independent of the ring slot
+    uint32_t lengths[NBUF];  // silent playback never reuses headers still owned by a failed device
+    bool failed;
+    uint64_t due_us;
+    bool scheduled;
     uint32_t play_state;  // 1 stopped, 2 paused, 3 playing
     bq_callback cb;
     void *cb_ctx;
     uint32_t bytes_per_sec;
     uint64_t played_bytes;
+    // Debug counters under lock. Never retain samples for diagnostics.
+    bool pcm16;
+    unsigned submitted, completed, empty, peak, write_errors;
 };
 
 static bool iid_is(const void *iid, const sl_guid *g) { return iid && !memcmp(iid, g, sizeof *g); }
@@ -58,59 +67,115 @@ static SYSV SLresult sl_ok(void) { return SL_OK; }
 static void player_drain(sl_obj *o, bool callbacks) {
     for (;;) {
         EnterCriticalSection(&o->lock);
-        if (!o->count || !(o->hdr[o->head].dwFlags & WHDR_DONE)) { LeaveCriticalSection(&o->lock); return; }
+        if (!o->count) { LeaveCriticalSection(&o->lock); return; }
+        bool silent = !o->wo || o->failed;
+        if (callbacks && (silent ? (o->play_state != 3 || !o->scheduled || GetTickCount64() * 1000 < o->due_us)
+                                 : !(o->hdr[o->head].dwFlags & WHDR_DONE))) {
+            LeaveCriticalSection(&o->lock);
+            return;
+        }
         WAVEHDR *h = &o->hdr[o->head];
-        if (o->wo) waveOutUnprepareHeader(o->wo, h, sizeof *h);
-        o->played_bytes += h->dwBufferLength;
-        h->dwFlags = 0;
+        if (!silent) {
+            waveOutUnprepareHeader(o->wo, h, sizeof *h);
+            h->dwFlags = 0;
+        }
+        if (callbacks) {
+            o->played_bytes += o->lengths[o->head];
+            o->play_index++;
+        }
         o->head = (o->head + 1) % NBUF;
         o->count--;
+        o->scheduled = false;
+        if (callbacks && !o->mute_cb && g_log_level >= LOG_DEBUG) {
+            o->completed++;
+            // The refill callback may enqueue immediately. This alone does not prove a glitch.
+            if (!o->count && o->play_state == 3) o->empty++;
+        }
         bq_callback cb = o->cb;
         void *ctx = o->cb_ctx;
         LeaveCriticalSection(&o->lock);
         if (callbacks && cb && !o->mute_cb) cb(&o->bq, ctx);  // the game refills from here
+        if (silent && callbacks) return;  // schedule the next buffer before consuming it
     }
 }
 static DWORD WINAPI player_thread(void *p) {
     sl_obj *o = p;
+    ULONGLONG next_report = GetTickCount64() + 5000;
     while (!o->quit) {
-        if (o->wo) WaitForSingleObject(o->ev, 50);
-        else {  // no audio device: consume buffers in real time so the game's mixer keeps running
-            Sleep(10);
-            EnterCriticalSection(&o->lock);
-            if (o->count && o->play_state == 3) o->hdr[o->head].dwFlags |= WHDR_DONE;
-            LeaveCriticalSection(&o->lock);
+        DWORD wait = 50;
+        EnterCriticalSection(&o->lock);
+        if (!o->wo || o->failed) {
+            if (o->count && o->play_state == 3) {
+                uint64_t now = GetTickCount64() * 1000;
+                if (!o->scheduled) {
+                    uint64_t duration = o->bytes_per_sec ?
+                        (uint64_t)o->lengths[o->head] * 1000000 / o->bytes_per_sec : 10000;
+                    if (!o->due_us || now > o->due_us + 50000) o->due_us = now;
+                    o->due_us += max(duration, 1000);
+                    o->scheduled = true;
+                }
+                wait = o->due_us > now ? (DWORD)min((o->due_us - now + 999) / 1000, 50) : 1;
+            } else { o->due_us = 0; o->scheduled = false; }
         }
+        LeaveCriticalSection(&o->lock);
+        WaitForSingleObject(o->ev, wait);
         player_drain(o, true);
+        if (g_log_level >= LOG_DEBUG && GetTickCount64() >= next_report) {
+            EnterCriticalSection(&o->lock);
+            unsigned submitted = o->submitted, completed = o->completed, empty = o->empty;
+            unsigned errors = o->write_errors, peak = o->peak;
+            int queued = o->count;
+            o->peak = 0;
+            LeaveCriticalSection(&o->lock);
+            LOGD("audio stats: player=%p submitted=%u completed=%u queued=%d empty=%u errors=%u peak16=%d",
+                 (void *)o, submitted, completed, queued, empty, errors, o->pcm16 ? (int)peak : -1);
+            next_report = GetTickCount64() + 5000;
+        }
     }
     return 0;
 }
 static void player_reset(sl_obj *o) {  // drop everything queued without callbacks
-    InterlockedExchange(&o->mute_cb, 1);
-    if (o->wo) waveOutReset(o->wo);
     EnterCriticalSection(&o->lock);
-    for (int i = 0; i < o->count; i++) o->hdr[(o->head + i) % NBUF].dwFlags |= WHDR_DONE;
-    LeaveCriticalSection(&o->lock);
-    player_drain(o, false);
-    if (o->wo && o->play_state != 3) waveOutPause(o->wo);
+    InterlockedExchange(&o->mute_cb, 1);
+    // Reset also marks discarded headers DONE. Collect real completions first.
+    player_drain(o, true);
+    if (o->wo && !o->failed) waveOutReset(o->wo);
+    o->due_us = 0;
+    o->scheduled = false;
+    player_drain(o, false);  // recursive critical section, no callbacks during reset
+    o->play_index = 0;
+    if (o->play_state != 3) o->played_bytes = 0;
+    if (o->wo && !o->failed && o->play_state != 3) waveOutPause(o->wo);
     InterlockedExchange(&o->mute_cb, 0);
+    LeaveCriticalSection(&o->lock);
 }
 
 static SYSV SLresult play_SetPlayState(void *self, uint32_t st) {
     sl_obj *o = OBJ(self);
     if (st < 1 || st > 3) return SL_PARAM;
-    if (st == o->play_state) return SL_OK;
+    EnterCriticalSection(&o->lock);
+    if (st == o->play_state) { LeaveCriticalSection(&o->lock); return SL_OK; }
     LOGD("audio: player %p state %u -> %u", (void *)o, o->play_state, st);
-    if (st == 1) { o->play_state = 1; player_reset(o); o->played_bytes = 0; }
-    else if (st == 2) { o->play_state = 2; if (o->wo) waveOutPause(o->wo); }
-    else { o->play_state = 3; if (o->wo) waveOutRestart(o->wo); }
+    o->play_state = st;
+    if (st == 1) player_reset(o);
+    else if (o->wo && !o->failed) {
+        if (st == 2) waveOutPause(o->wo);
+        else waveOutRestart(o->wo);
+    } else {
+        o->scheduled = false;
+        o->due_us = 0;
+        SetEvent(o->ev);
+    }
+    LeaveCriticalSection(&o->lock);
     return SL_OK;
 }
 static SYSV SLresult play_GetPlayState(void *self, uint32_t *st) { *st = OBJ(self)->play_state; return SL_OK; }
 static SYSV SLresult play_GetDuration(void *self, uint32_t *ms) { *ms = 0xFFFFFFFF; return SL_OK; }  // unknown
 static SYSV SLresult play_GetPosition(void *self, uint32_t *ms) {
     sl_obj *o = OBJ(self);
+    EnterCriticalSection(&o->lock);
     *ms = o->bytes_per_sec ? (uint32_t)(o->played_bytes * 1000 / o->bytes_per_sec) : 0;
+    LeaveCriticalSection(&o->lock);
     return SL_OK;
 }
 static const void *g_play_vt[] = {
@@ -125,27 +190,54 @@ static SYSV SLresult bq_Enqueue(void *self, const void *buf, uint32_t size) {
     if (o->count >= NBUF) { LeaveCriticalSection(&o->lock); return SL_BUFFER_INSUFFICIENT; }
     int i = (o->head + o->count) % NBUF;
     WAVEHDR *h = &o->hdr[i];
-    if (o->cap[i] < size) {
-        free(h->lpData);
-        h->lpData = malloc(size);
-        o->cap[i] = size;
+    if (o->wo && !o->failed) {
+        if (o->cap[i] < size) {
+            char *data = realloc(h->lpData, size);
+            if (!data) { LeaveCriticalSection(&o->lock); return SL_MEMORY; }
+            h->lpData = data;
+            o->cap[i] = size;
+        }
+        memcpy(h->lpData, buf, size);
+        h->dwBufferLength = size;
+        h->dwFlags = 0;
+        MMRESULT error = waveOutPrepareHeader(o->wo, h, sizeof *h);
+        if (!error) error = waveOutWrite(o->wo, h, sizeof *h);
+        if (error) {
+            o->write_errors++;
+            o->failed = true;
+            LOGW("audio: waveOut submission failed (%u), continuing silently", error);
+            waveOutReset(o->wo);
+            for (int j = 0; j < NBUF; j++)
+                if (o->hdr[j].dwFlags & WHDR_PREPARED)
+                    waveOutUnprepareHeader(o->wo, &o->hdr[j], sizeof(WAVEHDR));
+            SetEvent(o->ev);
+        }
     }
-    memcpy(h->lpData, buf, size);  // the game may reuse its buffer once the callback fires; copy now
-    h->dwBufferLength = size;
-    h->dwFlags = 0;
+    o->lengths[i] = size;
+    if (g_log_level >= LOG_DEBUG) {
+        o->submitted++;
+        if (o->pcm16) {
+            const uint8_t *samples = buf;
+            for (size_t j = 0; j < size / sizeof(int16_t); j++) {
+                int16_t sample;
+                memcpy(&sample, samples + j * sizeof sample, sizeof sample);
+                unsigned magnitude = (unsigned)abs((int)sample);
+                if (magnitude > o->peak) o->peak = magnitude;
+            }
+        }
+    }
     o->count++;
-    if (o->wo) {
-        waveOutPrepareHeader(o->wo, h, sizeof *h);
-        waveOutWrite(o->wo, h, sizeof *h);
-    }
+    if ((!o->wo || o->failed) && o->count == 1) SetEvent(o->ev);
     LeaveCriticalSection(&o->lock);
     return SL_OK;
 }
 static SYSV SLresult bq_Clear(void *self) { player_reset(OBJ(self)); return SL_OK; }
 static SYSV SLresult bq_GetState(void *self, uint32_t *state) {  // {count, playIndex}
     sl_obj *o = OBJ(self);
+    EnterCriticalSection(&o->lock);
     state[0] = (uint32_t)o->count;
-    state[1] = (uint32_t)o->head;
+    state[1] = o->play_index;
+    LeaveCriticalSection(&o->lock);
     return SL_OK;
 }
 static SYSV SLresult bq_RegisterCallback(void *self, bq_callback cb, void *ctx) {
@@ -184,7 +276,10 @@ static SYSV void obj_Destroy(void *self) {
         player_reset(o);
         InterlockedExchange(&o->quit, 1);
         if (o->thread) { WaitForSingleObject(o->thread, INFINITE); CloseHandle(o->thread); }
-        if (o->wo) waveOutClose(o->wo);
+        if (o->wo && waveOutClose(o->wo) == WAVERR_STILLPLAYING) {
+            LOGW("audio: driver still owns buffers, retaining player storage");
+            return;
+        }
         if (o->ev) CloseHandle(o->ev);
         for (int i = 0; i < NBUF; i++) free(o->hdr[i].lpData);
         DeleteCriticalSection(&o->lock);
@@ -232,12 +327,15 @@ static SYSV SLresult eng_CreateAudioPlayer(void *self, void **out, const sl_data
     wf.nBlockAlign = (WORD)(channels * bits / 8);
     wf.nAvgBytesPerSec = rate * wf.nBlockAlign;
     o->bytes_per_sec = wf.nAvgBytesPerSec;
+    o->pcm16 = bits == 16 && !is_float;
     o->ev = CreateEventW(NULL, FALSE, FALSE, NULL);
-    MMRESULT r = waveOutOpen(&o->wo, WAVE_MAPPER, &wf, (DWORD_PTR)o->ev, 0, CALLBACK_EVENT);
-    if (r != MMSYSERR_NOERROR) {
-        LOGW("audio: waveOutOpen failed (%u): playing silently", r);
-        o->wo = NULL;
-    } else waveOutPause(o->wo);  // OpenSL players start stopped: buffers wait for SetPlayState(PLAYING)
+    if (!g_audio_silent) {
+        MMRESULT r = waveOutOpen(&o->wo, WAVE_MAPPER, &wf, (DWORD_PTR)o->ev, 0, CALLBACK_EVENT);
+        if (r != MMSYSERR_NOERROR) {
+            LOGW("audio: waveOutOpen failed (%u): playing silently", r);
+            o->wo = NULL;
+        } else waveOutPause(o->wo);  // OpenSL players start stopped
+    }
     // game code runs in the callback: give the thread a committed stack like the game's own threads
     o->thread = CreateThread(NULL, 4 * 1024 * 1024, player_thread, o, 0, NULL);
     LOGI("audio: player %p: %u Hz, %u ch, %u-bit %s%s", (void *)o, rate, channels, bits, is_float ? "float" : "PCM",
@@ -326,7 +424,7 @@ int audio_selftest(void) {
     tone_cb(bq, &t);  // prime two buffers, as games do
     tone_cb(bq, &t);
     ((fn_set_state)VT(play)[0])(play, 3);
-    LOGI("audio test: playing a 440 Hz tone for 1.5 s");
+    LOGI("audio test: %s a 440 Hz tone for 1.5 s", g_audio_silent ? "silently processing" : "playing");
     ULONGLONG t0 = GetTickCount64();
     while (!t.done && GetTickCount64() - t0 < 5000) Sleep(10);
     Sleep(250);  // let the last buffers drain
