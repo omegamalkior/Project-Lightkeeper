@@ -43,6 +43,7 @@ struct sl_obj {
     WAVEHDR hdr[NBUF];
     size_t cap[NBUF];
     int head, count;
+    uint32_t play_index;  // completed buffers since Clear, independent of the ring slot
     uint32_t play_state;  // 1 stopped, 2 paused, 3 playing
     bq_callback cb;
     void *cb_ctx;
@@ -61,7 +62,10 @@ static void player_drain(sl_obj *o, bool callbacks) {
         if (!o->count || !(o->hdr[o->head].dwFlags & WHDR_DONE)) { LeaveCriticalSection(&o->lock); return; }
         WAVEHDR *h = &o->hdr[o->head];
         if (o->wo) waveOutUnprepareHeader(o->wo, h, sizeof *h);
-        o->played_bytes += h->dwBufferLength;
+        if (callbacks) {
+            o->played_bytes += h->dwBufferLength;
+            o->play_index++;
+        }
         h->dwFlags = 0;
         o->head = (o->head + 1) % NBUF;
         o->count--;
@@ -86,14 +90,18 @@ static DWORD WINAPI player_thread(void *p) {
     return 0;
 }
 static void player_reset(sl_obj *o) {  // drop everything queued without callbacks
-    InterlockedExchange(&o->mute_cb, 1);
-    if (o->wo) waveOutReset(o->wo);
     EnterCriticalSection(&o->lock);
+    InterlockedExchange(&o->mute_cb, 1);
+    // Reset also marks discarded headers DONE. Collect real completions first.
+    player_drain(o, true);
+    if (o->wo) waveOutReset(o->wo);
     for (int i = 0; i < o->count; i++) o->hdr[(o->head + i) % NBUF].dwFlags |= WHDR_DONE;
-    LeaveCriticalSection(&o->lock);
     player_drain(o, false);
+    o->play_index = 0;
+    if (o->play_state != 3) o->played_bytes = 0;
     if (o->wo && o->play_state != 3) waveOutPause(o->wo);
     InterlockedExchange(&o->mute_cb, 0);
+    LeaveCriticalSection(&o->lock);
 }
 
 static SYSV SLresult play_SetPlayState(void *self, uint32_t st) {
@@ -101,7 +109,7 @@ static SYSV SLresult play_SetPlayState(void *self, uint32_t st) {
     if (st < 1 || st > 3) return SL_PARAM;
     if (st == o->play_state) return SL_OK;
     LOGD("audio: player %p state %u -> %u", (void *)o, o->play_state, st);
-    if (st == 1) { o->play_state = 1; player_reset(o); o->played_bytes = 0; }
+    if (st == 1) { o->play_state = 1; player_reset(o); }
     else if (st == 2) { o->play_state = 2; if (o->wo) waveOutPause(o->wo); }
     else { o->play_state = 3; if (o->wo) waveOutRestart(o->wo); }
     return SL_OK;
@@ -110,7 +118,9 @@ static SYSV SLresult play_GetPlayState(void *self, uint32_t *st) { *st = OBJ(sel
 static SYSV SLresult play_GetDuration(void *self, uint32_t *ms) { *ms = 0xFFFFFFFF; return SL_OK; }  // unknown
 static SYSV SLresult play_GetPosition(void *self, uint32_t *ms) {
     sl_obj *o = OBJ(self);
+    EnterCriticalSection(&o->lock);
     *ms = o->bytes_per_sec ? (uint32_t)(o->played_bytes * 1000 / o->bytes_per_sec) : 0;
+    LeaveCriticalSection(&o->lock);
     return SL_OK;
 }
 static const void *g_play_vt[] = {
@@ -144,8 +154,10 @@ static SYSV SLresult bq_Enqueue(void *self, const void *buf, uint32_t size) {
 static SYSV SLresult bq_Clear(void *self) { player_reset(OBJ(self)); return SL_OK; }
 static SYSV SLresult bq_GetState(void *self, uint32_t *state) {  // {count, playIndex}
     sl_obj *o = OBJ(self);
+    EnterCriticalSection(&o->lock);
     state[0] = (uint32_t)o->count;
-    state[1] = (uint32_t)o->head;
+    state[1] = o->play_index;
+    LeaveCriticalSection(&o->lock);
     return SL_OK;
 }
 static SYSV SLresult bq_RegisterCallback(void *self, bq_callback cb, void *ctx) {
