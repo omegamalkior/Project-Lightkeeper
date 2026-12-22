@@ -71,7 +71,7 @@ static void check_pads(in_queue *q) {
     for (int i = 0; i < 900; ++i) input_scroll(0, 0, 1);
     pad_events(0, &pads[0], zero, false);
     pad_events(1, &pads[1], zero, true); // focus loss or disconnect
-    CHECK(tokens == 512);
+    CHECK(tokens == 510); // Two pairs of axes stopped in two snapshots.
     int ups[2] = {0}, stops[2] = {0};
     while (sh_AInputQueue_getEvent(q, &e) == 0) {
         int id = e->device - 10;
@@ -99,7 +99,8 @@ static void check_pads(in_queue *q) {
 
     // Keep the previous accepted axes when a change is rejected, then retry.
     XINPUT_GAMEPAD turn = {.sThumbRX = 32767};
-    pad_events(0, &pads[0], held, false);
+    XINPUT_GAMEPAD half_turn = {.wButtons = XINPUT_GAMEPAD_A, .sThumbRX = 18000};
+    pad_events(0, &pads[0], half_turn, false);
     for (int i = 0; i < 900; ++i) input_scroll(0, 0, 1);
     pad_events(0, &pads[0], turn, false); // release A, but no room for motion
     CHECK(tokens == 511 && reserved_ups == 1);
@@ -121,9 +122,97 @@ static void check_pads(in_queue *q) {
     CHECK(!tokens && !reserved_ups);
 }
 
+// A short stop followed by the same deflection must survive a full queue.
+// Exercise the individual axes while a second control stays active.
+static void check_partial_stops(in_queue *q) {
+    XINPUT_GAMEPAD samples[] = {
+        {.sThumbLX = 32767, .bRightTrigger = 255}, // release throttle while steering
+        {.sThumbLY = 32767, .sThumbRX = 32767},   // stop while turning
+        {.sThumbLY = 32767, .sThumbRY = 32767},   // center camera while walking
+        {.bLeftTrigger = 255, .bRightTrigger = 255},
+        {.sThumbLX = 32767, .sThumbLY = 32767}
+    };
+    XINPUT_GAMEPAD remaining[] = {
+        {.sThumbLX = 32767}, {.sThumbRX = 32767}, {.sThumbLY = 32767},
+        {.bRightTrigger = 255}, {.sThumbLY = 32767}
+    };
+    const int released[] = {18, 1, 14, 17, 0}, kept[] = {0, 11, 1, 18, 1};
+    for (size_t i = 0; i < _countof(samples); ++i) {
+        pad_state pad = {0};
+        in_event *e;
+        pad_events(0, &pad, samples[i], false);
+        while (sh_AInputQueue_getEvent(q, &e) == 0) sh_AInputQueue_finishEvent(q, e, 1);
+        for (int j = 0; j < 900; ++j) input_scroll(0, 0, 1);
+        pad_events(0, &pad, remaining[i], false);
+        pad_events(0, &pad, samples[i], false);
+        int stops = 0;
+        while (sh_AInputQueue_getEvent(q, &e) == 0) {
+            if (e->source == JOYSTICK && !e->axes[released[i]] && e->axes[kept[i]]) stops++;
+            sh_AInputQueue_finishEvent(q, e, 1);
+        }
+        CHECK(stops == 1);
+        pad_events(0, &pad, samples[i], false);
+        CHECK(tokens == 1);
+        pad_events(0, &pad, (XINPUT_GAMEPAD){0}, false);
+        while (sh_AInputQueue_getEvent(q, &e) == 0) sh_AInputQueue_finishEvent(q, e, 1);
+        CHECK(!tokens && !reserved_ups);
+    }
+}
+
+// A new camera deflection must not consume the only slot for stopping movement.
+static void check_axis_swap(in_queue *q) {
+    pad_state pad = {0};
+    XINPUT_GAMEPAD look = {.sThumbRX = 32767};
+    pad_events(0, &pad, (XINPUT_GAMEPAD){.sThumbLY = 32767}, false);
+    for (int i = 0; i < 900; ++i) input_scroll(0, 0, 1);
+    pad_events(0, &pad, look, false);
+    CHECK(tokens == 512 && !reserved_ups);
+    in_event *e;
+    int motions = 0;
+    while (sh_AInputQueue_getEvent(q, &e) == 0) {
+        if (e->source == JOYSTICK) {
+            CHECK(e->axes[1] == (motions ? 0 : -1) && !e->axes[11]);
+            motions++;
+        }
+        sh_AInputQueue_finishEvent(q, e, 1);
+    }
+    CHECK(motions == 2);
+    pad_events(0, &pad, look, false);
+    CHECK(tokens == 1 && pad.axes[11] == 1);
+    pad_events(0, &pad, (XINPUT_GAMEPAD){0}, false);
+    while (sh_AInputQueue_getEvent(q, &e) == 0) sh_AInputQueue_finishEvent(q, e, 1);
+    CHECK(!tokens && !reserved_ups);
+}
+
+static void check_ranges(void) {
+    const int dead[] = {XINPUT_GAMEPAD_LEFT_THUMB_DEADZONE, XINPUT_GAMEPAD_RIGHT_THUMB_DEADZONE};
+    for (size_t i = 0; i < _countof(dead); i++) {
+        float prev = 0;
+        for (int n = 0; n <= 32767; n++) {
+            float x = 0, y = 0;
+            stick(&x, &y, n, 0, dead[i]);
+            CHECK(x >= prev && x <= 1.000001f && !y);
+            CHECK((x == 0) == (n <= dead[i]));
+            prev = x;
+        }
+        float x = 0, y = 0;
+        stick(&x, &y, -32768, 32767, dead[i]);
+        CHECK(x < 0 && y < 0 && fabsf(hypotf(x, y) - 1) < 0.00001f);
+    }
+    for (int n = 0; n < 256; ++n) {
+        CHECK((trigger(n) == 0) == (n <= XINPUT_GAMEPAD_TRIGGER_THRESHOLD));
+        CHECK(trigger(n) <= 1 && (!n || trigger(n) >= trigger(n - 1)));
+    }
+    CHECK(trigger(255) == 1);
+}
+
+
 int main(void) {
     in_queue *q = input_queue();
     InterlockedExchange(&g_queue_live, 1); // attachLooper would poll physical devices
+    check_partial_stops(q);
+    check_axis_swap(q);
+    check_ranges();
     check_pads(q);
     const int loads[] = {0, 510, 511, 512, 4096};
     for (int key = 0; key < 2; ++key) {

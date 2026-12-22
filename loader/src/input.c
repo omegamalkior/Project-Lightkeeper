@@ -62,7 +62,7 @@ static float g_last_x, g_last_y;
 static bool admit_event(in_event *e, int pad_delta) {
     int available = QUEUE_LIMIT - g_queue.pending - reserved_ups;
     // The pad producer tracks the last accepted state per device. Reserve one
-    // release per button and one neutral snapshot for all axes together.
+    // release per button and per active axis. A snapshot can release several.
     if (pad_delta) {
         if (available < 1 + pad_delta) return false;
         reserved_ups += pad_delta;
@@ -238,6 +238,22 @@ static float trigger(BYTE value) {
     return value > dead ? (value - dead) / (255.0f - dead) : 0;
 }
 
+static bool send_axes(int id, pad_state *p, const float *a, int delta) {
+    in_event *e = calloc(1, sizeof *e);
+    if (!e) return false;
+    e->type = 2;
+    e->source = JOYSTICK;
+    e->device = 10 + id;
+    e->action = 2;
+    e->npointers = 1;
+    e->x[0] = a[0];
+    e->y[0] = a[1];
+    memcpy(e->axes, a, sizeof e->axes);
+    if (!enqueue(e, delta)) return false;
+    memcpy(p->axes, a, sizeof p->axes);
+    return true;
+}
+
 static void pad_events(int id, pad_state *p, XINPUT_GAMEPAD g, bool reset) {
     WORD b = g.wButtons;
     for (size_t i = 0; i < _countof(buttons); i++) {
@@ -261,22 +277,18 @@ static void pad_events(int id, pad_state *p, XINPUT_GAMEPAD g, bool reset) {
     a[17] = trigger(g.bLeftTrigger);
     a[18] = trigger(g.bRightTrigger);
     if (!reset && !memcmp(p->axes, a, sizeof a)) return;
-    in_event *e = calloc(1, sizeof *e);
-    if (!e) return;
-    e->type = 2;
-    e->source = JOYSTICK;
-    e->device = 10 + id;
-    e->action = 2;
-    e->npointers = 1;
-    e->x[0] = a[0];
-    e->y[0] = a[1];
-    memcpy(e->axes, a, sizeof a);
-    bool was_active = false, active = false;
+    int started = 0, stopped = 0;
     for (size_t i = 0; i < _countof(a); ++i) {
-        was_active |= p->axes[i] != 0;
-        active |= a[i] != 0;
+        started += !p->axes[i] && a[i];
+        stopped += p->axes[i] && !a[i];
     }
-    if (enqueue(e, active - was_active)) memcpy(p->axes, a, sizeof a);
+    if (send_axes(id, p, a, started - stopped) || !started || !stopped) return;
+
+    // A simultaneous start can cost more than the released slots. Deliver
+    // the stops now and retry the new axes on the next hardware snapshot.
+    for (size_t i = 0; i < _countof(a); ++i)
+        if (!p->axes[i]) a[i] = 0;
+    send_axes(id, p, a, -stopped);
 }
 
 // Scripted slot zero uses the same connection delay and state differencing as hardware.

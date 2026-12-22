@@ -113,3 +113,16 @@ Check displacement relative to the camera and compare both stops with idle
 drift after deceleration. Repeat with a stationary camera and a deliberately
 busy input queue. Record any continued movement after centering separately
 from a missed start. Physical controller behavior still needs a hardware test.
+
+## Partial stops under load
+
+Each nonzero axis reserves one queue slot for its return to zero. Releasing a
+trigger while steering or centering the left stick while looking must reach
+the reader even when scroll events fill the queue. A single snapshot can
+release multiple reservations. If a new axis would exhaust available space,
+the producer sends the stops first and retries the new input on the next poll.
+
+The standalone input queue test exercises five partial stops, a simultaneous
+stop and start, both stick dead zones and the trigger range. It never opens a
+device. These tests check Android event delivery. Confirm actual bindings,
+vehicle deceleration and camera response separately in a playable scene.
