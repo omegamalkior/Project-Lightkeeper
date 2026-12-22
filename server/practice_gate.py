@@ -24,23 +24,28 @@ import mpack
 from practice import PracticeRange, read_layout
 
 
-class OfflineGate:
+class OfflineEntities:
     """Use the existing entity methods, replacing only delivery with an outbox."""
     area_create = gate.GateSession.area_create
     entity_call = gate.GateSession.entity_call
     on_game_entity_method = gate.GateSession.on_game_entity_method
 
-    def __init__(self, placement):
+    def __init__(self):
         self.outbox = []
         self.guids = {}
-        self.target = PracticeRange(placement)
-        self.target_id = self.area_create("DamageStatisticsStake", self.target.properties())
 
     def log(self, message):
         pass
 
     def call(self, method, body):
         self.outbox.append((method, gate.pb_parse(body)))
+
+
+class OfflineGate(OfflineEntities):
+    def __init__(self, placement):
+        super().__init__()
+        self.target = PracticeRange(placement)
+        self.target_id = self.area_create("DamageStatisticsStake", self.target.properties())
 
     def cs_Practice__Fire(self, eid, generation, shot, aim):
         if eid != self.target_id:

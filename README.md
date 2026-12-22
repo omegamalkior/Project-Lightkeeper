@@ -69,6 +69,11 @@ python -I server\drserver.py --port 47000
 Useful options: `--run-seconds N`, `--capture-frame N`, `--tap SEC,X,Y`, `--log-level 3`, `--debug`.
 Do not press **"Repair Game"** in the launcher: it would delete the game's resources.
 
+## Offline enemy patrol
+
+[Play or test one melee encounter](docs/enemy.md) in a standalone geometric viewer
+using your own local layout. Combat rules are experimental.
+
 ## Offline practice target
 
 [Test a single practice target](docs/practice.md) with a local layout, independently of the
