@@ -95,13 +95,23 @@ class FishingInventoryTests(unittest.TestCase):
         self.assertEqual(reopened["primary"], {})
 
     def test_fishing_does_not_replace_invalid_equipment(self):
+        # A validating store refuses a malformed save before fishing can run.
+        # Persist a valid loadout, then corrupt just the active view for each case.
+        valid = {"items": {"2500017": 10}, "weapons": {"a": 301}, "primary": {"101": "a"}}
+        self.seed(**valid)
+        before = self.save.read_bytes()
         for key in ("weapons", "primary"):
-            self.seed({"2500017": 10}, **{key: []})
-            before = self.save.read_bytes()
-            with self.assertRaisesRegex(ValueError, "equipment map"):
-                self.shop.buy_makeshift(self.db, "1", "buy", 3)
-            self.assertEqual(self.save.read_bytes(), before)
-            self.assertEqual(self.db.data["equipment_v1"]["1"][key], [])
+            with self.subTest(key=key):
+                db = self.reload()
+                db.data["equipment_v1"]["1"][key] = []
+                with self.assertRaisesRegex(ValueError, "^Invalid equipment map$"):
+                    self.shop.buy_makeshift(db, "1", "buy", 3)
+                self.assertEqual(db.data["equipment_v1"]["1"], {**valid, key: []})
+                self.assertEqual(self.save.read_bytes(), before)
+                self.assertEqual(self.reload().data["equipment_v1"]["1"], valid)
+        # A rejected purchase must not consume the receipt.
+        self.assertTrue(self.shop.buy_makeshift(self.reload(), "1", "buy", 3))
+        self.assertEqual(self.items(), {"5810001": 5})
 
     def test_older_fishing_only_record_changes_only_after_a_commit(self):
         self.seed({"5800999": 2})

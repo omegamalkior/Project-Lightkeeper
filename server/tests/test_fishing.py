@@ -67,15 +67,48 @@ class FishingTests(unittest.TestCase):
         self.assertNotIn("equipment_v1", self.db.data)
         self.assertEqual(self.balances(self.open()), (9, 0, 0))
 
+    def test_invalid_costs_preserve_balance_and_receipt(self):
+        # The vendor sets the price. Exercise bad numeric costs with enough
+        # tokens that insufficient funds cannot mask the validation failure.
+        self.shop.sell(self.db, "a", "sale", 1, "5800999", 2)
+        path = Path(self.db.path)
+        before = path.read_bytes()
+        for cost in (0, -1, 1.5):
+            with self.subTest(cost=cost), patch("fishing.TOKEN_PRICE", cost):
+                with self.assertRaisesRegex(ValueError, "Invalid inventory quantity"):
+                    self.default.buy_makeshift(self.db, "a", "buy", 1)
+                self.assertEqual(self.balances(self.db), (7, 14, 0))
+                self.assertEqual(path.read_bytes(), before)
+        self.assertTrue(self.default.buy_makeshift(self.open(), "a", "buy", 1))
+        self.assertEqual(self.balances(self.open()), (7, 4, 5))
+
     def test_limits(self):
         self.shop.sell(self.db, "a", "s", 1, "5800999", 5)
-        for receipt in ("one", "two"):
-            self.default.buy_makeshift(self.db, "a", receipt, 1)
+        self.assertTrue(self.default.buy_makeshift(self.db, "a", "one", 1))
+        path = Path(self.db.path)
+        before = path.read_bytes()
+        replace = os.replace
+
+        def interrupt(source, target):
+            if Path(target).resolve() == path.resolve():
+                raise OSError("interrupted final bundle")
+            return replace(source, target)
+
+        with patch.object(os, "replace", interrupt), self.assertRaisesRegex(OSError, "final bundle"):
+            self.default.buy_makeshift(self.db, "a", "two", 1)
+        self.assertEqual(path.read_bytes(), before)
+        self.assertEqual(self.balances(self.open()), (4, 25, 5))
+        self.assertTrue(self.default.buy_makeshift(self.open(), "a", "two", 1))
         db = self.open()
+        capped = path.read_bytes()
+        self.assertFalse(self.default.buy_makeshift(db, "a", "two", 1))
+        self.assertFalse(self.shop.sell(db, "a", "s", 1, "5800999", 5))
         with self.assertRaisesRegex(ValueError, "purchase limit"):
             self.default.buy_makeshift(db, "a", "three", 1)
         with self.assertRaisesRegex(ValueError, "token limit"):
             self.shop.sell(db, "a", "more", 1, "5800999")
+        self.assertEqual(path.read_bytes(), capped)
+        self.assertEqual(self.balances(self.open()), (4, 15, 10))
         self.default.buy_makeshift(db, "a", "three", 2)
         self.shop.sell(db, "a", "more", 2, "5800999")
         with self.assertRaisesRegex(ValueError, "period"):
