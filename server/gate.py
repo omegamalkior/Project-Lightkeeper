@@ -777,6 +777,21 @@ def new_roleid():
 
 
 class GateDb(CharacterStore):
+    @staticmethod
+    def _roster_info(avatar):
+        """Project only the fields shared by older and current roster readers."""
+        stored = avatar.get("pub_info", {})
+        info = {"teamLevel": stored.get("teamLevel", 1),
+                "lastOnline": stored.get("lastOnline", int(time.time()))}
+        for field, default in (("name", ""), ("region", 0), ("bodyType", 0), ("voice", 2), ("pronoun", 2)):
+            info[field] = avatar.get(field, stored.get(field, default))
+        return info
+
+    def add_avatar(self, avatar):
+        # Older readers supply defaults only if the entire pub_info is absent.
+        info = {**avatar.get("pub_info", {}), **self._roster_info(avatar)}
+        return super().add_avatar(dict(avatar, pub_info=info))
+
     def offer_character(self):
         """Persist the first unfinished slot before showing it to a new player."""
         if not self.avatars():
@@ -813,11 +828,7 @@ class GateDb(CharacterStore):
                     avatar[key] = value
                 else:
                     avatar.setdefault(key, value)
-            info = avatar.setdefault("pub_info", {})
-            info.setdefault("teamLevel", 1)
-            for key in ("name", "bodyType", "voice", "pronoun", "region"):
-                if key in info and key in avatar:
-                    info[key] = avatar[key]
+            avatar.setdefault("pub_info", {}).update(self._roster_info(avatar))
             return True
 
         self.profile.transact(role, finish)
@@ -835,11 +846,7 @@ class GateDb(CharacterStore):
             a = {k: avatar[k] for k in fields if k in avatar}
             if type(a.get("level")) is not int or not 0 < a["level"] <= 0x7fffffff:
                 a["level"] = 1
-            info = {"teamLevel": 1, "region": 0, "name": a.get("name", ""),
-                    "lastOnline": int(time.time())}
-            for field, default in (("bodyType", 0), ("voice", 2), ("pronoun", 2)):
-                info[field] = a.get(field, default)
-            a["pub_info"] = {k: avatar.get("pub_info", {}).get(k, default) for k, default in info.items()}
+            a["pub_info"] = self._roster_info(avatar)
             a.setdefault("region", 0)
             # LoginManager.OnUnDoneAvatarLogin: 0 is not a step ("UnKnown AvatarLoginStep")
             if not a.get("login_step"):

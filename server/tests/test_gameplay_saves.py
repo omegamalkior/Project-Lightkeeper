@@ -111,6 +111,7 @@ class GameplayTest(unittest.TestCase):
         roster = fresh.calls[-1][1][0][role]
         self.assertEqual(roster["pub_info"]["teamLevel"], 2)
         self.assertEqual(roster["bodyType"], 2)
+        self.assertEqual(self.db.avatars()[role]["pub_info"]["name"], "Test")
         self.assertNotIn("fishing", roster)
         self.assertNotIn("receipts", json.dumps(roster))
         before = self.file.read_bytes()
@@ -168,6 +169,10 @@ class GameplayTest(unittest.TestCase):
         self.assertTrue(self.db.profile.read(role).settings["captions"])
         info = self.db.roster(offer=True)[role]["pub_info"]
         self.assertEqual((info["teamLevel"], info["voice"], info["bodyType"]), (2, 3, 1))
+        self.assertEqual(info["name"], "Named")
+        self.assertEqual(info["region"], 0)
+        self.assertIsInstance(info["lastOnline"], int)
+        self.assertEqual(avatar["pub_info"], info)
 
     def test_finish_is_retryable_only_while_pending(self):
         role, = self.db.roster(offer=True)
