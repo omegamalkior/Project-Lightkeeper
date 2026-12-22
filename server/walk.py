@@ -33,6 +33,8 @@ def install(gate, archive):
             self.entered = None
             self.warned = False
             super().avatar_login(roleid)
+            if self.panel:
+                self.panel.select(self)
             self.hint()
 
         def hint(self):
@@ -53,6 +55,8 @@ def install(gate, archive):
                     self.log("Haven trial needs absolute XYZ positions. Waiting for a supported update.")
                     self.warned = True
                 return
+            if self.panel:
+                return  # explicit confirmation replaces the proximity timer
             n = self.progress().get("step", 0)
             if n >= len(mission.steps):
                 return
@@ -73,5 +77,6 @@ def install(gate, archive):
 
         on_update_pos_info = on_game_update_pos_info
 
+    WalkingSession.panel = None
     gate.GateSession = WalkingSession
     return mission

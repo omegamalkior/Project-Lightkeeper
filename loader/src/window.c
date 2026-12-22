@@ -3,6 +3,8 @@
 #include "common.h"
 #include <windows.h>
 #include <windowsx.h>
+#include <string.h>
+#include "haven_panel.h"
 
 void input_touch(int action, float x, float y);
 void input_scroll(float x, float y, float vscroll);
@@ -22,7 +24,11 @@ static LRESULT CALLBACK wndproc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
         InterlockedExchange(&g_cw, LOWORD(lp));
         InterlockedExchange(&g_ch, HIWORD(lp));
         return 0;
+    case WM_TIMER:
+        if (wp == HAVEN_TIMER) { haven_refresh(h); return 0; }
+        break;
     case WM_CLOSE:
+        haven_close(h);
         LOGI("window: close requested");
         InterlockedExchange(&g_closed, 1);
         return 0;
@@ -52,6 +58,11 @@ static LRESULT CALLBACK wndproc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
     case WM_KEYDOWN: case WM_SYSKEYDOWN:
     case WM_KEYUP: case WM_SYSKEYUP: {
         bool down = msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN;
+        if (haven_page && wp == VK_F8 && haven_caption[0]) {
+            if (down && !(lp & (1 << 30)))
+                InterlockedExchange(&haven_page->request, haven_version);
+            return 0;
+        }
         if (wp == VK_F4 && (GetKeyState(VK_MENU) & 0x8000)) break;  // keep Alt+F4
         input_key(input_keycode_from_vk((unsigned)wp), down, down && (lp & (1 << 30)) ? 1 : 0);
         return 0;
@@ -86,6 +97,7 @@ static DWORD WINAPI window_thread(void *p) {
         GetClientRect(g_hwnd, &c);
         g_cw = c.right; g_ch = c.bottom;
     }
+    if (g_hwnd) haven_start(g_hwnd);
     SetEvent(g_ready);
     MSG msg;
     while (GetMessageW(&msg, NULL, 0, 0) > 0) {

@@ -30,6 +30,7 @@ class Mission:
     name: str
     conversations: tuple
     target: int
+    guide_lines: tuple = ()
 
     @property
     def lines(self):
@@ -106,8 +107,15 @@ def load_archive(root):
         conversations.append(tuple((actors[ref[0]], lines[ref[1:]]) for ref in reading))
     # Order is inferred from the numbered conversation groups. The original trigger
     # volumes are unknown. Use the markers' radar ranges for local interaction.
+    # Contextual barks are local fallbacks, not recovered mission conditions.
+    def bark(kind):
+        key = "TID_DIALOG.System_NpcVO_RADEGAST_NpcInteract_" + kind + "."
+        candidates = sorted(k for k in text if k.startswith(key) and k.endswith(".content"))
+        return clean(text[candidates[0]]) if candidates else ""
+
+    guide_lines = tuple(bark(kind) for kind in ("Idle", "Greeting", "Goodbye"))
     return Mission(title_key, title, steps, summaries, (start, near, speaker, far, far),
-                   role, near.name, tuple(conversations), target)
+                   role, near.name, tuple(conversations), target, guide_lines)
 
 
 def read_position(gate, fields, avatar):

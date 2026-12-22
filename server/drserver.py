@@ -26,7 +26,7 @@ if os.environ.get("LIGHTKEEPER_HAVEN_TRIAL"):
     walk.prepare(os.path.dirname(os.path.abspath(__file__)))
 import gate  # noqa: E402
 if os.environ.get("LIGHTKEEPER_HAVEN_TRIAL"):
-    walk.install(gate, os.environ["LIGHTKEEPER_HAVEN_TRIAL"])
+    haven_mission = walk.install(gate, os.environ["LIGHTKEEPER_HAVEN_TRIAL"])
 
 LOG = None
 PKI = None  # set in main()
@@ -334,6 +334,8 @@ async def main():
     ap.add_argument("--port", type=int, default=47000)
     ap.add_argument("--log", default="runtime/server.log")
     a = ap.parse_args()
+    if os.environ.get("LIGHTKEEPER_HAVEN_PANEL") == "1" and not os.environ.get("LIGHTKEEPER_HAVEN_TRIAL"):
+        ap.error("The subtitle panel requires LIGHTKEEPER_HAVEN_TRIAL")
     global PKI
     LOG = open(a.log, "a", encoding="utf-8")
     PKI = Pki(os.path.join(os.path.dirname(os.path.abspath(a.log)), "server_pki"))
@@ -348,8 +350,19 @@ async def main():
     gate.LOGF = log
     gate.LOGIN_KEY = gate.LoginKey(PKI.dir, PKI.openssl)
     await loop.create_datagram_endpoint(gate.GateUdp, local_addr=("127.0.0.1", a.port))
+    panel_task = None
     async with srv:
-        await srv.serve_forever()
+        if os.environ.get("LIGHTKEEPER_HAVEN_PANEL") == "1":
+            import haven_dialogue
+            panel = haven_dialogue.open_panel(haven_mission, a.port)
+            gate.GateSession.panel = panel
+            panel_task = loop.create_task(panel.run())
+        try:
+            await srv.serve_forever()
+        finally:
+            if panel_task:
+                panel_task.cancel()
+                await asyncio.gather(panel_task, return_exceptions=True)
 
 
 if __name__ == "__main__":
