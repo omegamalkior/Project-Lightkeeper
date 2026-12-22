@@ -535,6 +535,10 @@ class GateSession:
             if self.haven:
                 # An experimental property override must not alias two characters.
                 props["uid"] = int(roleid)
+                # The old roster has already been cleared. Keep unrelated entities.
+                previous = getattr(self, "avatar_id", None)
+                if previous is not None:
+                    self.guids.pop(previous, None)
             self.avatar_id = self.area_create(os.environ.get("DRGATE_AVATAR_CLASS", "PlayerAvatar"), props)
             spaceno = int(os.environ.get("DRGATE_SPACENO", "100101"))
             if spaceno:
@@ -587,6 +591,8 @@ class GateSession:
     def cs_System__ClientPing(self, eid, ts, *rest):
         """PlayerSystemComponent: without PlayerSystem.ClientPong(ts) the client counts the link as dead
         (IsTimeOut, DISCONNECT_CHECK_TIME) and shows "Network unstable" (error 11250)."""
+        if self.haven and eid and eid not in self.guids:
+            return  # delayed ping from a retired avatar
         self.entity_call("PlayerSystem.ClientPong", ts, eid=eid)  # client-side component name
 
     def cs_System__ClientKeepAlive(self, eid, *rest):

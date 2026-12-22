@@ -209,6 +209,22 @@ class TestHaven(unittest.TestCase):
         self.assertEqual(list(self.a.visible), [self.b.avatar_id])
         self.assertEqual(list(self.b.visible), [self.a.avatar_id])
 
+    def test_character_switch_keeps_only_current_avatar(self):
+        a, b = self.a, self.b
+        a.ready()
+        b.ready()
+        extra = b.area_create("LocalMarker")
+        keep = {b.entity_id, extra}
+        for role in (3, 2, 4, 3, 2):
+            old = b.avatar_id
+            b.avatar_login(role)
+            self.assertEqual(set(b.guids), keep | {b.avatar_id})
+            before = len(b.events)
+            b.cs_System__ClientPing(old, 123)
+            self.assertEqual(len(b.events), before)
+            b.ready()
+            self.assertEqual(list(a.visible), [b.avatar_id])
+
     def test_final_appearance_and_checkpoint(self):
         class Trial(View):
             def area_create(self, cls, props=None):
