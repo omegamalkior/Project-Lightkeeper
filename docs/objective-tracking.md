@@ -2,14 +2,14 @@
 
 22 December 2026 · Project Lightkeeper QA · -AA
 
-**First missing link:** the optional journal can remember an accepted quest, but it supplies no active objective from which to select a destination. The separate companion panel can guide one trial. A successful panel test does not establish that the game displayed a marker.
+**The optional journal now sends one active objective.** The next missing evidence is a marker on the correct live placement. The separate companion panel can guide one trial. A successful panel test does not establish that the game displayed a marker.
 
 ## Where the evidence stops
 
 | Path | Verified scope | Remaining question |
 | --- | --- | --- |
-| [Official main](https://github.com/KIexster/Project-Lightkeeper/tree/208db897f32fa5325d8a5ac6bc63b1ec482a87df) and [fork main](https://github.com/omegamalkior/Project-Lightkeeper/tree/7c415f891d9438bea9a546201b04fc92b9ff08aa) | The server source matches across these two snapshots. The fork adds CI and tests. I found no general quest selector or objective-to-marker update path in either server. | Does the client acquire a real active objective and destination during ordinary play? |
-| [Journal experiment](https://github.com/omegamalkior/Project-Lightkeeper/blob/2805b909474ea3b5a3fd4e2285724ec28a8f08d9/server/ikora_journal.py#L27-L90) | The opt-in path stores admission per character. Its initial node map is empty. A completion request alone does not advance the quest. | Verify the first active node with the mission owner. Confirm that the journal actually displays it. |
+| [Official main](https://github.com/KIexster/Project-Lightkeeper/tree/3b54ebc635b5425467650867d1391f64d5a718a6) and [fork main](https://github.com/omegamalkior/Project-Lightkeeper/tree/61e2f96ab13d53a2cde6de405530d3a49ccd27b9) | The server sources differ. I found no general quest selector or objective-to-marker update path in either main. | Does the client acquire a real active objective and destination during ordinary play? |
+| [Journal experiment](https://github.com/omegamalkior/Project-Lightkeeper/blob/bb9f0beac1e6478f4ae9fd73f37cc9fc4d2f1bca/server/ikora_journal.py#L106-L126) | The optional path now supplies one unfinished objective. This supersedes the earlier empty node map. A completion request alone does not advance the quest. | Confirm that the journal and HUD select the same live placement on entry and reconnect. |
 | [Companion panel](https://github.com/omegamalkior/Project-Lightkeeper/blob/2805b909474ea3b5a3fd4e2285724ec28a8f08d9/server/walk.py#L39-L71) | One preselected mission uses step positions, distance text and offsets. Disposable checks exercise the actual Python prompt and progression rules. | No native HUD, unrestricted quest switching, multi-map travel or moving target was exercised. |
 | [Checkpoint experiment](https://github.com/omegamalkior/Project-Lightkeeper/blob/54d04fb1986093b1847175d52825f85151b26b0b/server/progress/checkpoint.py) | Checks objective progress and location against a supplied definition. | The most recently saved mission can differ from the one the player chose to track. |
 
@@ -29,9 +29,22 @@ The [check](../tools/check_waypoint_trial.py) imports only the trial's mission a
 
 On Python 3.12 the diagnostic run exited 0 with three gap reports, one per affected step and one for the scene change. Strict mode exited 1 as expected. Unexpected assertion failures stop either run. The test also confirmed that a duplicate advance was rejected, the distance changed with movement, a reloaded checkpoint required a fresh position, progress stayed separate between characters, and a completed trial no longer showed a distance.
 
+## Placement freshness check
+
+Using the [checklist resolver](https://github.com/omegamalkior/Project-Lightkeeper/blob/6d8af306e61c22ac24e593031f01d552cc6cf5fa/server/ikora_flow.py) and its [synthetic arrival fixture](https://github.com/omegamalkior/Project-Lightkeeper/blob/6d8af306e61c22ac24e593031f01d552cc6cf5fa/server/tests/test_ikora_flow.py), supply an active objective and change the placement table between calls.
+
+| Input | Observed result |
+| --- | --- |
+| Matching scene and placement, then only a different scene with the same placement name | Resolved, then unavailable |
+| Matching placement moves from X = 0 to X = 42 | Resolved to X = 42 |
+| Mark the objective finished and supply either position | Neither position resolved |
+| With the objective active, deliver the X = 0 snapshot after X = 42 | Returned X = 0 again |
+
+The resolver consumes the snapshot it receives. The caller must discard older updates and separate local markers from off-map guidance. In a combined test, leave and re-enter the scene, then deliver a delayed update from the earlier scene instance. Check that it cannot overwrite the current target. This isolated result does not establish an in-game defect.
+
 ## Next acceptance test
 
-1. **Resolve the correct target.** Obtain the active mission instance and objective from the mission owner. Resolve the map and exact placement. Test two actors sharing a label or template ID. Never guess by label, proximity or the order of localized text.
+1. **Resolve the correct target.** Use the active objective from the revised journal. Resolve the map and current placement. Test two actors sharing a label or template ID. Never guess by label, proximity or the order of localized text.
 2. **Switch only when permitted.** With two eligible objectives A and B, track A, select B, then deliver a late update for A. Only B should remain. Repeat when story rules lock selection. A rejected switch or untrack must preserve the original selection.
 3. **Advance and travel.** Move B, advance it, replay the previous step, then change maps. Keep only the current target. An off-map target should offer destination guidance without a local distance. When a target is unavailable, suppress its old position and recheck when it appears.
 4. **Reload and clean up.** Reopen the same character with B active and verify the selection after a fresh location arrives. Complete B and reload again. Repeat with abandonment and with manual untracking. Neither late events nor duplicates should bring back a cleared marker. Untracking alone must not cancel the quest.
