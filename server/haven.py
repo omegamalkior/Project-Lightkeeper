@@ -14,6 +14,13 @@ def vector(parse, raw, widths):
     return None
 
 
+def _world_loaded(player):
+    """Optional world adapters signal readiness after sending their initial roster."""
+    member = player.haven_member
+    if member and member.world is not None and player.space is member.world:
+        player.haven.ready(player, member.eid)
+
+
 @dataclass(eq=False)
 class Member:
     player: object
@@ -23,6 +30,7 @@ class Member:
     props: dict
     position: tuple
     stamp: int
+    world: object = None
     direction: tuple = (0., 0., 0.)
     last_stamp: int | None = None
     ready: bool = False
@@ -37,18 +45,46 @@ class Haven:
         self.members = {}
         self.pending = {}
 
-    def enter(self, player, props, spawn):
-        eid = player.avatar_id
-        m = Member(player, props["uid"], eid, player.guids[eid], dict(props), tuple(spawn), self.clock())
+    @staticmethod
+    def appearance(props):
+        # Only project visible character data, never arbitrary local experiment fields.
+        keys = ("uid", "name", "charid", "level", "bodyType", "pronoun", "voice",
+                "hp", "maxhp", "shield", "maxshield", "Reliquary_nowReliquaryID", "Role_roleID")
+        return {k: props[k] for k in keys if k in props}
+
+    def teleport(self, player, args):
+        eid, props = player._haven_avatar
+        if player.haven_member:
+            self.leave(player, clear_view=True)
+            player._haven_avatar = (eid, props)
+            player._haven_retired = False
+        if args[0] != 100101:
+            return args
+        m = Member(player, props["uid"], eid, player.guids[eid], props, tuple(args[2]), self.clock())
+        if len(args) > 3 and type(args[3]) in (int, float) and abs(args[3]) <= 3.4028234e38:
+            m.direction = (args[3], 0., 0.)
+        # Keep per-client load flags and entities separate. Only the space ID is shared.
+        hooks = getattr(player, "on_space_loaded_hooks", None)
+        world = getattr(player, "space", None)
+        if (isinstance(hooks, list) and getattr(world, "spaceno", None) == args[0]
+                and hasattr(world, "loaded") and isinstance(args[1], str)
+                and getattr(world, "spaceid", None) == args[1].encode()):
+            world.spaceid = self.space.encode()
+            m.world = world
+            if _world_loaded not in hooks:
+                player.on_space_loaded_hooks = [*hooks, _world_loaded]
         # A superseded load must never revive after the newer player leaves.
         previous = self.pending.get(m.role)
         if previous:
-            previous.player.haven_member = None
+            self.leave(previous.player)
         player.haven_member = self.pending[m.role] = m
+        return (args[0], self.space, *args[2:])
 
     def ready(self, player, eid):
         m = player.haven_member
         if m is None or m.eid != eid or m.ready:
+            return
+        if m.world is not None and (player.space is not m.world or not m.world.loaded):
             return
         if self.pending.get(m.role) is not m:
             return
@@ -65,9 +101,12 @@ class Haven:
 
     def leave(self, player, *, clear_view=False):
         m = player.haven_member
+        player._haven_avatar = None
         player.haven_member = None
         if m is None:
             return
+        # A superseded player must no longer drive a mission or save a checkpoint.
+        player._haven_retired = True
         if self.pending.get(m.role) is m:
             del self.pending[m.role]
         if self.members.get(m.role) is not m:
@@ -93,7 +132,12 @@ class Haven:
                 return
             angles = m.direction
             if 5 in info:
-                angles = vector(parse, info[5][0], ((1, "<f"),)) or angles
+                # Some world adapters send yaw alone. Retain omitted axes.
+                direction = parse(info[5][0])
+                values = tuple(struct.unpack("<f", direction[i][0])[0] if i in direction else prior
+                               for i, prior in enumerate(angles, 1))
+                if all(math.isfinite(v) for v in values):
+                    angles = values
             stamp = info.get(18, info.get(7, [None]))[0]
             if stamp is not None:
                 if not isinstance(stamp, int) or not 0 <= stamp <= 0xffffffff:
@@ -111,3 +155,4 @@ class Haven:
             for peer in self.members.values():
                 if peer is not m:
                     peer.player.move_peer(m)
+        return True

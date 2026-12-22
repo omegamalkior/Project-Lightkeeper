@@ -235,6 +235,11 @@ def now_ms():
 
 
 class GateSession:
+    # Some offline gameplay adapters provide their own constructor.
+    haven = haven_member = None
+    _haven_avatar = None
+    _haven_retired = False
+
     def __init__(self, proto, addr, prefix):
         self.proto, self.addr, self.prefix = proto, addr, prefix
         self.haven = getattr(proto, "haven", None)
@@ -435,7 +440,9 @@ class GateSession:
             i += 4 + n
             name = GAME_SERVICE[m] if m < len(GAME_SERVICE) else f"method {m}"
             handler = getattr(self, "on_game_" + name, None)
-            if handler:
+            if name == "update_pos_info":
+                self._dispatch_position(body, handler)
+            elif handler:
                 handler(pb_parse(body))
             else:
                 self.log(f"<- game {name} ({len(body)} bytes) {body[:96].hex()}")
@@ -467,6 +474,10 @@ class GateSession:
     def entity_call(self, name, *args, eid=None):
         """Call a method of a client entity (IGateClient.entity_method, AreaMessage MT_GAME_CLIENT)."""
         eid = eid or self.entity_id
+        if (self.haven and self._haven_avatar and eid == self._haven_avatar[0]
+                and name == os.environ.get("DRGATE_TELEPORT", "OnTeleportIn") and len(args) >= 3):
+            # Mission and save handlers may have replaced the spawn with a checkpoint.
+            args = self.haven.teleport(self, args)
         RPC_NAMES.setdefault(rpc_index(name), name)
         body = (pb_field(1, eid) + pb_field(2, self.guids[eid]) + pb_field(3, pb_field(2, zigzag(rpc_index(name)))) +
                 pb_field(6, 1) + pb_field(9, 1) + pb_field(11, mpack.pack(list(args))))
@@ -521,17 +532,15 @@ class GateSession:
                      "hp": 100.0, "maxhp": 100.0, "shield": 100.0, "maxshield": 100.0,
                      # the playable character (ReliquaryData key); skills and jumps come from it
                      "Reliquary_nowReliquaryID": int(os.environ.get("DRGATE_RELIQUARY", "108"))}
+            if self.haven:
+                # An experimental property override must not alias two characters.
+                props["uid"] = int(roleid)
             self.avatar_id = self.area_create(os.environ.get("DRGATE_AVATAR_CLASS", "PlayerAvatar"), props)
             spaceno = int(os.environ.get("DRGATE_SPACENO", "100101"))
             if spaceno:
                 # Experimental: PlayerAvatar.TeleportIn(spaceno, spaceid, position, direction,
                 # pitchAngle, exData, checkSpace) loads a map on the client.
-                if self.haven and spaceno == 100101:
-                    self.haven.enter(self, props, SPAWN)
-                    space = self.haven.space
-                else:
-                    space = base64.b64encode(object_id()).decode()
-                self.entity_call(os.environ.get("DRGATE_TELEPORT", "OnTeleportIn"), spaceno, space, SPAWN, 0.0, 0.0, {},
+                self.entity_call(os.environ.get("DRGATE_TELEPORT", "OnTeleportIn"), spaceno, base64.b64encode(object_id()).decode(), SPAWN, 0.0, 0.0, {},
                                  eid=self.avatar_id)
 
     # ---- opt-in Haven player visibility ----
@@ -541,11 +550,15 @@ class GateSession:
 
     cs_AvatarLogin__OnLoginProcessComplete = cs_Space__OnTeleportDone
 
-    def on_game_update_pos_info(self, fields):
-        if self.haven:
-            self.haven.move(self, fields, pb_parse)
-
-    on_update_pos_info = on_game_update_pos_info
+    def _dispatch_position(self, body, handler):
+        # Dispatch the same accepted sample to the existing map/mission handler.
+        if self._haven_retired or (not self.haven_member and not handler):
+            return
+        fields = pb_parse(body)
+        if self.haven_member and not self.haven.move(self, fields, pb_parse):
+            return
+        if handler:
+            handler(fields)
 
     def on_game_client_lose_connection(self, fields):
         if self.haven:
@@ -553,8 +566,8 @@ class GateSession:
 
     def show_peer(self, peer, space):
         # A remote character is a spatial entity, never a second local PlayerAvatar.
-        self.area_create(os.environ.get("DRGATE_PEER_CLASS", "Avatar"), peer.props,
-                         spatial=(peer.eid, peer.guid, space))
+        self._send_area_entity(os.environ.get("DRGATE_PEER_CLASS", "Avatar"), peer.props,
+                               peer.eid, peer.guid, space)
         self.call("update_aoi_guid", pb_field(1, self.guids[self.avatar_id]) + pb_field(3, peer.guid))
         self.move_peer(peer)
 
@@ -590,7 +603,9 @@ class GateSession:
         name = SERVICE[idx] if idx < len(SERVICE) else f"method {idx}"
         self.log(f"<- {name} ({len(body)} bytes) {body[:96].hex()}")
         handler = getattr(self, "on_" + name, None)
-        if handler:
+        if name == "update_pos_info":
+            self._dispatch_position(body, handler)
+        elif handler:
             handler(pb_parse(body))
 
     def on_seed_request(self, f):
@@ -654,14 +669,25 @@ class GateSession:
 
     def area_create(self, cls, props=None, *, spatial=None):
         """Create a client entity of class cls with initial properties props; returns its id."""
+        if spatial is not None:
+            eid, guid, space = spatial
+            self._send_area_entity(cls, props, eid, guid, space)
+            return eid
         # Entity ids are text: a BSON ObjectId in base64 (16 characters), like the clientid the client
         # sends in connect_server; the client decodes ids as UTF-8.
-        if spatial is None:
-            eid = base64.b64encode(object_id())
-            guid = self.guids[eid] = random.randrange(1, 1 << 62)
+        eid = base64.b64encode(object_id())
+        guid = self.guids[eid] = random.randrange(1, 1 << 62)
+        self._send_area_entity(cls, props, eid, guid)
+        if (self.haven and cls == os.environ.get("DRGATE_AVATAR_CLASS", "PlayerAvatar")
+                and props and "uid" in props):
+            self._haven_avatar = (eid, self.haven.appearance(props))
+            self._haven_retired = False
+        return eid
+
+    def _send_area_entity(self, cls, props, eid, guid, space=None):
+        if space is None:
             placement = pb_field(4, 1) + pb_field(11, 1)  # global, no space
         else:
-            eid, guid, space = spatial
             placement = pb_field(4, 0) + pb_field(11, 0) + pb_field(12, space.encode())
         body = pb_field(1, cls.encode()) + pb_field(2, eid) + pb_field(3, guid) + placement
         if props and os.environ.get("DRGATE_PROPS_IN", "aoi") == "param":
@@ -676,7 +702,6 @@ class GateSession:
             body += pb_field(6, pb_field(1, guid) + items)
         self.log(f"create {cls} {eid.decode()}")
         self.call("area_create_entity", body)
-        return eid
 
     def account_login(self):
         """Server side of the account login. First Account.AllowLoginNow(timestamp, zone,
