@@ -44,3 +44,20 @@ The second character remained separate. No game process was started.
 
 The fixture has no production schema. Snapshot tests do not exercise event
 deduplication, unlock conditions, user interface refresh or game restarts.
+
+## Unified profile integration
+
+CompletionProfile wraps an existing player_state.Profile. Bind a role and a
+trusted set of existing permanent record names. The apply method merges the
+requested fields in one Profile.transact call. The read method returns detached
+values from the loaded profile. Reopen the profile after a stale write.
+No records are created and no default database is opened by this adapter.
+
+    python -I -B server/tests/test_completion_profile.py -v
+
+The integration test requires the unified profile implementation. It reports a
+skip if player_state is absent. Against the local unified save implementation
+the test verified all-or-nothing updates, simulated write failure, read isolation,
+stale writer rejection, a fresh process read and duplicate or older snapshots.
+The test uses synthetic fields. Neither the unified save implementation nor a
+gameplay caller is included in this change.
