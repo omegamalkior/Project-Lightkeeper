@@ -77,9 +77,18 @@ input. There is no catch generator or automatic shop unlock.
 
 The role's existing `equipment_v1` entry holds all stack counts in `items`.
 The `fishing` entry stores period, earnings, bundle usage and receipts. Trades
-preserve weapon copies, primary selection and unrelated item stacks. Legacy
-prototype balances move only on the first successful transaction. An ambiguous
-second balance is rejected. Direct calls to `sell_stacks` and `buy_makeshift`
+preserve weapon copies, primary selection and unrelated item stacks. A new
+angler has empty `weapons` and `primary` maps until a real equipment grant.
+Reading the menu creates neither a save nor an equipment grant.
+
+An older fishing-only save can lack those two maps. When the fishing branch
+can already read that save, the next successful transaction fills in the
+missing maps. A stricter reader can reject an older record before fishing
+runs. That case requires migration by the shared save owner. Invalid maps
+are never overwritten.
+
+Legacy prototype balances move only on the first successful transaction. An
+ambiguous second balance is rejected. Direct calls to `sell_stacks` and `buy_makeshift`
 require stable receipt IDs. Reload after a stale write and retry with the same
 ID only after revalidating ownership and the period.
 

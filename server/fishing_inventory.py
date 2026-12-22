@@ -101,6 +101,11 @@ def stage(state, role, week, receipt, operation):
             raise ValueError("Transaction ID reused for a different operation")
         return None
     _period(bag, week)
+    # The shared character store validates both equipment maps on every
+    # write, even if the first owned item is a fish. Never select a weapon.
+    for section in ("weapons", "primary"):
+        if not isinstance(bag.setdefault(section, {}), dict):
+            raise ValueError("Invalid equipment map")
     state["avatars"][key].pop("fishing", None)
     state.setdefault("equipment_v1", {})[key] = bag
     return bag

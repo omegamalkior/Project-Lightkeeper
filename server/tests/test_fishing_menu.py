@@ -76,6 +76,48 @@ class FishingInventoryTests(unittest.TestCase):
         self.assertEqual(equipment["primary"], {"101": "a"})
         self.assertEqual(equipment["weapons"], {"a": 301})
 
+    def test_first_catch_is_a_valid_unequipped_inventory(self):
+        menu = self.Menu(self.db, 1, self.folder)
+        self.assertEqual(menu.owned_items(), {})
+        self.assertNotIn("equipment_v1", self.reload().data)
+        for receipt in ("one", "two"):
+            self.assertTrue(self.shop.record_catch(self.db, "1", receipt, 3, "5800999"))
+        stored = self.reload().data["equipment_v1"]
+        self.assertEqual(stored["1"]["weapons"], {})
+        self.assertEqual(stored["1"]["primary"], {})
+        self.assertNotIn("2", stored)
+        menu.propose_sale({5800999: 2})
+        self.assertEqual(self.submit(menu, self.select("Confirm inventory")), ("sale", 2))
+        self.assertEqual(self.submit(menu, self.select("Buy 5")), ("purchase", 1))
+        reopened = self.reload().data["equipment_v1"]["1"]
+        self.assertEqual(reopened["items"], {"5810001": 5})
+        self.assertEqual(reopened["weapons"], {})
+        self.assertEqual(reopened["primary"], {})
+
+    def test_fishing_does_not_replace_invalid_equipment(self):
+        for key in ("weapons", "primary"):
+            self.seed({"2500017": 10}, **{key: []})
+            before = self.save.read_bytes()
+            with self.assertRaisesRegex(ValueError, "equipment map"):
+                self.shop.buy_makeshift(self.db, "1", "buy", 3)
+            self.assertEqual(self.save.read_bytes(), before)
+            self.assertEqual(self.db.data["equipment_v1"]["1"][key], [])
+
+    def test_older_fishing_only_record_changes_only_after_a_commit(self):
+        self.seed({"5800999": 2})
+        before = self.save.read_bytes()
+        menu = self.Menu(self.db, "1", self.folder)
+        self.assertEqual(menu.owned_items(), {5800999: 2})
+        with self.assertRaises(ValueError):
+            self.shop.buy_makeshift(self.db, 1, "buy", 3)
+        self.assertEqual(self.save.read_bytes(), before)
+        menu.propose_sale({5800999: 2})
+        self.submit(menu, self.select("Confirm inventory"))
+        saved = self.reload().data["equipment_v1"]["1"]
+        self.assertEqual(saved["items"], {"2500017": 10})
+        self.assertEqual(saved["weapons"], {})
+        self.assertEqual(saved["primary"], {})
+
     def test_wrong_offer_quantity_price_or_inventory(self):
         self.seed({"5800998": 1, "2500017": 10})
         menu = self.Menu(self.db, "1", self.folder)
