@@ -10,4 +10,4 @@ typedef struct {
 
 // Initialized before any game code runs and immutable for the rest of the process.
 const loader_language *language_current(void);
-bool language_init(const char *root, const char *requested);
+bool language_init(const char *root, const char *requested, const char *available);

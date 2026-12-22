@@ -46,7 +46,7 @@ profile and exits before loading any game data.
 | [Android configuration](../loader/src/shim_android.c) | `sh_AConfiguration_new` and `sh_AConfiguration_fromAssetManager` |
 | [System properties](../loader/src/shim_system.c) | `persist.sys.locale` and `ro.product.locale` |
 
-The three interfaces use [one saved choice](../loader/src/language.c).
+The three interfaces use [one effective locale](../loader/src/language.c).
 The C library locale is a separate setting.
 
 ## Traditional Chinese regression
@@ -93,6 +93,50 @@ label alone.
 
 Run the synthetic checks with
 `python -I tools/tests/test_language_coverage.py`.
+
+## Fall back without losing the preference
+
+Use this only when **one** patch directory describes all active language
+packs. Check that the client, installed update and writable overlay match
+first. The loader cannot infer which external indexes the client will
+mount. A complete index from a different client can be internally consistent.
+
+With Python 3.9+ via `py -3` or `python`, put `--language-patch` first on
+**each** checked launch. Use a disposable data root when testing.
+
+```powershell
+$packs = "D:\Copies\Patch"
+$testRoot = Join-Path $env:TEMP ([guid]::NewGuid().ToString())
+.\loader\run.ps1 --language-patch $packs --data-root $testRoot --language ja --show-language
+.\loader\run.ps1 --language-patch $packs --data-root $testRoot --show-language
+Get-Content (Join-Path $testRoot "drloader-language.txt")
+```
+
+The script runs `tools/check_language_coverage.py --verified-codes` on the
+directory each time. It checks the size, offset and recorded checksum of
+each of the three ranges per language in the corresponding numbered pack.
+This adds a Python process and local reads. It does not extract or mount
+anything. A native launcher can pass the freshly computed comma-separated
+codes to `--available-languages`. Never reuse the list after a restart.
+
+| Japanese requested | Effective loader output | Stored preference |
+| --- | --- | --- |
+| Both startup tables and main catalog match | `ja ja-JP` | `ja` |
+| A range is absent, truncated or differs and English matches | `en en-US` plus a warning | `ja` |
+| Japanese is restored before restart | `ja ja-JP` | `ja` |
+| Neither Japanese nor English is available, or the index is invalid | Launch stops | Previous file unchanged |
+
+An explicit switch back to English saves `en`. Without a supplied
+inventory, the loader keeps its original preference-only behavior. This
+allows installations with additional indexes to use their own discovery.
+Keep the three observations separate when reporting a result. The file
+shows the **preference**, `--show-language` prints the **loader locale**,
+and a readable label in the expected language confirms **rendering**
+only on the screen checked. A resource ID or fallback string fails that test.
+
+Run the offline loader regression above to exercise selection, cold starts,
+a same-size mismatched catalog, missing data, fallback and recovery. Its
+fixtures contain invented markers and never load the game.
 
 ## In-game acceptance test
 

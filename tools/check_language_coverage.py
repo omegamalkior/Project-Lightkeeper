@@ -1,7 +1,9 @@
 """Report which startup tables and main text catalogs a local patch index lists."""
 
 import argparse
+import hashlib
 import json
+import re
 import sys
 from pathlib import Path
 
@@ -27,16 +29,43 @@ def listed(index, name):
     return row[0] > 0
 
 
-def coverage(index, code):
+def matches(directory, row):
+    size, number, checksum, _, _, offset = row
+    if (type(number) is not int or not 0 <= number <= 65535
+            or type(offset) is not int or offset < 0 or offset + size >= 2**63
+            or not isinstance(checksum, str) or not re.fullmatch(r"[a-fA-F0-9]{32}", checksum)):
+        raise ValueError("invalid language range")
+    pack = directory / (f"Patch{number}.mpk" if number else "Patch.mpk")
+    if pack.is_symlink() or not pack.is_file():
+        return False
+    digest = hashlib.md5(usedforsecurity=False)
+    with pack.open("rb") as stream:
+        if offset + size > stream.seek(0, 2):
+            return False
+        stream.seek(offset)
+        while size:
+            part = stream.read(min(size, 1024 * 1024))
+            if not part:
+                return False
+            digest.update(part)
+            size -= len(part)
+    return digest.digest() == bytes.fromhex(checksum)
+
+
+def coverage(index, code, directory=None):
     prefix = f"GameConfig/LangExData/{code}/"
-    return tuple(listed(index, prefix + stem + code + ".json")
-                 for stem in ("patch_", "patchGame_", ""))
+    names = [prefix + stem + code + ".json" for stem in ("patch_", "patchGame_", "")]
+    return tuple(listed(index, name) and (directory is None or matches(directory, index[name]))
+                 for name in names)
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("directory", type=Path, help="offline copy containing loadJson.txt")
-    parser.add_argument("--language", choices=CODES, help="check only this language")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--language", choices=CODES, help="check only this language")
+    mode.add_argument("--verified-codes", action="store_true",
+                      help="emit only codes with three matching pack ranges for this launch")
     args = parser.parse_args()
     codes = (args.language,) if args.language else CODES
     path = args.directory / "loadJson.txt"
@@ -47,10 +76,19 @@ def main():
             index = json.load(source, object_pairs_hook=unique_entries)
         if not isinstance(index, dict):
             raise ValueError("expected a mapping")
-        rows = {code: coverage(index, code) for code in codes}
+        directory = args.directory if args.verified_codes else None
+        rows = {code: coverage(index, code, directory) for code in codes}
     except (OSError, ValueError, RecursionError):
         print("Cannot read an unambiguous language index in this format.", file=sys.stderr)
         return 2
+
+    if args.verified_codes:
+        available = [code for code, flags in rows.items() if all(flags)]
+        if not available:
+            print("No complete language matches this index.", file=sys.stderr)
+            return 1
+        print(",".join(available))
+        return 0
 
     print("Nonempty records listed in this index only")
     print("Language   patch   patchGame   main")

@@ -23,7 +23,7 @@ static void usage(void) {
     fprintf(stderr,
             "drloader --lib-dir <dir> --data-root <dir> [--dump-root <dir>] [--apk base.apk] [--strict] [--trace-fs]\n"
             "         [--log-level 0-4] [--no-init] [--no-run] [--run-seconds N (0 = until closed)]\n"
-            "         [--language en|ja|cn|hk|es_la] [--show-language]\n"
+            "         [--language en|ja|cn|hk|es_la] [--available-languages CODE,...] [--show-language]\n"
             "         [--width W] [--height H] [lib.so ...]\n"
             "  default libraries: libNgSocialNet.so libGame.so (dependencies first)\n");
 }
@@ -38,7 +38,7 @@ int main(int argc, char **argv) {
             CreateDirectoryA(root, NULL);
             return debugger_main(argc, argv, root);
         }
-    const char *language = NULL;
+    const char *language = NULL, *available_languages = NULL;
     bool show_language = false;
     const char *libs[16];
     int nlibs = 0;
@@ -52,6 +52,8 @@ int main(int argc, char **argv) {
         else if (!strcmp(argv[i], "--dump-root") && i + 1 < argc) snprintf(g_opt.dump_root, sizeof g_opt.dump_root, "%s", argv[++i]);
         else if (!strcmp(argv[i], "--apk") && i + 1 < argc) snprintf(g_opt.apk_path, sizeof g_opt.apk_path, "%s", argv[++i]);
         else if (!strcmp(argv[i], "--language") && i + 1 < argc) language = argv[++i];
+        else if (!strcmp(argv[i], "--available-languages") && !available_languages && i + 1 < argc)
+            available_languages = argv[++i];
         else if (!strcmp(argv[i], "--show-language")) show_language = true;
         else if (!strcmp(argv[i], "--strict")) g_opt.strict = true;
         else if (!strcmp(argv[i], "--trace-fs")) g_opt.trace_fs = true;
@@ -82,7 +84,7 @@ int main(int argc, char **argv) {
     if (!nlibs) { libs[nlibs++] = "libNgSocialNet.so"; libs[nlibs++] = "libGame.so"; }
 
     CreateDirectoryA(g_opt.data_root, NULL);
-    if (!language_init(g_opt.data_root, language)) return 2;
+    if (!language_init(g_opt.data_root, language, available_languages)) return 2;
     if (show_language) {
         const loader_language *choice = language_current();
         printf("%s %s\n", choice->code, choice->tag);

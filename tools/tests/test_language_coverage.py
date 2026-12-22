@@ -1,5 +1,6 @@
 """Synthetic CLI checks. Run with python -I tools/tests/test_language_coverage.py."""
 
+import hashlib
 import json
 from pathlib import Path
 import subprocess
@@ -20,16 +21,20 @@ def records():
 
 
 class LanguageIndexTest(unittest.TestCase):
-    def run_check(self, payload, expected, *args):
+    def run_check(self, payload, expected, *args, packs=None):
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "loadJson.txt"
             raw = payload if isinstance(payload, str) else json.dumps(payload)
             path.write_bytes(raw.encode("utf-8-sig"))
+            files = {path: path.read_bytes()}
+            for name, content in (packs or {}).items():
+                pack = path.parent / name
+                pack.write_bytes(content)
+                files[pack] = content
             run = subprocess.run([sys.executable, "-I", TOOL, directory, *args],
                                  capture_output=True, text=True, timeout=10)
             self.assertEqual(run.returncode, expected, run.stderr)
-            self.assertEqual(path.read_bytes(), raw.encode("utf-8-sig"))
-            self.assertEqual(list(path.parent.iterdir()), [path])
+            self.assertEqual({p: p.read_bytes() for p in path.parent.iterdir()}, files)
             self.assertNotIn(directory, run.stdout + run.stderr)
             return run.stdout
 
@@ -56,6 +61,31 @@ class LanguageIndexTest(unittest.TestCase):
         output = self.run_check(index, 1)
         self.assertRegex(output, r"es_la\s+yes\s+yes\s+no")
         self.assertRegex(output, r"cn\s+yes\s+no\s+yes")
+
+    def test_verify_ranges(self):
+        index = records()
+        blob = b"synthetic"
+        digest = hashlib.md5(blob, usedforsecurity=False).hexdigest()
+        for name in index:
+            if "/en/" in name or "/ja/" in name:
+                index[name] = [len(blob), int("/ja/" in name), digest.upper(), 0, 0, 2]
+        packs = {"Patch.mpk": b".." + blob + b"tail", "Patch1.mpk": b".." + blob}
+        self.assertEqual(self.run_check(index, 0, "--verified-codes", packs=packs), "en,ja\n")
+        for invalid in (b".." + blob[:-1], b".." + blob[:-1] + b"!"):
+            packs["Patch1.mpk"] = invalid
+            self.assertEqual(self.run_check(index, 0, "--verified-codes", packs=packs), "en\n")
+        packs["Patch1.mpk"] = b".." + blob
+        del index["GameConfig/LangExData/ja/patchGame_ja.json"]
+        self.assertEqual(self.run_check(index, 0, "--verified-codes", packs=packs), "en\n")
+
+    def test_no_matching_pack(self):
+        self.assertEqual(self.run_check(records(), 1, "--verified-codes"), "")
+
+    def test_invalid_range_stops_verification(self):
+        for field, value in [(1, True), (1, -1), (2, "bad"), (5, -1), (5, 2**63)]:
+            index = records()
+            index["GameConfig/LangExData/en/en.json"][field] = value
+            self.assertEqual(self.run_check(index, 2, "--verified-codes"), "")
 
     def test_reject_ambiguous_or_malformed_data(self):
         for data in ('{"x":1,"x":2}', "[", "[]", {"GameConfig/LangExData/en/en.json": []}):
