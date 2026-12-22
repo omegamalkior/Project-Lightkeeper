@@ -1,5 +1,32 @@
 # Social state across restarts
 
+## Optional Windows overlay
+
+Install Python 3 with Tk and put its pythonw.exe on PATH. In PowerShell
+set `$env:LIGHTKEEPER_ROLE = '101'` before using the normal loader/run.ps1
+launch. F8 opens Social above the loader window. Escape, F8 or Close
+dismisses the panel. To disable, remove the variable before the next launch.
+Use windowed mode. Exclusive fullscreen and controller navigation are untested.
+
+The operator chooses a local role ID. The panel does not detect or authenticate
+the game character. Use invented IDs for testing. Both profiles must use
+the same checkout and runtime/social.sqlite3. Keep the database private.
+With the local tool below, specify this same database to use the same world.
+
+1. As 101, add 202 under Friends. Switch to 202 on a later launch and accept
+   under Requests. Refresh reloads changes made by the other role.
+2. As 101, create a clan, select 202 in Friends and invite them. As 202,
+   join from Requests. Select a member under Clan to see permitted actions.
+3. As owner, promote a deputy or transfer ownership. Click destructive
+   actions twice to confirm. Closing the panel does not clear state.
+
+The overlay is an original Windows tool. It shares the loader window's
+ownership and uses the local store directly. It does not modify character
+saves or connect to game services. The widget tests require an isolated
+Windows session with LIGHTKEEPER_PANEL_TEST set to 1. A test host exercised
+the actual F8 handler and checked the panel's owner, visible style and close
+in an isolated session. Live gameplay presentation remains unverified.
+
 ## Local social tool
 
 Run from the repository root with Python 3. The example uses invented role
@@ -23,8 +50,8 @@ The same operations are available as `social.perform(path, actor, action, arg)`.
 IDs are positive decimal strings. Each successful call commits a transaction
 and returns the acting profile's view. Invalid actions raise ValueError.
 The tool trusts the operator to choose IDs and does not authenticate them
-or look them up. It is for local use only. No game menu or server request
-calls this tool yet. A future adapter must supply the actual acting role,
+or look them up. It is for local use only. The optional panel uses this API.
+A future game account adapter must supply the actual acting role,
 validate target existence and use one stable database path per world.
 
 | Who | Allowed actions |

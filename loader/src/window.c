@@ -3,6 +3,7 @@
 #include "common.h"
 #include <windows.h>
 #include <windowsx.h>
+#include <wchar.h>
 
 void input_touch(int action, float x, float y);
 void input_scroll(float x, float y, float vscroll);
@@ -14,6 +15,31 @@ static HANDLE g_ready;
 static volatile LONG g_closed;
 static volatile LONG g_cw, g_ch;
 static int g_req_w = 1280, g_req_h = 720;
+
+// Opt-in local panel. Only the window thread owns this process handle.
+static void social_open(HWND owner) {
+    static HANDLE panel;
+    if (panel && WaitForSingleObject(panel, 0) == WAIT_TIMEOUT) return;
+    if (panel) { CloseHandle(panel); panel = NULL; }
+    wchar_t python[1024], script[1024], line[2200];
+    DWORD a = GetEnvironmentVariableW(L"LIGHTKEEPER_PYTHONW", python, 1024);
+    DWORD b = GetEnvironmentVariableW(L"LIGHTKEEPER_PANEL", script, 1024);
+    if (!a || !b || a >= 1024 || b >= 1024 || wcschr(python, '"') || wcschr(script, '"')) {
+        LOGE("social: missing or invalid panel paths");
+        return;
+    }
+    int n = swprintf(line, 2200, L"\"%ls\" -I -B \"%ls\" %llu %lu", python, script,
+                     (unsigned long long)(uintptr_t)owner, GetCurrentProcessId());
+    STARTUPINFOW si = { sizeof si };
+    PROCESS_INFORMATION pi = {0};
+    if (n < 0 || n >= 2200 || !CreateProcessW(python, line, NULL, NULL, FALSE,
+            CREATE_NO_WINDOW, NULL, NULL, &si, &pi)) {
+        LOGE("social: cannot open panel (%lu)", GetLastError());
+        return;
+    }
+    CloseHandle(pi.hThread);
+    panel = pi.hProcess;
+}
 
 static LRESULT CALLBACK wndproc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
     switch (msg) {
@@ -52,6 +78,10 @@ static LRESULT CALLBACK wndproc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
     case WM_KEYDOWN: case WM_SYSKEYDOWN:
     case WM_KEYUP: case WM_SYSKEYUP: {
         bool down = msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN;
+        if (wp == VK_F8 && GetEnvironmentVariableW(L"LIGHTKEEPER_ROLE", NULL, 0)) {
+            if (down && !(lp & (1 << 30))) social_open(h);
+            return 0;
+        }
         if (wp == VK_F4 && (GetKeyState(VK_MENU) & 0x8000)) break;  // keep Alt+F4
         input_key(input_keycode_from_vk((unsigned)wp), down, down && (lp & (1 << 30)) ? 1 : 0);
         return 0;
