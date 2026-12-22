@@ -1,6 +1,52 @@
 # Social state across restarts
 
-## Current evidence
+## Local social tool
+
+Run from the repository root with Python 3. The example uses invented role
+IDs and a new database in an existing local directory. Keep the database
+outside version control. Use the same path across invocations. Never point
+it at an existing character store. Read the invitation ID from the second
+profile before joining (1 below assumes an empty database).
+
+```sh
+python server/social.py --db ../example-social.sqlite3 101 request 202
+python server/social.py --db ../example-social.sqlite3 202 accept 101
+python server/social.py --db ../example-social.sqlite3 101 create "Example"
+python server/social.py --db ../example-social.sqlite3 101 invite 202
+python server/social.py --db ../example-social.sqlite3 202 show
+python server/social.py --db ../example-social.sqlite3 202 join 1
+python server/social.py --db ../example-social.sqlite3 101 promote 202
+python server/social.py --db ../example-social.sqlite3 202 show
+```
+
+The same operations are available as `social.perform(path, actor, action, arg)`.
+IDs are positive decimal strings. Each successful call commits a transaction
+and returns the acting profile's view. Invalid actions raise ValueError.
+The tool trusts the operator to choose IDs and does not authenticate them
+or look them up. It is for local use only. No game menu or server request
+calls this tool yet. A future adapter must supply the actual acting role,
+validate target existence and use one stable database path per world.
+
+| Who | Allowed actions |
+| --- | --- |
+| Anyone | show, request, cancel an outgoing request, accept or decline an incoming request, remove a friend, block or unblock a role |
+| No clan | create by name, join or reject by invited clan ID |
+| Member | leave |
+| Deputy | member actions, invite, revoke an invitation, kick an ordinary member |
+| Owner | invite, revoke, kick, promote, demote, transfer ownership or disband. Transfer or disband before leaving. |
+
+Blocking ends the friendship or pending request and cancels invitations
+between the pair. Existing membership stays independent. Joining clears
+other invitations. Demotion, departure and changes of owner invalidate
+affected invitations. Each role belongs to at most one clan.
+
+Run `python -B -m unittest discover -s server/tests -p test_social.py -v`.
+The tests use disposable databases and launch separate Python processes
+for persistence checks. They cover the relationships and ranks below.
+Contribution tracking, messaging, payouts and live gameplay are outside
+this tool's scope.
+
+## Earlier character storage baseline
 
 At 7c415f8, an isolated check of the character store in
 `server/gate.py` saved two synthetic avatars. A second process reopened
