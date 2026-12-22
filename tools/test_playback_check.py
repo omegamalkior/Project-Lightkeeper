@@ -1,0 +1,70 @@
+"""Synthetic, offline regression tests for playback_check."""
+
+import json
+import unittest
+
+from playback_check import summarize
+
+
+INTRO = b"Video/Login/login_part1_in.mp4"
+LOOP = b"Video/Login/login_part1_loop.mp4"
+METHOD = b"com/netease/messiah/CCLive.StartLiveWithLocalVideo"
+WARNING = b"  1.250 W 7 jni  unimplemented " + METHOD + b'("'
+PROBE = b"  1.000 D 7 loader  "
+
+
+class PlaybackCheckTests(unittest.TestCase):
+    def test_summary_and_lookup_do_not_duplicate_warning(self):
+        result = summarize([
+            b"0.200 I 7 jni GetMethodID " + METHOD + b"() [no implementation]",
+            WARNING + INTRO + b'", 0) -> default',
+            b"1.350 I 7 loader  1 x " + METHOD + b"() [unimplemented]",
+        ])
+        self.assertEqual(result["intro"]["unhandled_start"], 1)
+        self.assertEqual(result["unclassified_unhandled_start"], 0)
+
+    def test_failed_probe_is_not_a_start(self):
+        result = summarize([PROBE + b"stat(/example/" + LOOP + b") failed"])
+        self.assertEqual(result["loop"], {
+            "stat_failed": 1, "open_enoent": 0, "unhandled_start": 0,
+        })
+
+    def test_open_failure_distinguishes_cause_and_ignores_stdio_echo(self):
+        result = summarize([
+            PROBE + b"open(/demo/" + INTRO + b", 0) failed: errno 2",
+            PROBE + b"fopen(/demo/" + INTRO + b", r) -> fd -1",
+            PROBE + b"open(/demo/" + INTRO + b", 0) failed: errno 20",
+            PROBE + b"open(/demo/" + LOOP + b", 0) failed: errno 13",
+        ])
+        self.assertEqual(result["intro"]["open_enoent"], 1)
+        self.assertEqual(result["loop"]["open_enoent"], 0)
+
+    def test_first_argument_only_and_no_input_values_in_output(self):
+        result = summarize([
+            WARNING + b'unknown", "' + INTRO + b'")',
+            WARNING + b'other/' + LOOP + b'.old", 0)',
+            WARNING + b'broken\xff',
+            WARNING + LOOP.replace(b"/", b"\\") + b'", 0)',
+        ])
+        self.assertEqual(result["intro"]["unhandled_start"], 0)
+        self.assertEqual(result["loop"]["unhandled_start"], 1)
+        self.assertEqual(result["unclassified_unhandled_start"], 3)
+        self.assertNotIn("broken", json.dumps(result))
+
+    def test_no_success_from_renderer_or_completion_markers(self):
+        for lines in ([], [
+            b"2.000 I 7 loader vulkan: 600 frames presented",
+            b"2.100 I 7 jni onPlayCompleted",
+            b"2.200 D 7 jni call " + METHOD + b"()",
+        ]):
+            result = summarize(lines)
+            self.assertEqual(result["video_presentation"], "unverified")
+            self.assertEqual(result["intro"]["unhandled_start"], 0)
+
+    def test_unrelated_lines_are_ignored(self):
+        result = summarize([
+            b"untrusted prefix " + WARNING + INTRO + b'")',
+            PROBE + b"unimplemented " + METHOD + b'("' + INTRO + b'")',
+            PROBE + b"stat(/demo/OtherVideo/Login/login_part1_in.mp4) failed",
+        ])
+        self.assertEqual(result, summarize([]))
