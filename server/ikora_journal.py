@@ -6,6 +6,9 @@ from pathlib import Path
 PREVIOUS = 10156
 IKORA = 10157
 ACCEPTED = 2
+# The activation node leads to this position objective. The activation
+# marker itself has no journal text and is not a playable objective.
+FIRST_OBJECTIVE = "PnMNYdxFfMKp4z4uNzMWJM"
 
 
 def prepare(server_dir):
@@ -69,10 +72,11 @@ def install(gate):
             if "Task_taskData" in props or not admit(gate.DB, str(props["uid"])):
                 return super().area_create(cls, props)
 
-            # The client reads acceptance from the avatar before processing
-            # Task.AcceptTask. Only verified flow nodes belong in nodeMap.
+            # The client reads the current node from the initial avatar map
+            # during PostInit. Sending a second node start could run it twice.
+            node = {"nodeID": FIRST_OBJECTIVE, "finished": False, "customData": {}}
             task = {"taskID": IKORA, "taskAcceptStatus": ACCEPTED, "firstShow": 1,
-                    "nodeMap": {}, "finishIdxs": []}
+                    "nodeMap": {FIRST_OBJECTIVE: node}, "finishIdxs": []}
             eid = super().area_create(cls, dict(props, Task_taskData={IKORA: task}))
             # Initialize the new client entity, even on reconnect. This does
             # not complete an objective, replay a reward or require F8.
@@ -81,13 +85,12 @@ def install(gate):
             return eid
 
         def cs_Task__TryFinishTaskNode(self, eid, *args):
-            # Observe the first matching request per avatar. It is not proof
-            # of a valid transition without the corresponding task flow.
+            # Observation only. The request does not establish arrival.
             if (self.journal_avatar is None or eid != self.journal_avatar
                     or len(args) != 3 or type(args[0]) is not int or args[0] != IKORA
-                    or type(args[1]) not in (int, str) or args[1] in ("", 0)):
+                    or args[1] != FIRST_OBJECTIVE):
                 return
-            self.log("Ikora journal received a node finish request. No progress awarded.")
+            self.log("Ikora journal received the first objective finish request. No progress awarded.")
             self.journal_avatar = None
 
     gate.GateSession = JournalSession

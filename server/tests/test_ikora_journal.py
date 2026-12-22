@@ -123,8 +123,18 @@ class JournalWire(unittest.TestCase):
                 for name, value in ((b"taskID", 10157), (b"taskAcceptStatus", 2)):
                     self.assertEqual(pb(fields[name][3][0])[1], [value])
                 self.assertEqual(fields[b"nodeMap"][1], [45])
-                self.assertFalse(entries(fields[b"nodeMap"]))
+                node, = entries(fields[b"nodeMap"])
+                self.assertEqual(node[1], [45])
+                first = b"PnMNYdxFfMKp4z4uNzMWJM"
+                self.assertEqual(pb(node[2][0])[4], [first])
+                detail = {pb(f[2][0])[4][0]: f for f in entries(node)}
+                self.assertEqual(pb(detail[b"nodeID"][3][0])[4], [first])
+                self.assertEqual(detail[b"customData"][1], [45])
+                self.assertFalse(entries(detail[b"customData"]))
+                self.assertEqual(pb(detail[b"finished"][3][0])[1], [0])
+                self.assertNotIn(b"childNodeList", detail)
                 self.assertEqual(fields[b"finishIdxs"][1], [44])
+                self.assertFalse(entries(fields[b"finishIdxs"]))
                 self.assertEqual(len(calls), 2)
                 for call, method in zip(calls, ("Task.AcceptTask", "OnTeleportIn")):
                     self.assertEqual(call[1], eid)
@@ -151,7 +161,7 @@ class JournalWire(unittest.TestCase):
                 self.assertEqual(outer[4], nested[4])
 
     def test_finish_request_is_evidence_only(self):
-        with trial(wire=True):
+        with trial(wire=True) as (_, journal):
             import drserver
             gate = drserver.gate
             gate.DB.data["avatars"] = {"41": {}, "42": {}}
@@ -176,13 +186,16 @@ class JournalWire(unittest.TestCase):
             def observed():
                 return sum(m.startswith("Ikora journal received") for m in messages)
 
-            request(old, 10157, 9, {})
-            request(current, 10156, 9, {})
+            first = journal.FIRST_OBJECTIVE
+            request(old, 10157, first, {})
+            request(current, 10156, first, {})
             request(current, 10157)
             request(current, 10157, None, {})
+            request(current, 10157, 9, {})
+            request(current, 10157, "another-node", {})
             self.assertEqual(observed(), 0)
             for _ in range(2):
-                request(current, 10157, 9, {})
+                request(current, 10157, first, {})
             self.assertEqual(observed(), 1)
             self.assertEqual(path.read_bytes(), saved)
             self.assertEqual(gate.DB.data, json.loads(saved))

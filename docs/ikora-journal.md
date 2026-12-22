@@ -1,7 +1,8 @@
 # Ikora journal admission trial
 
-This opt-in server path sends a mission record and acceptance event to the
-game's own player avatar. It does not start the dialogue panel or read F8.
+This opt-in server path sends an accepted mission with one active objective
+to the game's player avatar, followed by the acceptance event. It does
+not start the dialogue panel or read F8.
 Default servers and the older panel trial stay separate.
 
 **Verification stops at the outgoing message.** The local client stopped at
@@ -30,13 +31,14 @@ To return to normal, start the server in a fresh terminal without the flag.
 1. Inspect the outgoing avatar creation and the following `Task.AcceptTask`
    event. The server assigns 10157, with no click on a separate window.
 2. Once Haven loads, open the native mission list. Check for exactly one
-   Ikora entry, its first objective, and whether tracking works. A server
+   Ikora entry and track the objective to return to the Throne Room. A server
    message or HUD notification alone cannot confirm the journal entry.
 3. Reconnect with the same character. Check for one restored entry and no
    duplicate mission. The server initializes each new client entity once.
-4. If the client sends a corresponding `Task.TryFinishTaskNode`, the server
-   notes the first matching request per avatar. This does not validate the
-   objective, grant progress or imply the player opened the journal.
+4. Check for premature completion at spawn. Approach the target and look
+   for `Task.TryFinishTaskNode`. The trial logs the first request matching
+   the current avatar, task and objective. It never awards progress or
+   treats a request as proof of arrival or journal visibility.
 
 ## Evidence and limits
 
@@ -46,12 +48,17 @@ the accepted state from the active node map. The trial uses the existing
 component property naming convention and sends a typed map with status 2.
 Both the property binding and event order still need client verification.
 
-The journal needs the matching task flow to identify the playable objective.
-The available tables lack the task-specific start and node records. The trial
-leaves the node map empty. Do not substitute the reward step, a localized
-text identifier, or the panel's step counter. Before enabling completion,
-verify the first playable node and its conditions, then check native
-activation, interruption, resume and repeated requests against that record.
+The local task flow links the activation node to position objective
+`PnMNYdxFfMKp4z4uNzMWJM`. The position record points back to the same
+activation node. Its label identifies the destination. The activation
+marker, quest ID and reward step are separate from the objective ID.
+
+The trial puts one unfinished node in `nodeMap` on creation and reconnect.
+The client's initialization references the map values, `nodeID` and
+`customData`. The trial avoids a second start event. The map key is the
+objective ID for this experiment. Its runtime key type and any required
+numeric index still need client verification. No numeric index is inferred
+from table order. Completion history stays empty.
 
 Run `python -I -B server/tests/test_ikora_journal.py` with Python 3.14
 to check the server in a temporary directory. Tests use synthetic characters
