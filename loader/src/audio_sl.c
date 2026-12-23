@@ -425,7 +425,7 @@ int audio_selftest(void) {
     tone_cb(bq, &t);  // prime two buffers, as games do
     tone_cb(bq, &t);
     ((fn_set_state)VT(play)[0])(play, 3);
-    LOGI("audio test: playing a 440 Hz tone for 1.5 s");
+    LOGI("audio test: %s a 440 Hz tone for 1.5 s", g_opt.silent_audio ? "silently processing" : "playing");
     ULONGLONG t0 = GetTickCount64();
     while (!t.done && GetTickCount64() - t0 < 5000) Sleep(10);
     Sleep(250);  // let the last buffers drain

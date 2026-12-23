@@ -61,6 +61,12 @@ jobs:
               }
             } finally { Pop-Location }
           }
+          $env:VULKAN_SDK = "$PWD/vulkan-headers"
+          $env:PATH = "C:\Program Files\LLVM\bin;$env:PATH"
+          python -I -B loader/tests/audio_startup.py --cc $cc
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          python -I -B tools/premix/test.py
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
       - name: Run libc regression tests
         shell: pwsh
         run: |

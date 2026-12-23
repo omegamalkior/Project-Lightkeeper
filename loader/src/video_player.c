@@ -213,7 +213,8 @@ bool video_play(const struct video_job *job) {
     struct playback p = { job, now_ms() + LEAD_MS, 0 };
     if (SUCCEEDED(IMFSourceReader_GetPresentationAttribute(r, (DWORD)MF_SOURCE_READER_MEDIASOURCE, &MF_PD_DURATION, &d))) p.length = (int64_t)(d.uhVal.QuadPart / 10000);
     LOGI("video: %ux%u, %.2f s", f.w, f.h, p.length / 1000.0);
-    sound = CreateThread(NULL, 0, audio_thread, &p, 0, NULL);
+    // The movie has its own output device, independent of the OpenSL mixer.
+    if (!g_opt.silent_audio) sound = CreateThread(NULL, 0, audio_thread, &p, 0, NULL);
     planes = malloc((size_t)f.w * f.h * 3 / 2);
     long shown = 0, late = 0;
     ok = true;
