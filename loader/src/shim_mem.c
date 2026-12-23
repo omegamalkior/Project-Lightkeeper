@@ -95,34 +95,88 @@ static DWORD prot_to_win(int prot) {
 }
 
 typedef struct { uint8_t *addr; size_t len; bool view; } map_region;
-#define MAX_MAPS 4096
-static map_region g_maps[MAX_MAPS];
+// Keep a small table for the common case. A pending mapping owns capacity,
+// never a pointer into the table, while Windows allocates outside the lock.
+enum { INLINE_MAPS = 64 };
+static map_region g_inline_maps[INLINE_MAPS];
+static map_region *g_maps = g_inline_maps;
+static size_t g_map_count, g_map_capacity = INLINE_MAPS;
+static size_t g_map_hint;
+static volatile LONG64 g_map_slots;
 static SRWLOCK g_maps_lock = SRWLOCK_INIT;
 
-static void maps_add(void *a, size_t len, bool view) {
+// x86-64 guest pages. Keep the exact byte count for MapViewOfFile, but
+// compare page ranges for munmap. Overflow rounds to zero, an invalid size.
+static size_t map_span(size_t len) { return (len + 4095) & ~(size_t)4095; }
+
+// Active mappings and calls still creating them share a slot count. The
+// inline capacity is always available, even during table growth or shrink.
+static void map_release_slot(void) {
+    if (InterlockedDecrement64(&g_map_slots) == 0 && g_maps != g_inline_maps) {
+        free(g_maps);
+        g_maps = g_inline_maps;
+        g_map_capacity = INLINE_MAPS;
+    }
+}
+
+static bool map_reserve_slot(void) {
+    size_t required = (size_t)InterlockedIncrement64(&g_map_slots);
+    if (required <= INLINE_MAPS) return true;
+
     AcquireSRWLockExclusive(&g_maps_lock);
-    for (int i = 0; i < MAX_MAPS; i++)
-        if (!g_maps[i].addr) { g_maps[i] = (map_region){ a, len, view }; break; }
+    // Other callers can reserve slots before this one acquires the lock.
+    if (required > g_map_capacity) {
+        size_t cap = g_map_capacity * 2;
+        if (cap < required) cap = required;
+        bool was_inline = g_maps == g_inline_maps;
+        map_region *heap = was_inline ? NULL : g_maps;
+        map_region *next = cap <= SIZE_MAX / sizeof *next ? realloc(heap, cap * sizeof *next) : NULL;
+        if (!next) {
+            map_release_slot();
+            ReleaseSRWLockExclusive(&g_maps_lock);
+            return false;
+        }
+        if (was_inline) memcpy(next, g_inline_maps, g_map_count * sizeof *next);
+        g_maps = next;
+        g_map_capacity = cap;
+    }
     ReleaseSRWLockExclusive(&g_maps_lock);
+    return true;
+}
+
+static void *map_new(HANDLE file_map, size_t len, DWORD access, uint64_t off) {
+    if (!map_reserve_slot()) { SET_ERRNO(L_ENOMEM); return L_MAP_FAILED; }
+    void *p = file_map ? MapViewOfFile(file_map, access, (DWORD)(off >> 32), (DWORD)off, len)
+                       : VirtualAlloc(NULL, len, MEM_RESERVE | MEM_COMMIT, access);
+    DWORD error = !p && file_map ? GetLastError() : 0;
+
+    AcquireSRWLockExclusive(&g_maps_lock);
+    if (p) {
+        g_maps[g_map_count++] = (map_region){ p, map_span(len), file_map != NULL };
+    } else {
+        map_release_slot();
+        SET_ERRNO(file_map ? errno_from_win32(error) : L_ENOMEM);
+    }
+    ReleaseSRWLockExclusive(&g_maps_lock);
+    return p ? p : L_MAP_FAILED;
 }
 
 HANDLE fd_to_handle(int fd);  // shim_fs.c
 HANDLE fd_to_handle_for_write(int fd);
 
 static SYSV void *sh_mmap(void *addr, size_t len, int prot, int flags, int fd, int64_t off) {
-    if (!len) { SET_ERRNO(L_EINVAL); return L_MAP_FAILED; }
+    if (!map_span(len)) { SET_ERRNO(L_EINVAL); return L_MAP_FAILED; }
     if (flags & L_MAP_ANONYMOUS) {
-        void *p = NULL;
         if ((flags & L_MAP_FIXED) && addr) {
-            p = VirtualAlloc(addr, len, MEM_COMMIT, prot_to_win(prot));  // inside an existing reservation
+            // Do not race the final decommit's reservation check and release.
+            AcquireSRWLockExclusive(&g_maps_lock);
+            void *p = VirtualAlloc(addr, len, MEM_COMMIT, prot_to_win(prot));
             if (p) memset(p, 0, len);
-        } else {
-            p = VirtualAlloc(NULL, len, MEM_RESERVE | MEM_COMMIT, prot_to_win(prot ? prot : L_PROT_READ));
-            if (p && !prot) { DWORD o; VirtualProtect(p, len, PAGE_NOACCESS, &o); }
-            if (p) maps_add(p, len, false);
+            ReleaseSRWLockExclusive(&g_maps_lock);
+            if (!p) { SET_ERRNO(L_ENOMEM); return L_MAP_FAILED; }
+            return p;
         }
-        if (!p) { SET_ERRNO(L_ENOMEM); return L_MAP_FAILED; }
-        return p;
+        return map_new(NULL, len, prot_to_win(prot), 0);
     }
     bool wr = (prot & L_PROT_WRITE) && (flags & L_MAP_SHARED);
     HANDLE fh = wr ? fd_to_handle_for_write(fd) : fd_to_handle(fd);
@@ -131,31 +185,77 @@ static SYSV void *sh_mmap(void *addr, size_t len, int prot, int flags, int fd, i
     if (!m) { SET_ERRNO(errno_from_win32(GetLastError())); return L_MAP_FAILED; }
     DWORD access = wr ? FILE_MAP_WRITE : (prot & L_PROT_WRITE) ? FILE_MAP_COPY : FILE_MAP_READ;
     if (prot & L_PROT_EXEC) access |= FILE_MAP_EXECUTE;
-    void *p = MapViewOfFile(m, access, (DWORD)((uint64_t)off >> 32), (DWORD)off, len);
+    void *p = map_new(m, len, access, (uint64_t)off);
     CloseHandle(m);
-    if (!p) {
-        LOGW("mmap(fd=%d, len=%zu, off=%lld) failed: %lu", fd, len, (long long)off, GetLastError());
-        SET_ERRNO(errno_from_win32(GetLastError()));
-        return L_MAP_FAILED;
-    }
-    maps_add(p, len, true);
+    if (p == L_MAP_FAILED)
+        LOGW("mmap(fd=%d, len=%zu, off=%lld) failed: errno %d", fd, len, (long long)off, *shim_errno_ptr());
     return p;
 }
 
-static SYSV int sh_munmap(void *addr, size_t len) {
-    AcquireSRWLockExclusive(&g_maps_lock);
-    for (int i = 0; i < MAX_MAPS; i++) {
+// An unsupported partial file view must not leave a mixed request half done.
+// Only ranges spanning more than one region need to inspect earlier entries.
+static bool cuts_file_view(uintptr_t start, uintptr_t end, size_t count) {
+    for (size_t i = 0; i < count; ++i) {
         map_region *r = &g_maps[i];
-        if (!r->addr || (uint8_t *)addr < r->addr || (uint8_t *)addr >= r->addr + r->len) continue;
-        if ((uint8_t *)addr == r->addr && len >= r->len) {
-            if (r->view) UnmapViewOfFile(r->addr); else VirtualFree(r->addr, 0, MEM_RELEASE);
-            r->addr = NULL;
-        } else if (!r->view) {
-            VirtualFree(addr, len, MEM_DECOMMIT);  // partial unmap: decommit only
+        if (!r->view) continue;
+        uintptr_t base = (uintptr_t)r->addr, limit = base + r->len;
+        if ((base < start && start < limit) || (base < end && end < limit)) return true;
+    }
+    return false;
+}
+
+static SYSV int sh_munmap(void *addr, size_t len) {
+    const uintptr_t start = (uintptr_t)addr;
+    size_t span = map_span(len);
+    if (!span || (start & 4095) || span > UINTPTR_MAX - start) { SET_ERRNO(L_EINVAL); return -1; }
+    const uintptr_t end = start + span;
+    bool checked_views = false;
+    int error = 0;
+    AcquireSRWLockExclusive(&g_maps_lock);
+    // A series of exact releases in creation order often hits the next slot.
+    // A miss, partial release or longer range must still search the whole table.
+    size_t cursor = g_map_count;
+    if (g_map_hint < cursor && g_maps[g_map_hint].addr == addr && g_maps[g_map_hint].len == span)
+        cursor = g_map_hint + 1;
+    // Walk backwards so a swap with the last entry never skips a pending region.
+    for (size_t i = cursor; i-- > 0;) {
+        map_region *r = &g_maps[i];
+        uintptr_t base = (uintptr_t)r->addr, limit = base + r->len;
+        if (end <= base || start >= limit) continue;
+        uintptr_t lo = start > base ? start : base, hi = end < limit ? end : limit;
+        if (!checked_views && (lo != start || hi != end)) {
+            if (cuts_file_view(start, end, i)) { error = L_ENOTSUP; break; }
+            checked_views = true;
         }
-        break;
+        if (lo != base || hi != limit) {
+            if (r->view) { error = L_ENOTSUP; break; }  // Windows can only unmap the entire view
+            if (!VirtualFree((void *)lo, hi - lo, MEM_DECOMMIT)) {
+                error = errno_from_win32(GetLastError());
+                break;
+            }
+            // Release the reservation once all of its pages have been decommitted,
+            // including when the caller unmapped it in several disjoint pieces.
+            MEMORY_BASIC_INFORMATION mbi;
+            if (!VirtualQuery(r->addr, &mbi, sizeof mbi)) {
+                error = errno_from_win32(GetLastError());
+                break;
+            }
+            if (mbi.State != MEM_RESERVE || mbi.RegionSize < r->len) {
+                if (lo == start && hi == end) break;
+                continue;
+            }
+        }
+        if (!(r->view ? UnmapViewOfFile(r->addr) : VirtualFree(r->addr, 0, MEM_RELEASE))) {
+            error = errno_from_win32(GetLastError());
+            break;  // keep the record for a retry
+        }
+        g_map_hint = i + 1;
+        *r = g_maps[--g_map_count];
+        map_release_slot();
+        if (lo == start && hi == end) break;
     }
     ReleaseSRWLockExclusive(&g_maps_lock);
+    if (error) { SET_ERRNO(error); return -1; }
     return 0;
 }
 
@@ -174,8 +274,11 @@ static SYSV int sh_mprotect(void *addr, size_t len, int prot) {
         }
     }
     if (!VirtualProtect(addr, len, prot_to_win(prot), &old)) {
-        // Decommitted range being re-enabled
-        if (VirtualAlloc(addr, len, MEM_COMMIT, prot_to_win(prot))) return 0;
+        // As with fixed mmap, keep recommit out of the final reservation check and release.
+        AcquireSRWLockExclusive(&g_maps_lock);
+        void *p = VirtualAlloc(addr, len, MEM_COMMIT, prot_to_win(prot));
+        ReleaseSRWLockExclusive(&g_maps_lock);
+        if (p) return 0;
         SET_ERRNO(L_EINVAL);
         return -1;
     }

@@ -9,34 +9,37 @@
 
 // ---- threads ----
 typedef void *(SYSV *thread_fn)(void *);
+enum { WORKER_JOINABLE, WORKER_JOINING, WORKER_DETACHED };
 typedef struct pthread_s {
     HANDLE h;
     DWORD tid;
     thread_fn fn;
     void *arg;
     void *ret;
-    volatile LONG detached;
+    volatile LONG state, refs;
     char name[16];
 } pthread_s;
 
-static DWORD g_self_tls = TLS_OUT_OF_INDEXES;
+static _Thread_local pthread_s *t_self;
+static _Thread_local pthread_s t_foreign;
 static _Thread_local int t_errno;
 int *shim_errno_ptr(void) { return &t_errno; }
 
-static void self_init(void) {
-    if (g_self_tls == TLS_OUT_OF_INDEXES) g_self_tls = TlsAlloc();
-}
 static pthread_s *self(void) {
-    self_init();
-    pthread_s *t = TlsGetValue(g_self_tls);
-    if (!t) {  // a thread we did not create (main thread, CRT threads)
-        t = calloc(1, sizeof *t);
-        t->tid = GetCurrentThreadId();
-        DuplicateHandle(GetCurrentProcess(), GetCurrentThread(), GetCurrentProcess(), &t->h, 0, FALSE, DUPLICATE_SAME_ACCESS);
-        t->detached = 1;
-        TlsSetValue(g_self_tls, t);
+    if (t_self) return t_self;
+    // Main and CRT threads are never joinable. Their identity needs no heap record or handle.
+    if (!t_foreign.tid) {
+        t_foreign.tid = GetCurrentThreadId();
+        t_foreign.state = WORKER_DETACHED;
     }
-    return t;
+    return &t_foreign;
+}
+
+static void thread_release(pthread_s *t) {
+    if (InterlockedDecrement(&t->refs) == 0) {
+        CloseHandle(t->h);
+        free(t);
+    }
 }
 
 // pthread keys: one Win32 TLS slot per key; destructors run when our threads exit.
@@ -58,14 +61,20 @@ static void run_key_destructors(void) {
     }
 }
 
+static void thread_finish(void *ret) {
+    pthread_s *t = t_self;
+    if (t) t->ret = ret;
+    run_key_destructors();
+    t_self = NULL;
+    if (t) thread_release(t);
+}
+
 static DWORD WINAPI thread_start(void *p) {
     pthread_s *t = p;
     ULONG guarantee = 64 * 1024;  // room for the crash handler if this thread overflows its stack
     SetThreadStackGuarantee(&guarantee);
-    self_init();
-    TlsSetValue(g_self_tls, t);
-    t->ret = t->fn(t->arg);
-    run_key_destructors();
+    t_self = t;
+    thread_finish(t->fn(t->arg));
     return 0;
 }
 
@@ -74,6 +83,7 @@ _Static_assert(sizeof(l_attr) == 56, "bionic pthread_attr_t is 56 bytes");
 
 static SYSV int sh_pthread_create(pthread_s **out, const l_attr *attr, thread_fn fn, void *arg) {
     pthread_s *t = calloc(1, sizeof *t);
+    if (!t) return L_EAGAIN;
     t->fn = fn; t->arg = arg;
     size_t stack = (attr && attr->stack_size) ? attr->stack_size : 1024 * 1024;
     // Linux stacks are mapped in full and can be touched anywhere; Windows only grows a stack one guard
@@ -81,37 +91,53 @@ static SYSV int sh_pthread_create(pthread_s **out, const l_attr *attr, thread_fn
     // stack is committed up front (commit charge only; pages are not touched). Windows GPU drivers also
     // run on these threads and need more than Android's small worker stacks.
     if (stack < 4 * 1024 * 1024) stack = 4 * 1024 * 1024;
-    t->detached = attr && (attr->flags & 1);
+    t->state = attr && (attr->flags & 1) ? WORKER_DETACHED : WORKER_JOINABLE;
+    // The worker may finish (or detach itself) before CreateThread returns.
+    // Hold one ref each for publication, execution and the right to join/detach.
+    t->refs = t->state == WORKER_JOINABLE ? 3 : 2;
     t->h = CreateThread(NULL, stack, thread_start, t, 0 /* dwStackSize = committed size */, &t->tid);
     if (!t->h) { free(t); return L_EAGAIN; }
     *out = t;
     LOGD("pthread_create -> tid %lu (stack %zu KB, fn %p)", t->tid, stack / 1024, (void *)fn);
+    thread_release(t);
     return 0;
 }
 static SYSV int sh_pthread_join(pthread_s *t, void **ret) {
-    WaitForSingleObject(t->h, INFINITE);
+    if (!t || t == t_self || InterlockedCompareExchange(&t->state, WORKER_JOINING, WORKER_JOINABLE) != WORKER_JOINABLE)
+        return L_EINVAL;
+    if (WaitForSingleObject(t->h, INFINITE) != WAIT_OBJECT_0) {
+        InterlockedExchange(&t->state, WORKER_JOINABLE);
+        return L_EINVAL;
+    }
     if (ret) *ret = t->ret;
-    CloseHandle(t->h);
-    free(t);
+    thread_release(t);
     return 0;
 }
-static SYSV int sh_pthread_detach(pthread_s *t) { t->detached = 1; return 0; }
+static SYSV int sh_pthread_detach(pthread_s *t) {
+    if (!t || InterlockedCompareExchange(&t->state, WORKER_DETACHED, WORKER_JOINABLE) != WORKER_JOINABLE)
+        return L_EINVAL;
+    thread_release(t);
+    return 0;
+}
 static SYSV pthread_s *sh_pthread_self(void) { return self(); }
 static SYSV int sh_pthread_equal(pthread_s *a, pthread_s *b) { return a == b; }
 static SYSV void sh_pthread_exit(void *ret) {
-    pthread_s *t = self();
-    t->ret = ret;
-    run_key_destructors();
+    thread_finish(ret);
     ExitThread(0);
 }
-static SYSV int sh_pthread_gettid_np(pthread_s *t) { return (int)t->tid; }
+// A new worker can run before CreateThread writes the creator's output ID.
+static DWORD worker_tid(pthread_s *t) {
+    return t == t_self ? GetCurrentThreadId() : t->tid;
+}
+static SYSV int sh_pthread_gettid_np(pthread_s *t) { return (int)worker_tid(t); }
 static SYSV int sh_pthread_setname_np(pthread_s *t, const char *name) {
+    // A detached worker can finish during conversion or the Windows calls.
+    DWORD tid = worker_tid(t);
     wchar_t w[64];
     utf8_to_w(name, w, 64);
-    HANDLE h = OpenThread(THREAD_SET_LIMITED_INFORMATION, FALSE, t->tid);
+    HANDLE h = OpenThread(THREAD_SET_LIMITED_INFORMATION, FALSE, tid);
     if (h) { SetThreadDescription(h, w); CloseHandle(h); }
-    snprintf(t->name, sizeof t->name, "%s", name);
-    LOGD("thread %lu named \"%s\"", t->tid, name);
+    LOGD("thread %lu named \"%s\"", tid, name);
     return 0;
 }
 static SYSV int sh_pthread_kill(pthread_s *t, int sig) { return sig == 0 ? 0 : L_ENOSYS; }
