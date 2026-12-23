@@ -188,6 +188,30 @@ def bag_property(grids):
     return {"grids": grids, "sortMode": 3, "usedCapacity": len(grids)}
 
 
+_MISSING = object()
+
+
+class _ClaimUpdates:
+    """Collect new weapons and UI changes until a chest or ground reward has been saved."""
+    __slots__ = ("player", "avatar", "avatar_id", "weapons", "changes")
+
+    def __init__(self, player):
+        self.player = player
+        self.avatar = player.avatar
+        self.avatar_id = player.avatar_id
+        self.weapons = {}
+        self.changes = []
+
+    def __getattr__(self, name):
+        return getattr(self.player, name)
+
+    def set_attr(self, *args):
+        self.changes.append((self.player.set_attr, args))
+
+    def set_props(self, *args):
+        self.changes.append((self.player.set_props, args))
+
+
 class Rewards:
     """The belongings of a session's player."""
     def __init__(self, session):
@@ -195,6 +219,12 @@ class Rewards:
         self.bags = {}  # what the client knows to be in them: {name: {item or uid: how many}}
         self.moved = collections.defaultdict(list)  # what came or went since we last said so: {bag: [item or uid]}
         self.ground = {}  # what lies there: uid -> item
+        self._undo = None
+
+    def _remember(self, mapping, key):
+        # A claim needs only the entries it changes, even in a large inventory.
+        if self._undo is not None:
+            self._undo.append((mapping, key, mapping.get(key, _MISSING)))
 
     def counts(self, kind):
         """How often the player has had the rewards with a limit: {controlId: (times, the day of the last one)}."""
@@ -205,6 +235,7 @@ class Rewards:
         so we may change its entries, but not replace it."""
         counts = self.counts("dailyCounts")
         for control in [control for control, (_, day) in counts.items() if day != today()]:
+            self._remember(counts, control)
             del counts[control]
             if tell:
                 self.session.set_attr(self.session.avatar_id, ["Reward_dailyCounts", int(control)], None)
@@ -244,10 +275,15 @@ class Rewards:
         """The player has opened a chest or touched a butterfly (OfflineTreasureBoxData)."""
         reward = entry("DestBoxRewardData", box.get("entityRewardIndex")).get("rewardID")
         if reward:
-            self.give(reward)
+            self._claim(reward)
 
     def give(self, *rewards, **more):
         """Roll these rewards, keep what they hold and show it. more: {reward: what it holds as well}."""
+        got = self._collect(rewards, more)
+        gate.DB.save()
+        self._announce(got)
+
+    def _collect(self, rewards, more):
         session, avatar, got = self.session, self.session.avatar, {}
         found = collections.defaultdict(collections.Counter, more)
         for reward in filter(self.allowed, rewards):
@@ -271,7 +307,10 @@ class Rewards:
                     shown[BAG_OTHER][item] += self.add(cls, bag, item, number, most)
                 else:
                     session.log(f"reward {reward}: {number} x item {item} ({cls}) left out")
-        gate.DB.save()
+        return got
+
+    def _announce(self, got):
+        session, avatar = self.session, self.session.avatar
         session.set_props(session.avatar_id, {"Backpack_latestItems": avatar.get("latestItems", [])})
         self.tell()
         got = {reward: {kind: dict(+things) if kind == BAG_OTHER else things for kind, things in shown.items()}
@@ -284,10 +323,12 @@ class Rewards:
         control, most, refresh = limit(reward) or (None, 0, None)
         if kind := COUNTS.get(refresh):
             self.new_day()
-            times = self.counts(kind).get(str(control), (0,))[0] + 1
+            counts = self.counts(kind)
+            times = counts.get(str(control), (0,))[0] + 1
             if times > most:
                 return False
-            self.counts(kind)[str(control)] = [times, today()]
+            self._remember(counts, str(control))
+            counts[str(control)] = [times, today()]
             self.session.set_attr(self.session.avatar_id, ["Reward_" + kind, control], times)
         return True
 
@@ -296,6 +337,7 @@ class Rewards:
         owned = self.session.avatar.setdefault("items", {})
         had = owned.get(str(item), 0)
         if had < most:
+            self._remember(owned, str(item))
             owned[str(item)] = min(had + number, most)
             if cls in WALLET:
                 self.session.set_attr(self.session.avatar_id, ["Currency_currencyData", item], owned[str(item)])
@@ -314,7 +356,9 @@ class Rewards:
         if perks:
             record["perkList"] = perks
         record["uid"] = uid = gate.object_id().hex()
-        self.session.avatar.setdefault(saved, {})[uid] = record
+        records = self.session.avatar.setdefault(saved, {})
+        self._remember(records, uid)
+        records[uid] = record
         if bag == WEAPON:
             self.session.weapons[uid] = record
         self.session.set_attr(self.session.avatar_id, ["Backpack_" + name, uid], record)
@@ -325,6 +369,7 @@ class Rewards:
     def put(self, bag, name, thing, number):
         """So many of it are in that bag now; None: it is gone."""
         grids = self.bags[name]
+        self._remember(grids, thing)
         if number is None:
             grids.pop(thing, None)
         else:
@@ -404,11 +449,57 @@ class Rewards:
         return item
 
     def pick_up(self, uid):
-        item = self.remove(uid)
-        if item == HEAVY_AMMO:
-            self.session.more_ammo(3)
-        elif item:
-            self.give(entry("ItemData", item).get("itemArgs", {}).get("reward"))
+        item = self.ground.get(uid, _MISSING)
+        if item is _MISSING:
+            return
+        if not item or item == HEAVY_AMMO:
+            self.remove(uid)
+            if item == HEAVY_AMMO:
+                self.session.more_ammo(3)
+            return
+
+        reward = entry("ItemData", item).get("itemArgs", {}).get("reward")
+        self._claim(reward, uid)
+
+    def _claim(self, reward, uid=_MISSING):
+        updates = _ClaimUpdates(self.session)
+        draft = Rewards(updates)
+        draft.bags = self.bags
+        draft._undo = []
+
+        # save() serializes the live avatar. Keep the small top-level maps and
+        # their identities. The draft tracks individual counts and bag entries.
+        avatar = self.session.avatar
+        maps = [avatar] + [avatar[key] for key in ("rewardCounts", "pub_info") if key in avatar]
+        undo = [(mapping, mapping.copy()) for mapping in maps]
+        try:
+            got = draft._collect((reward,), {})
+            # An exhausted limit can still expire old daily counters.
+            if got or updates.changes:
+                gate.DB.save()
+        except Exception:
+            for mapping, key, previous in reversed(draft._undo):
+                if previous is _MISSING:
+                    mapping.pop(key, None)
+                else:
+                    mapping[key] = previous
+            for mapping, previous in undo:
+                mapping.clear()
+                mapping.update(previous)
+            raise
+
+        # A failed cache update or notification cannot undo an on-disk grant.
+        try:
+            if updates.weapons:
+                self.session.weapons.update(updates.weapons)
+            for bag, things in draft.moved.items():
+                self.moved[bag].extend(things)
+        finally:
+            if uid is not _MISSING:
+                self.remove(uid)
+        for send, args in updates.changes:
+            send(*args)
+        self._announce(got)
 
     def put_on(self, uid, role):
         """The player takes another weapon into one of the two slots."""
