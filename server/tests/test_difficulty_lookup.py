@@ -132,10 +132,11 @@ class DifficultyLookupTests(unittest.TestCase):
     def test_leave_clears_map_enemies_and_preserves_unrelated_entities(self):
         session = SimpleNamespace(
             combat=SimpleNamespace(scene="normal", level=1, bullets={b"b1": 1}, enemies=[b"e1"]),
-            monsters={b"e1": 50.0, b"other": 99.0},
-            places={b"e1": [1, 2, 3], b"other": [4, 5, 6]},
-            guids={b"e1": 11, b"other": 22},
-            in_space={b"e1": True, b"other": True},
+            monsters={b"e1": 50.0, b"direct": 75.0},
+            full={b"e1": 100.0, b"direct": 75.0, b"other": 99.0},
+            places={b"e1": [1, 2, 3], b"direct": [2, 3, 4], b"other": [4, 5, 6]},
+            guids={b"e1": 11, b"direct": 12, b"other": 22},
+            in_space={b"e1": True, b"direct": True, b"other": True},
         )
         mgr = enemies.Enemies(session)
         group = enemies.Group(["m_alpha"], [1, 2, 3], 0.0)
@@ -145,7 +146,8 @@ class DifficultyLookupTests(unittest.TestCase):
         self.assertEqual(mgr.groups, [])
         self.assertEqual(session.combat.bullets, {})
         self.assertEqual(session.combat.enemies, [])
-        self.assertEqual(session.monsters, {b"other": 99.0})
+        self.assertEqual(session.monsters, {})
+        self.assertEqual(session.full, {b"other": 99.0})
         self.assertEqual(session.places, {b"other": [4, 5, 6]})
         self.assertEqual(session.guids, {b"other": 22})
         self.assertEqual(session.in_space, {b"other": True})

@@ -124,12 +124,20 @@ class Enemies:
         session = self.session
         session.combat.bullets.clear()
         session.combat.enemies.clear()
+        departed = set(session.monsters)
         for group in self.groups:
             for enemy in group.members:
-                session.monsters.pop(enemy.eid, None)
-                session.places.pop(enemy.eid, None)
-                session.guids.pop(enemy.eid, None)
-                session.in_space.pop(enemy.eid, None)
+                departed.add(enemy.eid)
+        full = getattr(session, "full", None)
+        in_space = getattr(session, "in_space", None)
+        for eid in departed:
+            session.monsters.pop(eid, None)
+            if full is not None:
+                full.pop(eid, None)
+            session.places.pop(eid, None)
+            session.guids.pop(eid, None)
+            if in_space is not None:
+                in_space.pop(eid, None)
         self.groups = []
 
     def arrive(self):
@@ -194,6 +202,9 @@ class Enemies:
 
     def ready(self, eid):
         """The client has the states of an enemy: from now on it can walk."""
+        # The first state request can arrive after this enemy has died.
+        if self.session.monsters.get(eid, 0) <= 0:
+            return
         if enemy := self.find(eid):
             enemy.wait = time.monotonic() + random.uniform(2, 8)
             if enemy.post:

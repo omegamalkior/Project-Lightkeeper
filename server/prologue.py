@@ -542,6 +542,9 @@ class Prologue:
         return eid
 
     def monster_state(self, eid, who):
+        # Dead monsters stay registered until their delayed removal.
+        if self.monsters.get(who, 0) <= 0:
+            return
         self.entity_call("State.SyncStateData", eid.decode(), dict(
             activeStateKeys=["LowerIdle", "Alive"], activeStateParams={}, suspendStateKeys=[], suspendStateParams={},
             subActiveStateKeys=[], subActiveStateParams={}, subSuspendStateKeys=[], subSuspendStateParams={}), eid=who)
