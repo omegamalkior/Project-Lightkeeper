@@ -142,16 +142,13 @@ def save_mission(profile, role, mission, record, *, imported_claim=None):
 
 
 def _selected(avatar, play, starting):
-    initial = play.get("character", starting)
     if "role" in avatar:
         name = avatar["role"]
         if (not isinstance(name, str) or not name.startswith("h") or not name[1:].isascii()
                 or not name[1:].isdecimal() or name[1] == "0"):
             raise ValueError("Invalid saved character.")
-        if "character" in play and name != f"h{initial}":
-            raise ValueError("Conflicting saved characters.")
-        initial = int(name[1:])
-    return initial
+        return int(name[1:])
+    return play.get("character", starting)
 
 
 def _roster(public, name):
@@ -174,18 +171,25 @@ def _roster(public, name):
 
 
 def character_view(snapshot, mission, starting, *, public_fields, saved_fields,
-                   loadout, primary_weapon, overrides=None):
+                   loadout, primary_weapon, overrides=None, known_characters=None):
     """Build one ordinary character view from one detached Profile.read result.
 
     Both field builders receive (snapshot, character). Pass the existing
     loadout(role, character) builder or None for older rows without cards.
-    The separate inventory lookup uses only this revision's equipment.
+    Pass the roster's known role keys to check trial choices and play fallbacks.
+    The separate inventory lookup uses only this revision's equipment. Its
+    copy IDs are independent of the weapon UIDs in the displayed roster.
     """
     avatar = snapshot.system("avatar")
     role = avatar["roleid"]
     record = snapshot.system("missions").get(mission.key, {})
     initial = _selected(avatar, snapshot.system("play"), starting)
     selected = login_character(mission, record, initial)
+    if known_characters is not None and f"h{selected}" not in known_characters:
+        # An unavailable trial choice must leave the native character alone.
+        selected = initial if "role" in avatar else starting
+        if f"h{selected}" not in known_characters:
+            raise ValueError("Missing native character.")
     if type(selected) is not int or selected <= 0:
         raise ValueError("Invalid selected character.")
 
@@ -236,21 +240,21 @@ def character_view(snapshot, mission, starting, *, public_fields, saved_fields,
     if shown in result and (type(result[shown]) is not int or result[shown] < 0
                             or result[shown] != avatar.get("showedSeasonID", 0)):
         raise ValueError("Mismatched character season marker.")
-    inventory = SimpleNamespace(data={"equipment_v1": {role: snapshot.system("equipment")}})
+    if primary_weapon is None:
+        return result, None
+    equipment = snapshot.system("equipment")
+    inventory = SimpleNamespace(data={"equipment_v1": {role: equipment}})
     primary = primary_weapon(inventory, role, selected)
-    if cards and primary is not None:
-        if not isinstance(primary, tuple) or len(primary) != 2:
-            raise ValueError("Invalid primary weapon.")
-        copy_id, definition = primary
-        if not isinstance(copy_id, str) or type(definition) is not int or definition < 1:
-            raise ValueError("Invalid primary weapon.")
-        record = result["Backpack_weaponData"].get(copy_id)
-        # An inventory-only swap can leave the current character's slot behind.
-        # Neither an unrelated copy nor another character's slot is a fallback.
-        active = result["Role_roleData"][f"h{selected}"]["equips"]
-        if (not isinstance(record, dict) or type(record.get("weaponID")) is not int
-                or record["weaponID"] != definition or copy_id not in active.values()):
-            raise ValueError("Conflicting saved and displayed weapon.")
+    if cards:
+        copy_id = equipment.get("primary", {}).get(str(selected))
+        if copy_id is None and primary is None:
+            return result, None
+        definition = equipment.get("weapons", {}).get(copy_id)
+        if (not isinstance(copy_id, str) or not copy_id.strip()
+                or type(definition) is not int or definition < 1
+                or not isinstance(primary, tuple) or primary != (copy_id, definition)
+                or type(primary[1]) is not int):
+            raise ValueError("Mismatched saved primary weapon.")
     return result, primary
 
 

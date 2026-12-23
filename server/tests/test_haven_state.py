@@ -109,9 +109,13 @@ class HavenChecks(unittest.TestCase):
         self.assertEqual(changed["avatars"]["22"], {})
         self.assertIs(state.settle(changed, self.trial, credit, 999, roleid=11), changed)
 
-    def current_view(self, *, play=None, role="h17", bad=None, primary=None):
-        avatar = dict(roleid="11", prefabID="base", role=role)
-        snapshot = dict(avatar=avatar, play=play or {}, equipment={}, missions={})
+    def current_view(self, *, play=None, role="h17", bad=None, primary=("mine", 33),
+                     slot="mine", definition=33, reader=True):
+        avatar = dict(roleid="11", prefabID="base")
+        if role is not None:
+            avatar["role"] = role
+        equipment = dict(primary={"17": slot}, weapons={slot: definition})
+        snapshot = dict(avatar=avatar, play=play or {}, equipment=equipment, missions={})
 
         def saved(snap, chosen):
             return dict(uid=11, charid="base", bodyType=0, Role_roleID=f"h{chosen}",
@@ -131,7 +135,8 @@ class HavenChecks(unittest.TestCase):
         return state.character_view(Obj(system=snapshot.__getitem__), self.trial, 10,
                                     public_fields=public, saved_fields=saved,
                                     loadout=Mock(side_effect=AssertionError("replaced roster")),
-                                    primary_weapon=lambda db, owner, chosen: primary)
+                                    primary_weapon=(lambda db, owner, chosen: primary) if reader else None,
+                                    known_characters={"h10", "h17"})
 
     def test_current_selection_keeps_other_characters_and_weapon_upgrades(self):
         row, weapon = self.current_view(primary=("mine", 33))
@@ -143,7 +148,7 @@ class HavenChecks(unittest.TestCase):
         self.assertEqual(weapon, ("mine", 33))
 
     def test_inconsistent_saved_slots_or_owners_are_rejected(self):
-        for args in (dict(role="x17"), dict(role="h017"), dict(play={"character": 10}),
+        for args in (dict(role="x17"), dict(role="h017"), dict(primary=None),
                      dict(primary=("mine", 34)), dict(primary=("spare", 55)),
                      dict(primary=("missing", 33)), dict(primary=("mine", True)),
                      dict(bad=lambda view: view["Backpack_weaponData"].pop("mine")),
@@ -151,6 +156,23 @@ class HavenChecks(unittest.TestCase):
                      dict(bad=lambda view: view.update(Equip_weaponUid={"kinetic": "spare"}))):
             with self.subTest(fields=list(args)), self.assertRaises(ValueError):
                 self.current_view(**args)
+
+    def test_inventory_copies_are_not_display_weapon_ids(self):
+        for slot in ("earned", "mine"):
+            with self.subTest(slot=slot):
+                row, weapon = self.current_view(slot=slot, definition=77, primary=(slot, 77))
+                self.assertEqual(weapon, (slot, 77))
+                self.assertEqual(row["Equip_weaponUid"]["kinetic"], "mine")
+                self.assertEqual(row["Backpack_weaponData"]["mine"]["weaponID"], 33)
+        self.assertIsNone(self.current_view(reader=False)[1])
+
+    def test_saved_play_choice_only_fills_a_missing_native_role(self):
+        row, weapon = self.current_view(play={"character": 10})
+        self.assertEqual((row["Role_roleID"], weapon), ("h17", ("mine", 33)))
+        row, weapon = self.current_view(role=None, play={"character": 17})
+        self.assertEqual((row["Role_roleID"], weapon), ("h17", ("mine", 33)))
+        row, weapon = self.current_view(role=None, play={"character": 49}, primary=None)
+        self.assertEqual((row["Role_roleID"], weapon), ("h10", None))
 
     def test_credit_starts_from_the_existing_balance_and_publishes_both_views(self):
         def award(data, role, event, amount):
