@@ -7,8 +7,9 @@ command has no client selector, date override or user-provided trust switch.
 """
 from dataclasses import dataclass
 from collections import Counter
-from pathlib import PurePosixPath
 import re
+
+_SHA256_RE = re.compile(r'[0-9a-f]{64}')
 
 
 class Incomplete(ValueError):
@@ -22,16 +23,18 @@ def require(ok, detail):
 
 def file_id(size, digest):
     require(type(size) is int and size > 0, 'missing or empty file')
-    require(isinstance(digest, str) and re.fullmatch('[0-9a-f]{64}', digest), 'missing SHA-256')
+    require(isinstance(digest, str) and _SHA256_RE.fullmatch(digest), 'missing SHA-256')
     return size, digest
 
 
 def validate_packages(rows):
     """Inspect the whole saved distribution. Device/region eligibility is separate."""
-    require(rows and 'base.apk' in rows, 'no base package')
-    base = rows['base.apk']['manifest']
-    code, name = base['versionCode'], base['versionName']
-    require(type(code) is int and code > 0 and name, 'incomplete Android identity')
+    require(isinstance(rows, dict) and 'base.apk' in rows, 'no base package')
+    base_row = rows['base.apk']
+    require(isinstance(base_row, dict) and isinstance(base_row.get('manifest'), dict), 'incomplete base manifest')
+    base = base_row['manifest']
+    code, name = base.get('versionCode'), base.get('versionName')
+    require(type(code) is int and code > 0 and isinstance(name, str) and name, 'incomplete Android identity')
     require(base.get('package') == 'com.netease.g108na', 'wrong Android package')
     require(base.get('stamp_source') == 'Google Play' and
             base.get('stamp_type') == 'STAMP_TYPE_DISTRIBUTION_APK',
@@ -40,24 +43,31 @@ def validate_packages(rows):
     layout = {}
     x86 = 0
     for filename, row in rows.items():
+        require(isinstance(row, dict) and isinstance(row.get('manifest'), dict), 'incomplete package entry')
         info = row['manifest']
-        require(row['receipt_match'] is True, 'local checksum mismatch')
-        require(info['duplicates'] == 0, 'duplicate ZIP member names')
-        require(info['package'] == base['package'] and info['versionCode'] == code
-                and info.get('versionName', name) == name, 'crossed package build')
+        require(row.get('receipt_match') is True, 'local checksum mismatch')
+        require(type(info.get('duplicates')) is int and info['duplicates'] == 0, 'duplicate ZIP member names')
+        require(info.get('package') == base['package'] and type(info.get('versionCode')) is int
+                and info['versionCode'] == code and info.get('versionName', name) == name, 'crossed package build')
         split = info.get('split', '')
-        require(bool(split) == (filename != 'base.apk') and split not in splits, 'duplicate or missing split')
+        require(isinstance(split, str) and bool(split) == (filename != 'base.apk') and split not in splits, 'duplicate or missing split')
         splits.add(split)
-        dependencies.update(info.get('requires', ()))
-        if info['engine_x86_64']:
-            require('x86_64' in info['abis'], 'incorrect architecture')
+        reqs = info.get('requires', ())
+        require(isinstance(reqs, (list, tuple, set, frozenset)), 'invalid split requires')
+        dependencies.update(reqs)
+        abis = info.get('abis', ())
+        require(isinstance(abis, (list, tuple, set, frozenset)), 'invalid abi list')
+        engine_x86 = info.get('engine_x86_64')
+        require(isinstance(engine_x86, bool), 'invalid engine flag')
+        if engine_x86:
+            require('x86_64' in abis, 'incorrect architecture')
             x86 += 1
         categories = ()
-        if not info['abis'] or 'x86_64' in info['abis']:
+        if not abis or 'x86_64' in abis:
             categories = tuple(filter(None, info.get('splitTypes','').split(',')))
             declared.update(categories)
-        layout[filename] = (split, categories, tuple(info.get('requires', ())), info['engine_x86_64'])
-        identities[filename] = file_id(row['bytes'], row['sha256'])
+        layout[filename] = (split, categories, tuple(reqs), engine_x86)
+        identities[filename] = file_id(row.get('bytes'), row.get('sha256'))
     require(x86 == 1, 'missing or ambiguous x86-64 engine')
     require(dependencies <= splits, 'unmet split dependency')
     required = set(filter(None, base.get('requiredSplitTypes','').split(',')))
@@ -104,8 +114,7 @@ REQUIRED = {'application','split','package_record','hotfix','catalog','patch_lis
 def normalized(name):
     require(isinstance(name, str) and name and ':' not in name, 'invalid inventory path')
     name = name.replace('\\', '/')
-    p = PurePosixPath(name)
-    require(not p.is_absolute() and all(i not in ('', '.', '..') and i == i.rstrip(' .')
+    require(not name.startswith('/') and all(i not in ('', '.', '..') and i == i.rstrip(' .')
             for i in name.split('/')), 'ambiguous inventory path')
     return name.casefold()
 
@@ -187,14 +196,19 @@ def _compare_checked(expected, release, installed, overlay, candidate):
 
 def verify_peer(verified, count, byte_count, code):
     """Validate both the expected identities and each independent difference counter."""
-    diff = verified['differences']
+    require(isinstance(verified, dict), 'invalid peer receipt')
+    diff = verified.get('differences')
     expected_keys = {'missing','unexpected','no_size','no_hash','size_mismatch','hash_mismatch'}
     require(isinstance(diff,dict) and set(diff) == expected_keys and
             all(type(n) is int and n == 0 for n in diff.values()),
             'incomplete or nonzero File preserving difference counters')
-    require(all(verified[k] == count for k in ('verified','packages','prior_sizes','ledger_entries'))
+    require(all(type(verified.get(k)) is int and verified[k] == count
+                for k in ('verified','packages','prior_sizes','ledger_entries'))
+            and type(verified.get('total_bytes')) is int
+            and type(verified.get('expected_bytes')) is int
             and verified['total_bytes'] == byte_count == verified['expected_bytes']
-            and verified['version_code'] == code and verified['x86_64'] is True,
+            and type(verified.get('version_code')) is int and verified['version_code'] == code
+            and verified.get('x86_64') is True,
             'independent package comparison failed')
 
 
@@ -204,6 +218,7 @@ def assess(review, packages, release, installed, overlay):
     The caller supplies a separately reviewed record and complete File preserving
     observations. Neither metadata nor a date by itself grants authority.
     """
+    require(isinstance(review, dict), 'invalid publisher review record')
     expected_fields = {
         'eligible_region':'region', 'newest_supported_build':'code',
         'matching_current_engine':'engine','matching_current_generation':'generation',
@@ -219,7 +234,11 @@ def assess(review, packages, release, installed, overlay):
         return {'decision':'HOLD','first_dependency':'missing authoritative current release and eligible hotfix inventory',
                 'missing_publisher_fields':unavailable}
     for key, attr in expected_fields.items():
-        require(review[key] == getattr(release,attr), 'inconsistent publisher evidence for '+attr)
+        val = review[key]
+        if attr == 'code':
+            require(type(val) is int and val == getattr(release, attr), 'inconsistent publisher evidence for ' + attr)
+        else:
+            require(val == getattr(release, attr), 'inconsistent publisher evidence for ' + attr)
     require(isinstance(platform, dict) and
             all(platform.get(k) == getattr(release, k)
                 for k in ('platform', 'abi', 'package', 'distribution', 'selection')),

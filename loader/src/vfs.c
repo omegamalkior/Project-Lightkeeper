@@ -29,6 +29,12 @@ int w_to_utf8(const wchar_t *s, char *out, int n) {
     return r > 0 ? r - 1 : 0;
 }
 
+static void normalize_win_sep(wchar_t *p) {
+    for (wchar_t *q = p; *q; q++) if (*q == L'/') *q = L'\\';
+    size_t len = wcslen(p);
+    while (len > 3 && p[len - 1] == L'\\') p[--len] = 0;
+}
+
 static void add_map(const char *prefix, const char *target_utf8, const char *lower_utf8) {
     if (g_nmap >= MAX_MAPS) return;
     vfs_map *m = &g_map[g_nmap];
@@ -36,9 +42,11 @@ static void add_map(const char *prefix, const char *target_utf8, const char *low
     m->plen = strlen(m->prefix);
     while (m->plen > 1 && m->prefix[m->plen - 1] == '/') m->prefix[--m->plen] = 0;
     utf8_to_w(target_utf8, m->target, 1024);
+    normalize_win_sep(m->target);
     m->lower[0] = 0;
     if (lower_utf8 && *lower_utf8) {
         utf8_to_w(lower_utf8, m->lower, 1024);
+        normalize_win_sep(m->lower);
         if (GetFileAttributesW(m->lower) == INVALID_FILE_ATTRIBUTES) {
             LOGW("vfs: lower layer %s does not exist, ignored", lower_utf8);
             m->lower[0] = 0;
@@ -158,16 +166,16 @@ static bool storage_alias(const char *norm, char *other, size_t n) {
     for (size_t i = 0; i < sizeof pairs / sizeof *pairs; i++) {
         const char *from = pairs[i].a, *to = pairs[i].b;
         size_t len = strlen(from);
-        if (strncmp(norm, from, len) || norm[len] != '/') {
+        if (strncmp(norm, from, len) || (norm[len] != '/' && norm[len] != 0)) {
             from = pairs[i].b; to = pairs[i].a; len = strlen(from);
-            if (strncmp(norm, from, len) || norm[len] != '/') continue;
+            if (strncmp(norm, from, len) || (norm[len] != '/' && norm[len] != 0)) continue;
         }
         const vfs_map *a = map_for(norm);
         if (!a || !a->lower[0]) return false;
         int written = snprintf(other, n, "%s%s", to, norm + len);
         if (written < 0 || (size_t)written >= n) return false;
         const vfs_map *b = map_for(other);
-        return b && !wcscmp(a->target, b->target) && !wcscmp(a->lower, b->lower) &&
+        return b && !_wcsicmp(a->target, b->target) && !_wcsicmp(a->lower, b->lower) &&
                !strcmp(norm + a->plen, other + b->plen);
     }
     return false;
@@ -180,16 +188,23 @@ static int g_nwo, g_capwo;
 static SRWLOCK g_wo_lock = SRWLOCK_INIT;
 static bool g_wo_loaded;
 
-static void wo_append_locked(const char *entry) {
+static bool wo_append_locked(const char *entry) {
     if (g_nwo == g_capwo) {
         int next = g_capwo ? g_capwo * 2 : 64;
-        g_wo = realloc(g_wo, (size_t)next * sizeof *g_wo);
-        g_wo_len = realloc(g_wo_len, (size_t)next * sizeof *g_wo_len);
+        char **nw = realloc(g_wo, (size_t)next * sizeof *g_wo);
+        if (!nw) return false;
+        g_wo = nw;
+        size_t *nl = realloc(g_wo_len, (size_t)next * sizeof *g_wo_len);
+        if (!nl) return false;
+        g_wo_len = nl;
         g_capwo = next;
     }
-    g_wo[g_nwo] = _strdup(entry);
-    g_wo_len[g_nwo] = strlen(entry);
+    char *copy = _strdup(entry);
+    if (!copy) return false;
+    g_wo[g_nwo] = copy;
+    g_wo_len[g_nwo] = strlen(copy);
     g_nwo++;
+    return true;
 }
 static void wo_load(void) {
     if (g_wo_loaded) return;
@@ -279,6 +294,15 @@ static void wo_set(const char *norm, bool on) {
 static void wo_recreate_dir(const char *norm, const wchar_t *lower) {
     AcquireSRWLockExclusive(&g_wo_lock);
     wo_load();
+    char other[2048];
+    bool alias = g_nwo && storage_alias(norm, other, sizeof other);
+    bool direct = false;
+    for (int i = 0; i < g_nwo && !direct; i++)
+        direct = !strcmp(g_wo[i], norm) || (alias && !strcmp(g_wo[i], other));
+    if (!direct) {
+        ReleaseSRWLockExclusive(&g_wo_lock);
+        return;
+    }
     bool changed = false;
     wchar_t pat[2100];
     _snwprintf(pat, 2100, L"%ls\\*", lower);

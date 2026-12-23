@@ -220,5 +220,31 @@ class ReceiptChecks(unittest.TestCase):
                 self.verify()
             self.proof[k]=value
 
+    def test_rejects_bool_as_int_and_malformed_containers(self):
+        from current_preflight import assess, verify_peer
+        for bad_rows in (None, [], ['base.apk'], {'base.apk': {}}, {'base.apk': {'manifest': []}}):
+            with self.subTest(bad_rows=bad_rows), self.assertRaises(Incomplete):
+                validate_packages(bad_rows)
+        rows = group()
+        rows['cpu.apk']['manifest']['duplicates'] = False
+        with self.assertRaisesRegex(Incomplete, 'duplicate ZIP'):
+            validate_packages(rows)
+        rows = group()
+        for r in rows.values():
+            r['manifest']['versionCode'] = 1
+        rows['cpu.apk']['manifest']['versionCode'] = True
+        with self.assertRaisesRegex(Incomplete, 'crossed package'):
+            validate_packages(rows)
+        one = dict(verified=True, packages=1, ledger_entries=1, prior_sizes=1,
+                   total_bytes=10, expected_bytes=10, version_code=1, x86_64=True,
+                   differences=dict(missing=0, unexpected=0, no_size=0, no_hash=0, size_mismatch=0, hash_mismatch=0))
+        with self.assertRaises(Incomplete):
+            verify_peer(one, 1, 10, 1)
+        for bad_peer in (None, [], {}):
+            with self.subTest(bad_peer=bad_peer), self.assertRaises(Incomplete):
+                verify_peer(bad_peer, 1, 10, 1)
+        with self.assertRaises(Incomplete):
+            assess(None, {}, None, None, ())
+
 if __name__=='__main__':
     unittest.main()

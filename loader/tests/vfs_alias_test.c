@@ -17,7 +17,9 @@ elf_lib *elf_get(int i) { return NULL; }
 static void reset_vfs_state(void) {
     for (int i = 0; i < g_nwo; i++) free(g_wo[i]);
     free(g_wo);
+    free(g_wo_len);
     g_wo = NULL;
+    g_wo_len = NULL;
     g_nwo = 0;
     g_capwo = 0;
     g_wo_loaded = false;
@@ -182,6 +184,114 @@ static int run_override_isolation_check(const char *root) {
     return 0;
 }
 
+static volatile LONG g_race_stop;
+static volatile LONG g_race_leaks;
+
+static DWORD WINAPI race_reader_thread(LPVOID arg) {
+    (void)arg;
+    char path[256];
+    wchar_t out[2048];
+    while (!InterlockedCompareExchange(&g_race_stop, 0, 0)) {
+        for (int i = 0; i < 64; i++) {
+            snprintf(path, sizeof path, "/storage/emulated/0/Android/data/com.netease.g108na/files/LocalData/BulkDir/c%02d.idx", i);
+            if (!vfs_is_whiteout(path)) InterlockedIncrement(&g_race_leaks);
+            if (vfs_translate(path, out, 2048) && wcsstr(out, L"\\dump_race\\")) InterlockedIncrement(&g_race_leaks);
+        }
+    }
+    return 0;
+}
+
+static int run_concurrency_and_ancestor_checks(const char *root) {
+    char dump[1024], data[1024], p[1200];
+    snprintf(dump, sizeof dump, "%s\\dump_race", root);
+    snprintf(data, sizeof data, "%s\\data_race", root);
+    for (int i = 0; i < 64; i++) {
+        snprintf(p, sizeof p, "%s\\data\\com.netease.g108na\\files\\LocalData\\BulkDir\\c%02d.idx", dump, i);
+        write_file_a(p, "x");
+    }
+    snprintf(p, sizeof p, "%s\\data\\com.netease.g108na\\files\\LocalData\\Anc\\Sub\\deep.idx", dump);
+    write_file_a(p, "d");
+
+    reset_vfs_state();
+    snprintf(g_opt.data_root, sizeof g_opt.data_root, "%s", data);
+    snprintf(g_opt.dump_root, sizeof g_opt.dump_root, "%s", dump);
+    vfs_init();
+
+    // Ancestor whiteout must not be polluted by recreating a nested child directory path.
+    const char *anc = "/sdcard/Android/data/com.netease.g108na/files/LocalData/Anc";
+    const char *sub = "/sdcard/Android/data/com.netease.g108na/files/LocalData/Anc/Sub";
+    wchar_t out[2048];
+    vfs_whiteout(anc);
+    int nwo_before = g_nwo;
+    CHECK(vfs_translate_write(sub, out, 2048, false));
+    CHECK(g_nwo == nwo_before);
+    CHECK(vfs_is_whiteout(anc) && vfs_is_whiteout(sub));
+
+    // Concurrent readers on alternate alias must see 0 leaks during directory recreation.
+    const char *bulk = "/sdcard/Android/data/com.netease.g108na/files/LocalData/BulkDir";
+    vfs_whiteout(bulk);
+    InterlockedExchange(&g_race_stop, 0);
+    InterlockedExchange(&g_race_leaks, 0);
+    HANDLE t1 = CreateThread(NULL, 0, race_reader_thread, NULL, 0, NULL);
+    HANDLE t2 = CreateThread(NULL, 0, race_reader_thread, NULL, 0, NULL);
+    CHECK(t1 && t2);
+    Sleep(5);
+    CHECK(vfs_translate_write(bulk, out, 2048, false));
+    Sleep(5);
+    InterlockedExchange(&g_race_stop, 1);
+    CHECK(WaitForSingleObject(t1, 10000) == WAIT_OBJECT_0);
+    CHECK(WaitForSingleObject(t2, 10000) == WAIT_OBJECT_0);
+    CloseHandle(t1);
+    CloseHandle(t2);
+    CHECK(InterlockedCompareExchange(&g_race_leaks, 0, 0) == 0);
+    CHECK(!vfs_is_whiteout(bulk));
+    CHECK(vfs_is_whiteout("/storage/emulated/0/Android/data/com.netease.g108na/files/LocalData/BulkDir/c63.idx"));
+
+    // Verify no leftover temp file from atomic wo_save_locked.
+    wchar_t pat[1264];
+    char pat8[1264];
+    snprintf(pat8, sizeof pat8, "%s\\whiteouts.txt.tmp*", data);
+    utf8_to_w(pat8, pat, 1264);
+    WIN32_FIND_DATAW fd;
+    HANDLE fh = FindFirstFileW(pat, &fd);
+    CHECK(fh == INVALID_HANDLE_VALUE);
+    return 0;
+}
+
+static int run_case_variant_ini_check(const char *root) {
+    char dump[1024], data[1024], up[1024], p[1200], ini[2600];
+    snprintf(dump, sizeof dump, "%s\\DumpCase", root);
+    snprintf(data, sizeof data, "%s\\DataCase", root);
+    snprintf(up, sizeof up, "%s\\UpCase", data);
+    snprintf(p, sizeof p, "%s\\Patch.mpkinfo", dump);
+    write_file_a(p, "c");
+
+    char up_fwd[1024], dump_fwd[1024];
+    snprintf(up_fwd, sizeof up_fwd, "%s/", up);
+    snprintf(dump_fwd, sizeof dump_fwd, "%s/", dump);
+    for (char *q = up_fwd; *q; q++) if (*q == '\\') *q = '/';
+    for (char *q = dump_fwd; *q; q++) if (*q == '\\') *q = '/';
+
+    snprintf(p, sizeof p, "%s\\vfs.ini", data);
+    snprintf(ini, sizeof ini,
+        "/sdcard/Android/data/com.netease.g108na = %s | %s\n"
+        "/storage/emulated/0/Android/data/com.netease.g108na = %s | %s\n",
+        up, dump, up_fwd, dump_fwd);
+    write_file_a(p, ini);
+
+    reset_vfs_state();
+    snprintf(g_opt.data_root, sizeof g_opt.data_root, "%s", data);
+    snprintf(g_opt.dump_root, sizeof g_opt.dump_root, "%s", dump);
+    vfs_init();
+
+    const char *sd_f = "/sdcard/Android/data/com.netease.g108na/Patch.mpkinfo";
+    const char *em_f = "/storage/emulated/0/Android/data/com.netease.g108na/Patch.mpkinfo";
+    vfs_whiteout(sd_f);
+    CHECK(vfs_is_whiteout(sd_f));
+    CHECK(vfs_is_whiteout(em_f));
+    return 0;
+}
+
 int main(void) {
     char tmp[MAX_PATH], root[1024];
     DWORD n = GetTempPathA(sizeof tmp, tmp);
@@ -193,8 +303,10 @@ int main(void) {
 
     int rc = run_default_alias_checks(root);
     if (!rc) rc = run_override_isolation_check(root);
+    if (!rc) rc = run_concurrency_and_ancestor_checks(root);
+    if (!rc) rc = run_case_variant_ini_check(root);
     reset_vfs_state();
     rm_tree_w(wroot);
-    if (!rc) printf("vfs_alias_test: all alias and override isolation checks passed\n");
+    if (!rc) printf("vfs_alias_test: all alias, override, concurrency and case checks passed\n");
     return rc;
 }
