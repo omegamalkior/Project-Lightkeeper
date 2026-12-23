@@ -1,5 +1,6 @@
 // Process/system information, signals, scheduling, syscall(), properties and randomness.
 #include "common.h"
+#include "language.h"
 #include <windows.h>
 #include <bcrypt.h>
 #include <stdio.h>
@@ -218,9 +219,13 @@ static const char *const g_props[][2] = {
     { "ro.product.cpu.abilist", "x86_64,arm64-v8a" }, { "ro.product.model", "PC" },
     { "ro.product.manufacturer", "drloader" }, { "ro.product.brand", "drloader" }, { "ro.product.device", "pc" },
     { "ro.hardware", "pc" }, { "ro.build.characteristics", "default" }, { "ro.debuggable", "0" },
-    { "ro.kernel.qemu", "0" }, { "persist.sys.locale", "en-US" }, { "ro.product.locale", "en-US" },
+    { "ro.kernel.qemu", "0" },
 };
 static SYSV int sh___system_property_get(const char *name, char *value) {
+    if (!strcmp(name, "persist.sys.locale") || !strcmp(name, "ro.product.locale")) {
+        strcpy(value, language_current()->tag);
+        return (int)strlen(value);
+    }
     for (size_t i = 0; i < sizeof g_props / sizeof *g_props; i++)
         if (!strcmp(name, g_props[i][0])) {
             strcpy(value, g_props[i][1]);

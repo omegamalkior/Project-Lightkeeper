@@ -10,6 +10,7 @@ endif()
 
 add_executable(drloader
   src/main.c
+  src/language.c
   src/log.c
   src/crash.c
   src/elf.c
