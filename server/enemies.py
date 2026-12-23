@@ -115,6 +115,7 @@ class Enemies:
         self.session, self.groups = session, []
         self.safe = None  # where no enemy saw the player the last time
         self.since, self.scripts = 0.0, []  # DRGATE_LEVELS
+        self.last_tick = time.monotonic()
 
     def leave(self):
         """The player travels. The client drops the enemies by itself."""
@@ -202,7 +203,12 @@ class Enemies:
         """Ten times a second."""
         player, now, moved = self.session.position, time.monotonic(), []
         if player is None:
+            self.last_tick = None
             return
+        # All walks start during a tick. Share one elapsed interval across
+        # the patrol, without counting time spent outside the scene.
+        elapsed = now - self.last_tick if self.last_tick is not None else 0.
+        self.last_tick = now
         if self.scripts and now - self.since > 10:  # before, a change of joinEtsData throws them out again
             self.load_level()
         hidden, changed = True, False
@@ -230,7 +236,8 @@ class Enemies:
                 changed = True
             for e in alive:
                 if e.to:
-                    moved.append(self.advance(e))
+                    if elapsed > 0:
+                        moved.append(self.advance(e, elapsed))
                 elif group.alert:
                     self.turn(e, player)
                     if seen and e.sees & IN_SIGHT:
@@ -245,11 +252,15 @@ class Enemies:
         if moved:
             self.session.call("update_aoi_info", b"".join(gate.pb_field(1, info) for info in moved), quiet=True)
 
-    def advance(self, enemy):
+    def advance(self, enemy, elapsed=STEP):
         """One step on its way; returns the PositionInfo."""
         way = math.dist(enemy.pos, enemy.to)
-        if way > WALK * STEP:
-            enemy.pos = [a + (b - a) * WALK * STEP / way for a, b in zip(enemy.pos, enemy.to)]
+        stride = WALK * elapsed
+        if way > stride + 1e-8:  # clock rounding must not add another tick at the destination
+            fraction = stride / way
+            x, y, z = enemy.pos
+            tx, ty, tz = enemy.to
+            enemy.pos = [x + (tx - x) * fraction, y + (ty - y) * fraction, z + (tz - z) * fraction]
         else:
             enemy.pos = enemy.to
             self.stop(enemy)
