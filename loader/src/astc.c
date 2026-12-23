@@ -382,20 +382,53 @@ static void decode_block(const footprint *fp, const uint8_t *src, uint32_t *out)
         s[ccs] = 0xffffffffu;
         sel = _mm_loadu_si128((const __m128i *)s);
     }
-    for (int i = 0; i < n; i++, in++) {
-        __m128i wv;
-        if (!dual) {
-            int v = (w[in->idx[0]] * in->w[0] + w[in->idx[1]] * in->w[1] + w[in->idx[2]] * in->w[2] + w[in->idx[3]] * in->w[3] + 8) >> 4;
-            wv = _mm_set1_epi32(v << 16 | (64 - v));
+    if (!dual) {
+        if (!part) {
+            __m128i e = ep[0];
+            if (gw == fp->bw && gh == fp->bh) {
+                for (int i = 0; i < n; i++) {
+                    int v = w[i];
+                    __m128i wv = _mm_set1_epi32(v << 16 | (64 - v));
+                    __m128i c = _mm_srli_epi32(_mm_add_epi32(_mm_madd_epi16(e, wv), round), 6);
+                    c = _mm_packs_epi32(c, c);
+                    out[i] = (uint32_t)_mm_cvtsi128_si32(_mm_packus_epi16(c, c));
+                }
+            } else {
+                for (int i = 0; i < n; i++, in++) {
+                    int v = (w[in->idx[0]] * in->w[0] + w[in->idx[1]] * in->w[1] + w[in->idx[2]] * in->w[2] + w[in->idx[3]] * in->w[3] + 8) >> 4;
+                    __m128i wv = _mm_set1_epi32(v << 16 | (64 - v));
+                    __m128i c = _mm_srli_epi32(_mm_add_epi32(_mm_madd_epi16(e, wv), round), 6);
+                    c = _mm_packs_epi32(c, c);
+                    out[i] = (uint32_t)_mm_cvtsi128_si32(_mm_packus_epi16(c, c));
+                }
+            }
+        } else if (gw == fp->bw && gh == fp->bh) {
+            for (int i = 0; i < n; i++) {
+                int v = w[i];
+                __m128i wv = _mm_set1_epi32(v << 16 | (64 - v));
+                __m128i c = _mm_srli_epi32(_mm_add_epi32(_mm_madd_epi16(ep[part[i]], wv), round), 6);
+                c = _mm_packs_epi32(c, c);
+                out[i] = (uint32_t)_mm_cvtsi128_si32(_mm_packus_epi16(c, c));
+            }
         } else {
-            const uint8_t *q = w + 1;
+            for (int i = 0; i < n; i++, in++) {
+                int v = (w[in->idx[0]] * in->w[0] + w[in->idx[1]] * in->w[1] + w[in->idx[2]] * in->w[2] + w[in->idx[3]] * in->w[3] + 8) >> 4;
+                __m128i wv = _mm_set1_epi32(v << 16 | (64 - v));
+                __m128i c = _mm_srli_epi32(_mm_add_epi32(_mm_madd_epi16(ep[part[i]], wv), round), 6);
+                c = _mm_packs_epi32(c, c);
+                out[i] = (uint32_t)_mm_cvtsi128_si32(_mm_packus_epi16(c, c));
+            }
+        }
+    } else {
+        const uint8_t *q = w + 1;
+        for (int i = 0; i < n; i++, in++) {
             int v = (w[2 * in->idx[0]] * in->w[0] + w[2 * in->idx[1]] * in->w[1] + w[2 * in->idx[2]] * in->w[2] + w[2 * in->idx[3]] * in->w[3] + 8) >> 4;
             int u = (q[2 * in->idx[0]] * in->w[0] + q[2 * in->idx[1]] * in->w[1] + q[2 * in->idx[2]] * in->w[2] + q[2 * in->idx[3]] * in->w[3] + 8) >> 4;
-            wv = _mm_or_si128(_mm_andnot_si128(sel, _mm_set1_epi32(v << 16 | (64 - v))), _mm_and_si128(sel, _mm_set1_epi32(u << 16 | (64 - u))));
+            __m128i wv = _mm_or_si128(_mm_andnot_si128(sel, _mm_set1_epi32(v << 16 | (64 - v))), _mm_and_si128(sel, _mm_set1_epi32(u << 16 | (64 - u))));
+            __m128i c = _mm_srli_epi32(_mm_add_epi32(_mm_madd_epi16(ep[part ? part[i] : 0], wv), round), 6);
+            c = _mm_packs_epi32(c, c);
+            out[i] = (uint32_t)_mm_cvtsi128_si32(_mm_packus_epi16(c, c));
         }
-        __m128i c = _mm_srli_epi32(_mm_add_epi32(_mm_madd_epi16(ep[part ? part[i] : 0], wv), round), 6);
-        c = _mm_packs_epi32(c, c);
-        out[i] = (uint32_t)_mm_cvtsi128_si32(_mm_packus_epi16(c, c));
     }
 }
 
