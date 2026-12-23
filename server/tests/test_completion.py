@@ -1,17 +1,19 @@
 """Permanent completion contract and storage tests. Disposable records only."""
+import concurrent.futures
 import copy
 import os
 from pathlib import Path
 import subprocess
 import sys
 import tempfile
+from types import SimpleNamespace
 import unittest
 from unittest.mock import Mock, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from completion_profile import CompletionProfile, SharedCompletion
 from completion_update import advance, update_completion
-from progress import Conflict, Profile
+from progress import Conflict, InvalidSave, Profile
 from progress.game import CharacterStore, GameProfile, _credit
 
 
@@ -502,6 +504,95 @@ class CompletionJointClaimTests(unittest.TestCase):
                 credit=lambda draft, amt: _credit(draft, "triumph:first", amt)))
             self.assertEqual(self.path.read_bytes(), before)
             self.assertEqual(rec22.read(), {"triumph": {}})
+
+    def test_reserved_gameplay_sections_rejected(self):
+        before = self.path.read_bytes()
+        for name in ("avatar", "missions", "team", "equipment"):
+            with self.subTest(section=name):
+                with self.assertRaises(ValueError):
+                    SharedCompletion(CharacterStore(self.path).profile, "11", {name: {"claimed": False}})
+                rec = SharedCompletion(CharacterStore(self.path).profile, "11", CLAIM_FIELDS)
+                with self.assertRaises(ValueError):
+                    rec.claim_reward(CLAIM_FLAG, receipt="r1", amount=5,
+                                     credit=synthetic_credit, reward_system=name)
+        self.assertEqual(self.path.read_bytes(), before)
+
+    def test_apply_resets_changed_across_callback_retries(self):
+        state = {}
+
+        class RetryingProfile:
+            def transact(self, role, edit):
+                # First attempt advances empty state; second attempt sees it already applied.
+                d1 = SimpleNamespace(system=lambda k: state.setdefault(k, {}))
+                self.first_result = edit(d1)
+                d2 = SimpleNamespace(system=lambda k: state.setdefault(k, {}))
+                return edit(d2)
+
+        rp = RetryingProfile()
+        rec = SharedCompletion(rp, "11", SHAPE)
+        self.assertFalse(rec.apply(FIRST))
+        self.assertTrue(rp.first_result)
+
+    def test_noext_sidecar_recovery_and_stale_season_retry_compatibility(self):
+        noext = self.folder / "lightkeeper-progress"
+        db = CharacterStore(noext)
+        db.add_avatar({"roleid": "11", "showedSeasonID": 0})
+        held = db.avatars()["11"]
+        db.save()
+
+        peer = CharacterStore(noext)
+        rec = SharedCompletion(peer.profile, "11", CLAIM_FIELDS)
+        self.assertTrue(rec.claim_reward(CLAIM_FLAG, receipt="c1", amount=9, credit=synthetic_credit))
+        # Stale direct save advancing only showedSeasonID must preserve completion state & receipts.
+        held["showedSeasonID"] = 6
+        self.assertTrue(db.save())
+        latest = noext.read_bytes()
+        self.assertTrue((self.folder / "lightkeeper-progress.previous-noext").exists())
+        fresh = CharacterStore(noext)
+        self.assertEqual(fresh.avatars()["11"]["showedSeasonID"], 6)
+        self.assertEqual(SharedCompletion(fresh.profile, "11", CLAIM_FIELDS).read(), CLAIMED)
+        self.assertTrue(fresh.profile.read("11").claimed("completion", "c1"))
+        self.assertTrue(fresh.profile.read("11").claimed("loot", "c1"))
+
+        noext.write_bytes(b'{"avatars":')
+        restored_path = self.folder / "restored-noext.json"
+        recovered = GameProfile.recover_to(noext, restored_path)
+        self.assertEqual(SharedCompletion(recovered, "11", CLAIM_FIELDS).read(), CLAIMED)
+        self.assertNotEqual(restored_path.read_bytes(), latest)
+
+    def test_concurrent_claim_single_payout_and_invalid_credit_rollback(self):
+        db = CharacterStore(self.path)
+        rec = SharedCompletion(db.profile, "11", CLAIM_FIELDS)
+        before = self.path.read_bytes()
+
+        def nan_credit(draft, amt):
+            draft.system("synthetic")["v"] = float("nan")
+            return True
+
+        def cyclic_credit(draft, amt):
+            loop = {}
+            loop["self"] = loop
+            draft.system("synthetic")["v"] = loop
+            return True
+
+        def intkey_credit(draft, amt):
+            draft.system("synthetic")[1] = amt
+            return True
+
+        for bad_credit in (nan_credit, cyclic_credit, intkey_credit):
+            with self.assertRaises(InvalidSave):
+                rec.claim_reward(CLAIM_FLAG, receipt="bad", amount=5, credit=bad_credit)
+            self.assertEqual(self.path.read_bytes(), before)
+            self.assertFalse(db.profile.read("11").claimed("completion", "bad"))
+            self.assertFalse(db.profile.read("11").claimed("loot", "bad"))
+
+        with concurrent.futures.ThreadPoolExecutor(max_workers=8) as pool:
+            results = list(pool.map(
+                lambda _: rec.claim_reward(CLAIM_FLAG, receipt="race", amount=11, credit=synthetic_credit),
+                range(16)))
+        self.assertEqual(results.count(True), 1)
+        self.assertEqual(results.count(False), 15)
+        self.assertEqual(CharacterStore(self.path).profile.read("11").system("synthetic"), {"value": 11})
 
 
 if __name__ == "__main__":

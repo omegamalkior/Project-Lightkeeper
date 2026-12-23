@@ -3,6 +3,8 @@ from copy import deepcopy
 
 from completion_update import advance
 
+_RESERVED_SECTIONS = frozenset(("avatar", "missions", "team", "equipment"))
+
 
 class CompletionProfile:
     """Bind trusted permanent fields to one role on an existing Profile.
@@ -62,6 +64,8 @@ class SharedCompletion:
         self.fields = frozenset(fields)
         if not self.fields or not all(type(k) is str and k.strip() for k in self.fields):
             raise ValueError("Expected nonempty section names")
+        if self.fields & _RESERVED_SECTIONS:
+            raise ValueError("Reserved gameplay section name")
         self.profile = profile
         self.role = role
 
@@ -82,14 +86,16 @@ class SharedCompletion:
             raise ValueError("Expected a nonempty receipt")
         if not changes:
             return False
+        for partial in changes.values():
+            if type(partial) is dict and not partial:
+                raise ValueError("Empty completion section")
         patch = deepcopy(changes)
         changed = False
 
         def edit(draft):
             nonlocal changed
+            changed = False
             for key, partial in patch.items():
-                if type(partial) is dict and not partial:
-                    raise ValueError("Empty completion section")
                 section = draft.system(key)
                 updated = advance(section, partial, shape=self.shapes.get(key))
                 if updated != section:
@@ -118,8 +124,8 @@ class SharedCompletion:
             raise TypeError("Expected a credit callback")
         if type(reward_system) is not str or not reward_system.strip():
             raise ValueError("Expected a reward section name")
-        if reward_system in self.fields or reward_system == "completion":
-            raise ValueError("Reward section collides with completion section")
+        if reward_system in self.fields or reward_system == "completion" or reward_system in _RESERVED_SECTIONS:
+            raise ValueError("Reward section collides with completion or gameplay section")
         if type(path) is not tuple or len(path) < 2:
             raise ValueError("Expected a section and a permanent claim flag")
         field = self.shapes
