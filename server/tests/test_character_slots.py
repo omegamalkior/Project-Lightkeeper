@@ -12,6 +12,8 @@ class CharacterSlotTest(unittest.TestCase):
         spaces = {"1": {}, "2": {"NonCombatArea": True}}
         tables = {"RoleData": {}, "ReliquaryData": {"41": {"weaponID": "special"}}, "SpaceData": spaces}
         gate = SimpleNamespace(DB=SimpleNamespace(save=Mock()), DEFAULT_PREFAB=1,
+                               loadout=lambda uid, role: {"Backpack_weaponData": {},
+                                   "Role_roleData": {f"h{role}": {"equips": {}}}},
                                weapon_record=lambda uid, weapon, now: {"weaponID": weapon})
         with patch.dict(sys.modules, gate=gate, combat=SimpleNamespace(table=tables.__getitem__),
                         abilities=SimpleNamespace(), rewards=SimpleNamespace()):
@@ -112,6 +114,29 @@ class CharacterSlotTest(unittest.TestCase):
         self.assertEqual(self.view["Equip_weaponUid"], old)
         self.save.assert_not_called()
         self.actor.abilities.leave.assert_not_called()
+
+    def test_single_character_entry_drops_previous_roster(self):
+        self.actor.avatar = {"roleid": "22"}
+        self.chars.props(22, "h41", alone=True)
+        self.chars.take("h42")
+        self.assertEqual(self.chars.role, "h41")
+        self.assertEqual(self.chars.equips, {})
+        self.assertEqual(self.actor.equipped, {})
+        self.assertEqual(self.actor.ammo, {})
+        self.assertEqual(self.actor.slot, "")
+        self.save.assert_not_called()
+
+    def test_checkpoint_ammo_survives_only_for_its_owner(self):
+        self.chars.props(11, "h41", alone=True)
+        self.actor.ammo = {"kinetic": "checkpoint"}
+        self.actor.slot = "kinetic"
+        self.chars.props("11", "h41", alone=True)
+        self.assertEqual(self.actor.ammo, {"kinetic": "checkpoint"})
+        self.assertEqual(self.actor.slot, "kinetic")
+        self.actor.avatar = {"roleid": "22"}
+        self.chars.props(22, "h41", alone=True)
+        self.assertEqual(self.actor.ammo, {})
+        self.assertEqual(self.actor.slot, "")
 
     def test_profile_selection_changes_both_views_together(self):
         play = {"character": 41, "other": "keep"}

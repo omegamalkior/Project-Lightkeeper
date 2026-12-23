@@ -28,6 +28,7 @@ class Characters:
     """Those of a session's player."""
     def __init__(self, session):
         self.session = session
+        self._owner = None
         self.role = WOLF  # who he is now
         self.equips = {}  # role -> {slot: uid of the weapon}
 
@@ -41,6 +42,15 @@ class Characters:
 
     def props(self, roleid, role, alone=False):
         """For the login: who plays, and all of them with their weapons. alone: only that one."""
+        # Single-character entry skips ready(). A previous roster must not
+        # remain selectable, but the same player's checkpoint can carry ammo.
+        owner = str(roleid)
+        if (self._owner is not None and owner != self._owner) or (alone and self.equips):
+            self.equips = {}
+            self.session.equipped = {}
+            self.session.ammo = {}
+            self.session.slot = ""
+        self._owner = owner
         self.role = role
         props = {**self.looks(), "Backpack_weaponData": {}, "Role_roleData": {}}
         for each in [role] if alone else {role: None, **everybody()}:
