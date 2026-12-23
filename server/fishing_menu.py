@@ -36,12 +36,17 @@ def _names(path):
     if not path:
         return {}
     data = json.loads(Path(path).read_bytes())
+    if not isinstance(data, dict):
+        raise ValueError("Invalid fishing catalog")
     result = {}
     for key, value in data.items():
-        match = re.fullmatch(r"TID_CA\.ItemData\.(580[0-9]{4})\.useTypeDescription", key)
-        if match and value == "Sell":
+        if (value == "Sell" and isinstance(key, str) and len(key) == 42
+                and key.startswith("TID_CA.ItemData.580")
+                and key.endswith(".useTypeDescription")):
+            item = key[16:23]
+            if not (item.isascii() and item.isdigit()):
+                continue
             # Some priced, sellable IDs have no English name. Keep the ID visible.
-            item = match[1]
             label = data.get(f"TID_CA.ClanFishData.{item}.name") or data.get(
                 f"TID_CA.ItemData.{item}.name") or "Fish"
             if not isinstance(label, str):
@@ -152,8 +157,12 @@ class FishingMenu:
             else:
                 line(f"Sell 1 for {price} tokens    {label}", item)
         pending = self.folder / "offer.next"
-        pending.write_bytes(("\n".join(lines) + "\n").encode("utf-8"))
-        os.replace(pending, self.folder / "offer.txt")
+        try:
+            pending.write_bytes(("\n".join(lines) + "\n").encode("utf-8"))
+            os.replace(pending, self.folder / "offer.txt")
+        except BaseException:
+            pending.unlink(missing_ok=True)
+            raise
         self.ticket, self.choices = ticket, choices
         self.has_confirmation = proposal is not None
         self.version = self.db.data

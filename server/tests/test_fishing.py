@@ -135,3 +135,40 @@ class FishingTests(unittest.TestCase):
         with self.assertRaises(RuntimeError):
             self.default.buy_makeshift(stale, "a", "q", 1)
         self.assertEqual(self.balances(self.open()), (6, 11, 5))
+
+    def test_unknown_role_and_truncated_records_raise_value_error(self):
+        import fishing_inventory as inventory
+        with self.assertRaisesRegex(ValueError, "Unknown role"):
+            self.shop.record_catch(self.db, "missing", "c1", 1, "5800999")
+        self.db.data["equipment_v1"] = {"b": {"items": {}, "weapons": {}, "primary": {}, "fishing": {"receipts": {}}}}
+        with self.assertRaisesRegex(ValueError, "Invalid fishing counters"):
+            inventory.snapshot(self.db, "b", 1)
+        self.db.add_avatar({"roleid": "c", "fishing": {"fish": {}}})
+        with self.assertRaisesRegex(ValueError, "Invalid legacy inventory"):
+            inventory.snapshot(self.db, "c", 1)
+
+    def test_pr58_shop_ledger_preservation_and_makeshift_conflict_guard(self):
+        import fishing_inventory as inventory
+        self.db.add_avatar({
+            "roleid": "shoprole",
+            "items": {"2500017": 30},
+            "bought": {"10001": [1, 2972]},
+            "wardrobe": {"99001": 1766500000},
+        })
+        wrapped = inventory.RewardStacks(self.db)
+        # Unrelated vendor purchases and wardrobe records survive fishing trades intact.
+        self.assertTrue(self.default.buy_makeshift(wrapped, "shoprole", "b1", 1, 1))
+        reopened = self.open()
+        av = reopened.data["avatars"]["shoprole"]
+        self.assertEqual(av["bought"], {"10001": [1, 2972]})
+        self.assertEqual(av["wardrobe"], {"99001": 1766500000})
+        self.assertEqual(av["items"], {"2500017": 20, "5810001": 5})
+        # If native shops.py already tracks Makeshift Bait (offer 11020), refuse split-ledger spend.
+        av["bought"]["11020"] = [2, 2972]
+        reopened.save()
+        before = Path(self.db.path).read_bytes()
+        with self.assertRaisesRegex(ValueError, "Conflicting shop purchase ledger"):
+            self.default.buy_makeshift(inventory.RewardStacks(self.open()), "shoprole", "b2", 1, 1)
+        self.assertEqual(Path(self.db.path).read_bytes(), before)
+        # Exact replay of an earlier committed receipt remains idempotent.
+        self.assertFalse(self.default.buy_makeshift(inventory.RewardStacks(self.open()), "shoprole", "b1", 1, 1))

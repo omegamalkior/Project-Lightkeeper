@@ -67,6 +67,7 @@ def read_row(fields, pool, offset):
     optional, schema = uint(pool, schema)
     require(optional <= columns <= 128)
     width = (optional + 7) // 8
+    require(cursor + width <= len(pool))
     present = int.from_bytes(pool[cursor:cursor + width], "little")
     cursor += width
     wanted = {b"id": 1, b"sellItems": 11}

@@ -103,6 +103,11 @@ def _apply(db, role, receipt, week, operation, change):
                               reward_stacks=isinstance(db, inventory.RewardStacks))
         if bag is None:
             return False
+        if operation[0] == "makeshift":
+            bought = state["avatars"][str(role)].get("bought")
+            if bought is not None and (not isinstance(bought, dict)
+                                       or str(MAKESHIFT_OFFER) in bought or MAKESHIFT_OFFER in bought):
+                raise ValueError("Conflicting shop purchase ledger")
         change(bag)
         bag["fishing"]["receipts"][receipt] = operation
         return True

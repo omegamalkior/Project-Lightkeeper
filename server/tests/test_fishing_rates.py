@@ -62,3 +62,14 @@ class PriceImportTests(unittest.TestCase):
             reader.payouts(full[:-4] + u32(9999999))
         with self.assertRaises(ValueError):
             reader.uint(b"\x80" * 12, 0)
+
+    def test_truncated_optional_bitmask_rejected(self):
+        # Row with 1 optional column whose bitmask byte lies past the end of the pool.
+        fields = b"".join(u32(x) for x in (2, 0, 2, 11)) + b"idsellItems"
+        pool = bytearray(4)
+        schema = len(pool)
+        pool += bytes((2, 1, 0, 1, 1, 11))
+        row = len(pool)
+        pool += number((schema << 7) | 22)
+        with self.assertRaises(ValueError):
+            reader.read_row([b"id", b"sellItems"], bytes(pool), row)

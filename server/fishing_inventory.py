@@ -33,7 +33,8 @@ class RewardStacks:
 
 
 def is_fish(item):
-    return isinstance(item, str) and bool(_FISH.fullmatch(item))
+    return (isinstance(item, str) and len(item) == 7 and item.startswith("580")
+            and item.isascii() and item.isdigit())
 
 
 def fishing_keys(items):
@@ -41,7 +42,9 @@ def fishing_keys(items):
     for key in items:
         if not isinstance(key, str):
             raise ValueError("Invalid inventory item ID")
-        if key == ANGLER_TOKEN or (key.startswith("58") and _CATCH_OR_BAIT.fullmatch(key)):
+        if key == ANGLER_TOKEN or (len(key) == 7 and (
+                (key.startswith("580") and key.isascii() and key.isdigit())
+                or (key.startswith("581000") and "1" <= key[6] <= "7"))):
             yield key
 
 
@@ -77,7 +80,10 @@ def take(bag, item, amount):
 
 def _load(state, role, reward_stacks):
     """Read the legacy prototype on demand. Never combine two sets of balances."""
-    avatar = state["avatars"][role]
+    avatars = state.get("avatars") if isinstance(state, dict) else None
+    if not isinstance(avatars, dict) or role not in avatars or not isinstance(avatars[role], dict):
+        raise ValueError("Unknown role")
+    avatar = avatars[role]
     owners = state.get("equipment_v1", {})
     if not isinstance(owners, dict):
         raise ValueError("Invalid inventory store")
@@ -104,11 +110,13 @@ def _load(state, role, reward_stacks):
     bag = {**owner, "items": dict(selected)}
     if "fishing" in owner:
         stats = owner["fishing"]
-        if not isinstance(stats, dict) or not isinstance(stats.get("receipts"), dict):
+        if (not isinstance(stats, dict) or not isinstance(stats.get("receipts"), dict)
+                or not {"week", "earned", "bundles"} <= stats.keys()):
             raise ValueError("Invalid fishing counters")
     if "fishing" in avatar:
         old = avatar["fishing"]
-        if not isinstance(old, dict) or not isinstance(old.get("fish"), dict):
+        if (not isinstance(old, dict) or not isinstance(old.get("fish"), dict)
+                or not {"tokens", "makeshift", "week", "earned", "bundles", "receipts"} <= old.keys()):
             raise ValueError("Invalid legacy inventory")
         if "fishing" in owner or any(k in bag["items"] for k in (ANGLER_TOKEN, MAKESHIFT_BAIT)):
             raise ValueError("Conflicting inventories for this role")
@@ -126,8 +134,9 @@ def _load(state, role, reward_stacks):
 
 def _period(bag, week):
     stats = bag.setdefault("fishing", {"week": week, "earned": 0, "bundles": 0, "receipts": {}})
-    if not isinstance(stats["receipts"], dict):
-        raise ValueError("Invalid receipts")
+    if (not isinstance(stats, dict) or not isinstance(stats.get("receipts"), dict)
+            or not {"week", "earned", "bundles"} <= stats.keys()):
+        raise ValueError("Invalid fishing counters")
     if count(week) < count(stats["week"]):
         raise ValueError("Outdated period")
     count(stats["earned"])

@@ -363,3 +363,17 @@ class FishingInventoryTests(unittest.TestCase):
         menu = self.Menu(self.reload(), "1", self.folder)
         self.submit(menu, self.select("#5800999"))
         self.assertEqual(self.items(), {"2500017": 16, "5810001": 5})
+
+    def test_failed_offer_replace_cleans_up_pending_file(self):
+        menu = self.Menu(self.db, "1", self.folder)
+        before = self.offer.read_bytes()
+        with patch.object(os, "replace", side_effect=OSError("disk full")), self.assertRaises(OSError):
+            menu.publish("retry")
+        self.assertFalse((self.folder / "offer.next").exists())
+        self.assertEqual(self.offer.read_bytes(), before)
+
+    def test_non_dict_catalog_rejected_as_value_error(self):
+        bad = self.folder / "bad_catalog.json"
+        bad.write_text("[]", encoding="utf-8")
+        with self.assertRaisesRegex(ValueError, "Invalid fishing catalog"):
+            self.Menu(self.db, "1", self.folder, bad)
