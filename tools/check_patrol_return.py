@@ -72,16 +72,25 @@ class BridgeTests(unittest.TestCase):
         self.assertEqual((world.player.hp, world.player.shield), (100, 100))
         self.assertEqual(match.players["blue"].deaths, 1)
 
+    def test_patrol_defeat_does_not_schedule_an_arena_return(self):
+        world, match, bridge = fresh()
+        slot = match.players["blue"]
+        for _ in range(1800):
+            world.step()
+            if world.over:
+                break
+        self.assertTrue(world.over)
+        self.assertEqual((world.state, world.player.hp), ("defeat", 0))
+        self.assertGreater(world.enemy.hp, 0)
+        self.assertEqual((slot.deaths, slot.returns, slot.ready_at), (0, 0, None))
+
+        self.assertTrue(bridge.advance(match.delay))
+        self.assertEqual((slot.deaths, slot.returns, slot.ready_at), (0, 0, None))
+        self.assertEqual((world.state, world.player.hp), ("defeat", 0))
+        self.assertFalse(world.take_hit())
+
 
 if __name__ == "__main__":
     load_checkouts(sys.argv[1:])
     del sys.argv[1:]
-    # Negative control: these two simulations do not automatically share events.
-    world, match, bridge = fresh()
-    for _ in range(1800):
-        world.step()
-    bridge.advance(3)
-    print("Patrol-owned damage:", world.state, world.player.hp,
-          "arena deaths:", match.players["blue"].deaths,
-          "arena returns:", match.players["blue"].returns)
     unittest.main(module=__name__, verbosity=2)

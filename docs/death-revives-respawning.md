@@ -1,4 +1,50 @@
-# What happens after a player falls in the offline patrol?
+# Player recovery after a lethal hit or fall
+
+## Current main branches · 23 December 2026
+
+Official `80ea7974` and fork `4ed69a59` contain the same combat and reward
+implementations. Main has a return path after a fall or lethal hit.
+The optional patrol simulation below follows a separate path.
+
+**Reproduced on both.** A reward that raises the team level during death
+updates the maximums and also sends full current health and shields. The player
+is still marked dead. The test calls the real reward and combat methods with
+invented tables and a recording stand-in for the caller. It does not establish
+whether a player can trigger this sequence in a live client.
+
+The [one-line candidate](defer-recovery.patch) keeps both current bars at zero
+while dead. The existing return method then fills them to the new maximums.
+A living player still receives the normal level-up refill.
+
+### Compare and verify
+
+Use a disposable checkout of either main revision above and Python 3.12.
+Run the following from this review branch with the separate checkout as the
+target. The review branch itself predates the current combat module.
+
+```powershell
+$target = 'path/to/disposable-main'
+$patch = (Resolve-Path docs/defer-recovery.patch).Path
+python -I -B tools/check_player_recovery.py $target
+git -C $target apply --check $patch
+git -C $target apply $patch
+python -I -B tools/check_player_recovery.py $target
+git -C $target apply --reverse $patch
+```
+
+| Identical checks | Official | Fork |
+| --- | --- | --- |
+| Unchanged | 7 passed, dead level-up failed | 7 passed, dead level-up failed |
+| Candidate applied | 8 passed | 8 passed |
+| Candidate removed | Same failure | Same failure |
+
+The checks cover repeated falls and taps, arrival before a late tap,
+checkpoint and fallback selection, clearing old shots, temporary protection
+and both level-up states. They do not run a client, connect to a service,
+use a profile or verify persistent progress. The patch is provided for
+integration review. It does not automatically modify either main.
+
+## Separate offline patrol and arena
 
 The patrol can detect a defeat. It cannot get the same player back into the fight.
 The encounter stops advancing at zero HP. A recovery timer inside that loop
@@ -67,7 +113,7 @@ the player in the current encounter.
 
 ## Which clock can already restore health?
 
-The [standalone arena bridge](https://github.com/omegamalkior/Project-Lightkeeper/blob/8638679b9d90862745836c4c91129cffd38b1501/server/arena_combat.py)
+The [standalone arena bridge](https://github.com/omegamalkior/Project-Lightkeeper/blob/9045f1fd034e9b4618771bb3a92e68c802908b41/server/arena_combat.py)
 can restore an actor's original HP and shield when the match advances.
 To test it, use two trusted local checkouts. The first should contain the patrol at
 `38e73fc`. The second should contain the arena at `8638679`. From the branch
@@ -85,7 +131,7 @@ merged checkout. Both Windows hosts produced these results:
 | Arena bridge, using the patrol's actors | The match clock advanced while combat was stopped. On the due tick the bridge restored the original HP and shield. New damage worked. Repeating the tick did not heal new damage. Replaying the original lethal event did not count twice. |
 | Patrol acting independently, using the same actor objects as the arena | The patrol recorded defeat. The arena recorded zero deaths and zero returns. Advancing the match alone did not recover the player. |
 
-The second case is a negative control. Sharing the actors does not connect the
+The second case now fails the test if patrol defeat never happens or if an arena return is scheduled. Sharing the actors does not connect the
 damage and recovery paths. The next integration test should route exactly one
 authoritative defeat to the selected recovery policy and synchronize the
 encounter state on return. Keep teammate rescue and checkpoint selection
@@ -105,9 +151,11 @@ a playable client session.
    resets once and that completed objectives and rewards do not repeat.
    Exercise modes with restricted returns separately from free respawns.
 
-Only the isolated patrol was exercised. No client animation, spectator camera,
+The patrol and arena checks use isolated simulations. No client animation, spectator camera,
 co-op rescue, team wipe, checkpoint restart or return of input was verified.
 The probe records the observed failure mode. Its output should change when
 recovery is implemented.
 
 Reviewed 22 December 2026. -AA
+
+Updated 23 December 2026. -A
