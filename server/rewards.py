@@ -259,6 +259,9 @@ class Rewards:
                 if item in (RARE_WEAPON, LEGENDARY_WEAPON):
                     picks = [(WEAPON, *self.random_weapon(item)) for _ in range(number)]
                     shown[RECORDS[WEAPON][3]] += filter(None, [self.add_record(*pick) for pick in picks])
+                elif weapon := entry("ItemData", item).get("weaponItemID"):  # a certain weapon, with certain perks
+                    picks = [self.add_record(WEAPON, weapon, gear or 1, entry("ItemData", item).get("perk")) for _ in range(number)]
+                    shown[RECORDS[WEAPON][3]] += filter(None, picks)
                 elif bag in RECORDS:
                     shown[RECORDS[bag][3]] += filter(None, [self.add_record(bag, item, gear) for _ in range(number)])
                 elif cls == TEAM_XP:
@@ -302,12 +305,14 @@ class Rewards:
             self.latest(item)
         return owned.get(str(item), 0) - had
 
-    def add_record(self, bag, item, gear):
+    def add_record(self, bag, item, gear, perks=None):
         saved, name, grids, _ = RECORDS[bag]
         record = {WEAPON: new_weapon, ARTIFACT: new_artifact, MOD: lambda item, gear: new_mod(item)}[bag](item, gear)
         if record is None:
             self.session.log(f"item {item}: nothing about it in runtime/tables (WeaponData, ArtifactModuleLaunchData)")
             return None
+        if perks:
+            record["perkList"] = perks
         record["uid"] = uid = gate.object_id().hex()
         self.session.avatar.setdefault(saved, {})[uid] = record
         if bag == WEAPON:

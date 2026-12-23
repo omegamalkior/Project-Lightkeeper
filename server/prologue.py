@@ -536,5 +536,9 @@ class Prologue:
             self.move_zev(args)
         elif kind == "teleport":  # position, yaw
             self.teleport(*args)
+        elif kind == "travel":  # map, position, yaw: the same with the loading screen, for places farther away
+            self.enter_space(*args)
+        elif kind == "quest":  # the client loads the script of this quest, for tools/livetable.py
+            self.quests.load(*args)
         else:
             raise ValueError(kind)

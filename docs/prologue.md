@@ -188,21 +188,9 @@ and 107) or from where the player stands. `Behavior.ShowDamageHintList` shows th
 
 ## Quests
 
-- The server starts, updates and ends each step with component RPCs. For a start:
-  `Task.StartTaskNodeFromServer(taskID, nodeID, data, isRecover, firstRun)`; nodeID is a str. The client
-  answers with `Task.TryFinishTaskNode(taskID, nodeID, data)`.
-- The steps of a quest are in `Universal.UData.TaskFlowData.taskData_<id>`: `StartNodeID`,
-  `FinishNodeID` and `NodeData` (`Type`, `Param`, and the next nodes in `Output.__out__`). The client loads
-  that module when the quest starts. `tools/livetable.py` prints it from the running game.
-- The first node (`TaskActivate`) and the last one (`TaskFinishNode`) have no text. Sent to the client, the first
-  fails with KeyError `style1_type`: the server has to pass over it.
-- `DRGATE_CALLS`, a JSON list of `[method, args...]`, is sent to the player when it is in the place. In
-  Haven, `[["Task.StartTaskNodeFromServer", 10001, "8qbP8B3QPgzgzCnMDp9cKD", {}, false, true]]`
-  is accepted without errors, but the quest tracker stays empty. Probably the player's own quest data
-  (`TaskProperties`) has to list the quest as accepted.
+The quests after the prologue: docs/quests.md.
 
 ## Open questions for the emulator
 
-- The names and format of the properties that hold the player's quests.
 - How the "Unsheathed" mission is launched (the campaign screen, `combatId`, dungeon tables) and how
   the server grants its rewards ("Items acquired").

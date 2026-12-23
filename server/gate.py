@@ -39,6 +39,7 @@ import combat
 import enemies
 import mpack
 import prologue
+import quests
 import rewards
 
 LOGF = print  # replaced by drserver.log
@@ -244,7 +245,7 @@ def now_ms():
     return int(time.monotonic() * 1000) & 0xFFFFFFFF
 
 
-class GateSession(prologue.Prologue):
+class GateSession(prologue.Prologue, quests.Handlers):
     def __init__(self, proto, addr, prefix):
         self.proto, self.addr, self.prefix = proto, addr, prefix
         ip = ".".join(str(x) for x in prefix[:4])
@@ -272,6 +273,7 @@ class GateSession(prologue.Prologue):
         self.abilities = abilities.Abilities(self)
         self.characters = characters.Characters(self)
         self.rewards = rewards.Rewards(self)
+        self.quests = quests.Quests(self)
         self.prologue_init()
         self.avatar_id = None  # the player
         path = os.environ.get("DRGATE_CONSOLE", "")
@@ -561,7 +563,7 @@ class GateSession(prologue.Prologue):
                              Backpack_weaponData=found["Backpack_weaponData"])
                 if avatar.get("prologue_step"):
                     props["AvatarLogin_isM1VideoEnd"] = True  # not the narrated intro again
-            props.update(self.rewards.props(props), **self.combat.props(role))
+            props.update(self.rewards.props(props), **self.combat.props(role), **self.quests.props())
             self.weapons = props["Backpack_weaponData"]
             if not mission:
                 self.characters.ready(props)
@@ -624,31 +626,40 @@ class GateSession(prologue.Prologue):
         scripts = game_table("SpaceData").get(str(self.spaceno), {}).get("serverSpaceEvents", [])
         if not scripts:
             return
-        prefabs, places = game_table("BasePrefab/NpcPrefab"), game_table("DestinationMapData")
-        pins = [p["Position"] for p in places.values() if p.get("transportSpace") == self.spaceno]
-        goods = game_table("VendorItem")
+        away = self.quests.doubles()
         for npc in game_table("Ets2Data/NpcEtsExportData").values():
-            prefab = prefabs.get(npc["prefabID"])
-            if prefab is None or npc["etsName"] not in scripts:
-                continue
-            x, y, z = npc["position"]
-            yaw = NPC_YAW.get(npc["prefabID"])
-            if yaw is None:  # towards the nearest pin
-                to = min(pins, key=lambda p: math.dist((x, z), (p[0], p[2])), default=(x, y, z + 1))
-                yaw = math.degrees(math.atan2(to[0] - x, to[2] - z))
+            if npc["etsName"] in scripts and npc["prefabID"] not in away:
+                self.create_character(npc)
+
+    def create_character(self, npc, quest=False):
+        """Create one of NpcEtsExportData. quest: he is there for a quest, which says what one can do with him, and not in
+        his usual place: Radegast stands (NpcPrefab), he only sits on his throne (NPC_MOVES)."""
+        prefab, places = combat.table("BasePrefab/NpcPrefab").get(npc["prefabID"]), combat.table("DestinationMapData")
+        if prefab is None:
+            return None
+        x, y, z = npc["position"]
+        yaw = NPC_YAW.get(npc["prefabID"])
+        if yaw is None:  # towards the nearest pin
+            pins = [p["Position"] for p in places.values() if p.get("transportSpace") == self.spaceno]
+            to = min(pins, key=lambda p: math.dist((x, z), (p[0], p[2])), default=(x, y, z + 1))
+            yaw = math.degrees(math.atan2(to[0] - x, to[2] - z))
+        choices = []
+        if not quest:
             choices = NPC_CHOICES.get(npc["prefabID"], [])
             pin = places.get(npc["mapDataID"] or prefab["Property"].get("mapDataID"), {})
             if "destinyCard" in pin.get("functionType", []):
                 choices = [(130, "RequestCardBattle"), *choices]  # Challenge to a Duel
-            if not goods:  # the other shops say that they are closed, the card shop fails (CardBattleShopUI)
+            if not combat.table("VendorItem"):  # the other shops say that they are closed, the card shop fails (CardBattleShopUI)
                 choices = [c for c in choices if c[1] != "EnterCardShop"]
-            # with showWeapon (the default) they stand as if they held a rifle; with belongEtsName and
-            # entityKey the client finds them in its own copy of the level script (ParseEtsDataMgr): their
-            # voice lines, the camera and how near one has to be to talk to them
-            self.people.add(self.create_in_space("Npc", dict(
-                prefab["Property"], prefabID=npc["prefabID"], belongEtsName=npc["etsName"], entityKey=npc["entityKey"],
-                rotation=[0.0, yaw, 0.0], showWeapon=False, Interact_cfgs=[interact_cfg(*c) for c in choices],
-                **npc_moves(npc["prefabID"], prefab["Conf"]["loopAnim"])), (x, y, z)))
+        # with showWeapon (the default) they stand as if they held a rifle; with belongEtsName and
+        # entityKey the client finds them in its own copy of the level script (ParseEtsDataMgr): their
+        # voice lines, the camera and how near one has to be to talk to them
+        eid = self.create_in_space("Npc", dict(
+            prefab["Property"], prefabID=npc["prefabID"], belongEtsName=npc["etsName"], entityKey=npc["entityKey"],
+            rotation=[0.0, yaw, 0.0], showWeapon=False, Interact_cfgs=[interact_cfg(*c) for c in choices],
+            **npc_moves(None if quest else npc["prefabID"], prefab["Conf"]["loopAnim"])), (x, y, z))
+        self.people.add(eid)
+        return eid
 
     def open_shops(self):
         """Every shop (VendorType) that is not part of an event is open, with all its goods (VendorItem).
@@ -698,9 +709,11 @@ class GateSession(prologue.Prologue):
         self.filled = self.space_id
         self.rewards.new_day()  # the client leaves out the chests when the player has opened enough of them today
         self.join_scripts()
+        self.quests.prepare()
         self.show_people()
         self.enemies.arrive()
         self.combat.arrive()
+        self.quests.arrive()
 
     def cs_Destination__OnInteractDestEntity(self, eid, key, kind, *rest):
         """The player has opened a chest or touched a butterfly (OfflineTreasureBoxData), and the client has
@@ -826,7 +839,7 @@ class GateSession(prologue.Prologue):
         """The player has come near something: what can be done with it? The client adds the choices of
         its Interact_cfgs by itself; the list is for more, such as those of a mission. Until the answer
         there is no prompt."""
-        self.entity_call("InteractAvatar.OnReciveInteractChoiceList", eid.decode(), [], 0, eid=self.avatar_id)
+        self.entity_call("InteractAvatar.OnReciveInteractChoiceList", eid.decode(), self.quests.choices(eid), 0, eid=self.avatar_id)
 
     def cs_Interact__OnInteractEnd(self, eid, choice, *rest):
         """The player has chosen something (an InteractData key). The answer lets the client open its panel."""
@@ -871,8 +884,9 @@ class GateSession(prologue.Prologue):
                     self.set_props(self.avatar_id, args[0])
                 elif kind == "attr":
                     self.set_attr(self.avatar_id, *args)
-                elif kind == "reload":  # this file or prologue.py has changed: go on with the new code
+                elif kind == "reload":  # this file, prologue.py or quests.py has changed: go on with the new code
                     importlib.reload(prologue)
+                    self.quests.__class__ = importlib.reload(quests).Quests
                     module = sys.modules[type(self).__module__]
                     keep = {k: getattr(module, k) for k in ("LOGF", "LOGIN_KEY")}
                     importlib.reload(module).__dict__.update(keep)

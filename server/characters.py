@@ -8,6 +8,7 @@ import time
 import abilities
 import combat
 import gate
+import rewards
 
 WOLF = "h308"  # the only initRole of RoleData. What he looks like is up to the player
 
@@ -106,3 +107,4 @@ class Characters:
                 session.take(slot, mine)
             session.entity_call("Role.SwitchRoleEquip", other, slot, uid if mine == old else old, mine, eid=me)
         gate.DB.save()
+        session.quests.event("ChangeEquip", itemID=rewards.item_of("weapons", session.weapons[uid]))
