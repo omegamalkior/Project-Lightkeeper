@@ -570,12 +570,22 @@ class GateSession(prologue.Prologue, quests.Handlers):
             props.update(json.loads(os.environ.get("DRGATE_PROPS") or "{}"))
             self.avatar_id = self.area_create(os.environ.get("DRGATE_AVATAR_CLASS", "PlayerAvatar"), props)
             self.open_shops()
-            spaceno = int(os.environ.get("DRGATE_SPACENO", "100101"))
             if mission:
                 reached = avatar.get("prologue_step")
                 self.enter_dungeon(PROLOGUE_M1, prologue.STORY[prologue.checkpoint(reached)]["back"] if reached else None)
-            elif spaceno:
-                self.enter_space(spaceno, SPAWN, 0.0)
+            else:
+                try:
+                    spaceno = int(os.environ.get("DRGATE_SPACENO", str(DEFAULT_HAVEN_SPACE)))
+                except ValueError:
+                    self.log("Skipping map entry: invalid DRGATE_SPACENO")
+                    return
+                if spaceno:
+                    try:
+                        position = spawn_position(spaceno)
+                    except ValueError as error:
+                        self.log(f"Skipping map entry: {error}")
+                        return
+                    self.enter_space(spaceno, position, 0.0)
 
     def enter_dungeon(self, dungeon, start=None):
         """Experimental: a dungeon (DungeonData) is a space plus {"dungeon": id} in exData. The client
@@ -696,9 +706,13 @@ class GateSession(prologue.Prologue, quests.Handlers):
     # ---- server-side PlayerAvatar ----
     def cs_Map__InteractPin(self, eid, pin, *rest):
         """FAST TRAVEL on the map (RadarMapComponent.TransportInMap); pin is a DestinationMapData key."""
-        to = game_table("DestinationMapData").get(pin, {})
-        if "transportSpace" in to:
-            self.enter_space(to["transportSpace"], to.get("transportPosition", to["Position"])[:3], to.get("transportYaw", 0.0))
+        table = game_table("DestinationMapData")
+        to = table.get(pin) if isinstance(table, dict) and isinstance(pin, (str, int)) and type(pin) is not bool else None
+        target = pin_target(to)
+        if target is not None:
+            self.enter_space(*target)
+        elif isinstance(to, dict) and "transportSpace" in to:
+            self.log(f"fast travel to {pin}: invalid destination record in runtime/tables/DestinationMapData.json")
         else:
             self.log(f"fast travel to {pin}: no such place in runtime/tables/DestinationMapData.json (tools/tables.py)")
 
@@ -1264,9 +1278,76 @@ PLACE_MAPS = {"joinEtsData": None,
               "ClientOfflineLogic_offlineAudioDataMap": "Ets2Data/OfflineAudioPrefabData",
               "ClientOfflineLogic_landmineByVolumeMap": "Ets2Data/OfflineLandMineData"}
 
-# Where the player appears with DRGATE_SPACENO (x, y, z; y is up). The default is a spot on the
-# ground of space 100101.
-SPAWN = [float(v) for v in os.environ.get("DRGATE_SPAWN", "-31,6,110").split(",")]
+# Where the player appears with DRGATE_SPACENO (x, y, z; y is up). Only Haven (100101) defaults to
+# this recorded spot on the ground; other spaces require DRGATE_SPAWN_<spaceno> or DRGATE_SPAWN.
+DEFAULT_HAVEN_SPACE = 100101
+DEFAULT_HAVEN_SPAWN = (-31.0, 6.0, 110.0)
+_MAX_SPACE = 0x7fffffff
+_MAX_COORD = 3.4028234663852886e38
+
+
+def _valid_space(spaceno):
+    return type(spaceno) is int and 0 < spaceno <= _MAX_SPACE
+
+
+def _valid_coord(value):
+    return type(value) in (int, float) and math.isfinite(value) and abs(value) <= _MAX_COORD
+
+
+def _parse_spawn_coords(raw, key):
+    try:
+        coords = [float(v) for v in raw.split(",")]
+    except ValueError:
+        coords = []
+    if len(coords) != 3 or not all(math.isfinite(v) and abs(v) <= _MAX_COORD for v in coords):
+        raise ValueError(f"{key} must contain three finite float32 coordinates (x,y,z)")
+    return coords
+
+
+def spawn_position(spaceno):
+    """Resolve login spawn x, y (up), z for one space. Never borrow another space's default."""
+    if not _valid_space(spaceno):
+        raise ValueError("invalid space number")
+    key = f"DRGATE_SPAWN_{spaceno}"
+    if key not in os.environ:
+        raw_space = os.environ.get("DRGATE_SPACENO", str(DEFAULT_HAVEN_SPACE))
+        try:
+            configured = int(raw_space)
+        except ValueError:
+            configured = None
+        if spaceno == configured and "DRGATE_SPAWN" in os.environ:
+            key = "DRGATE_SPAWN"
+    raw = os.environ.get(key)
+    if raw is None:
+        if spaceno == DEFAULT_HAVEN_SPACE:
+            return list(DEFAULT_HAVEN_SPAWN)
+        raise ValueError(f"no default for space {spaceno}, set DRGATE_SPAWN_{spaceno}")
+    return _parse_spawn_coords(raw, key)
+
+
+def pin_target(to):
+    """Validate a DestinationMapData row and return (spaceno, [x, y, z], yaw) or None."""
+    if not isinstance(to, dict):
+        return None
+    spaceno = to.get("transportSpace")
+    if not _valid_space(spaceno):
+        return None
+    raw_pos = to["transportPosition"] if "transportPosition" in to else to.get("Position")
+    if not isinstance(raw_pos, (list, tuple)) or len(raw_pos) < 3:
+        return None
+    pos = list(raw_pos[:3])
+    if not all(_valid_coord(v) for v in pos):
+        return None
+    yaw = to.get("transportYaw", 0.0)
+    if not _valid_coord(yaw):
+        return None
+    return spaceno, pos, yaw
+
+
+try:
+    SPAWN = _parse_spawn_coords(os.environ.get("DRGATE_SPAWN", "-31,6,110"), "DRGATE_SPAWN")
+except ValueError:
+    SPAWN = list(DEFAULT_HAVEN_SPAWN)
 
 # The game's data tables as JSON, from the user's own copy: tools/tables.py DUMP NAME --out runtime/tables
 TABLES = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "runtime", "tables")
