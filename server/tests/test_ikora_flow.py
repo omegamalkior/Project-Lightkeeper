@@ -100,6 +100,53 @@ class FlowTests(unittest.TestCase):
             del row["currentNodeIdxs"]
             self.assertEqual(active_step(self.flow, data), expected)
 
+    @staticmethod
+    def current_record(key, history):
+        # The active-only writer names the sole node and supplies customData.
+        data = book(key, history)
+        data[TASK]["firstShow"] = True
+        data[TASK]["nodeMap"][key] = {"nodeID": key, "customData": {}}
+        return data
+
+    def test_active_only_record_survives_resume(self):
+        for key, done, idx in (("talk", [], 2), ("join", [2], 7), ("prepare", [2, 7], 3)):
+            row = self.current_record(key, done)
+            before = deepcopy(row)
+            with self.subTest(key=key):
+                self.assertEqual(active_step(self.flow, row).index, idx)
+                if key != "prepare":
+                    self.assertEqual(self.resolve(row).node, key)
+                self.assertEqual(row, before)
+
+    def test_omitted_state_requires_an_unambiguous_active_only_record(self):
+        current = {"nodeID": "join", "customData": {}}
+        for problem, nodes, history in (
+            ("missing", {"join": {"nodeID": "join"}}, [2]),
+            ("malformed", {"join": dict(current, customData=[])}, [2]),
+            ("wrong key", {"talk": current}, [2]),
+            ("extra", {"join": current, "talk": {"nodeID": "talk", "finished": True}}, [2]),
+            ("null", {"join": dict(current, finished=None)}, [2]),
+            ("stale", {"join": current}, []),
+            ("index", {"join": dict(current, idx=2)}, [2]),
+        ):
+            row = book("join", history)
+            row[TASK]["firstShow"] = True
+            row[TASK]["nodeMap"] = nodes
+            with self.subTest(problem=problem), self.assertRaises(Unresolved):
+                active_step(self.flow, row)
+
+    def test_active_only_record_still_requires_one_accepted_task(self):
+        for field, value in (("taskID", str(TASK)), ("taskAcceptStatus", 2.0),
+                             ("taskAcceptStatus", 0), ("finishIdxs", [True])):
+            row = self.current_record("join", [2])
+            row[TASK][field] = value
+            with self.subTest(field=field, value=value), self.assertRaises(Unresolved):
+                active_step(self.flow, row)
+        row = self.current_record("talk", [])
+        row[str(TASK)] = deepcopy(row[TASK])
+        with self.assertRaises(Unresolved):
+            active_step(self.flow, row)
+
     def test_join_refuses_a_stale_first_objective_index(self):
         data = book("join", [2])
         data[TASK]["currentNodeIdxs"] = [2]
@@ -346,6 +393,35 @@ class RewardTests(unittest.TestCase):
                     controls=self.controls, drop_groups={}, role=self.role, owned={},
                     reward_level=level, claimed_controls=set())
         return join_bundle(**dict(args, **kwargs))
+
+    def test_inconsistent_finished_rows_block_the_join_plan(self):
+        for node, index in (("prepare", 3), ("other", 8), ("talk", 3), ("talk", 2.0),
+                            ("talk", None), (None, 2)):
+            data = book("join", [2])
+            data[TASK]["currentNodeIdxs"] = [7]
+            rows = data[TASK]["nodeMap"]
+            rows["join"]["idx"] = 7
+            rows[node] = {"nodeID": node, "finished": True, "idx": index}
+            with self.subTest(node=node, index=index), self.assertRaises(Unresolved):
+                self.plan(task_data=data)
+
+    def test_duplicate_finished_node_cannot_substitute_for_two_predecessors(self):
+        data = book("prepare", [7, 2])
+        rows = data[TASK]["nodeMap"]
+        rows["first"] = {"nodeID": "talk", "finished": True, "idx": 2}
+        rows["second"] = dict(rows["first"])
+        with self.assertRaises(Unresolved):
+            active_step(self.flow, data)
+
+    def test_finished_rows_can_be_sparse_unordered_or_without_an_index(self):
+        data = book("prepare", [7, 2])
+        rows = data[TASK]["nodeMap"]
+        for name, entry in (("join", {"nodeID": "join", "finished": True}),
+                            ("talk", {"nodeID": "talk", "idx": 2, "finished": True})):
+            rows[name] = entry
+            before = deepcopy(data)
+            self.assertEqual(active_step(self.flow, data).index, 3)
+            self.assertEqual(data, before)
 
     def test_resolve_one_inclusive_band_and_keep_fixed_supplies(self):
         snapshot = deepcopy(self.details)

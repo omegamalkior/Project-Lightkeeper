@@ -30,8 +30,7 @@ def _text(*values):
         raise Unresolved("Missing or malformed interaction identity")
 
 
-def _current(task_data, node):
-    _text(node)
+def _accepted(task_data):
     if not isinstance(task_data, Mapping):
         raise Unresolved("Missing task journal")
     task = task_data.get(TASK)
@@ -42,6 +41,12 @@ def _current(task_data, node):
     nodes = task.get("nodeMap")
     if not isinstance(nodes, Mapping):
         raise Unresolved("Missing journal node map")
+    return task, nodes
+
+
+def _current(task_data, node):
+    _text(node)
+    task, nodes = _accepted(task_data)
     matches = [r for r in nodes.values() if isinstance(r, Mapping) and r.get("nodeID") == node]
     if len(matches) != 1 or matches[0].get("finished", False) is not False:
         raise Unresolved("Expected one active copy of the specified journal node")

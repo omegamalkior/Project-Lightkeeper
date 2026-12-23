@@ -7,7 +7,7 @@ from collections.abc import Mapping
 from dataclasses import dataclass
 from math import isfinite
 
-from ikora_world import (PREVIOUS, TASK, Objective, RoleGrant, _current, _text,
+from ikora_world import (PREVIOUS, TASK, Objective, RoleGrant, _accepted, _text,
                          role_grant, story_grant)
 from mission_route import BaseItem, Unresolved, _direct_item, _row, claim_control, positive
 
@@ -67,33 +67,58 @@ def route(flow):
 
 def active_step(flow, task_data):
     """Require an unambiguous active node, even if the map has old finished rows."""
-    task = _row(task_data, TASK)
-    active = []
-    for entry in _row(task, "nodeMap").values():
-        if not isinstance(entry, Mapping) or type(entry.get("finished")) is not bool:
+    task, nodes = _accepted(task_data)
+    if str(TASK) in task_data:
+        raise Unresolved("Duplicate journal task")
+    active = None
+    retained = {}
+    for key, entry in nodes.items():
+        if not isinstance(entry, Mapping):
             raise Unresolved("Unknown node state")
-        if not entry["finished"]:
-            active.append(entry)
-    if len(active) != 1:
-        raise Unresolved("Expected one active journal node")
-    entry = active[0]
-    node = entry.get("nodeID")
-    done = _current(task_data, node).get("finishIdxs")
+        ident = entry.get("nodeID")
+        if type(ident) is not str or not ident.strip():
+            raise Unresolved("Missing journal node identity")
+        # Quests.record names only the current node and omits finished.
+        # Mixed maps still require an explicit boolean for every entry.
+        if "finished" not in entry and (len(nodes) != 1 or key != ident or
+                                        not isinstance(entry.get("customData"), Mapping)):
+            raise Unresolved("Ambiguous active-only record")
+        finished = entry.get("finished", False)
+        if type(finished) is not bool:
+            raise Unresolved("Unknown node state")
+        if finished:
+            if ident in retained:
+                raise Unresolved("Duplicate finished objective")
+            retained[ident] = entry
+        elif active is None:
+            active = entry
+        else:
+            raise Unresolved("Multiple active journal nodes")
+    if active is None:
+        raise Unresolved("Missing active journal node")
+    node = active["nodeID"]
+    done = task.get("finishIdxs")
     if not isinstance(done, (list, tuple)) or any(type(i) is not int for i in done):
         raise Unresolved("Unknown objective history")
     earlier = set()
     for step in route(flow):
         if step.node == node:
-            if len(earlier) != len(done) or earlier != set(done):
+            if retained or len(earlier) != len(done) or earlier != set(done):
                 raise Unresolved("History does not match the active objective")
             # Older snapshots omit one or both indices. Check every supplied
             # value against the linked node, including after a reconnect.
             indices = task.get("currentNodeIdxs", (step.index,))
-            if (positive(entry.get("idx", step.index)) != step.index or
+            if (positive(active.get("idx", step.index)) != step.index or
                     not isinstance(indices, (list, tuple)) or len(indices) != 1 or
                     positive(indices[0]) != step.index):
                 raise Unresolved("Journal indices disagree with the active objective")
             return step
+        # The journal may keep only some finished rows. Match each retained
+        # row by identity before the active step, regardless of numeric order.
+        if retained:
+            old = retained.pop(step.node, None)
+            if old is not None and positive(old.get("idx", step.index)) != step.index:
+                raise Unresolved("Finished objective index disagrees with the route")
         earlier.add(step.index)
     raise Unresolved("The journal node is outside the task path")
 

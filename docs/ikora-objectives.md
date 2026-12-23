@@ -36,11 +36,17 @@ on the target build. Keep game files and generated tables outside the repo.
 1. Use `has_predecessor` for the story link and apply the remaining admission
    rules separately. `route(flow)` walks the directed edges and verifies each
    inbound link. `active_step(flow, task_data)` requires the accepted task,
-   one current node, explicit finished flags and a complete list of earlier
-   indices. Older journal rows may omit numeric indices. When present, the
+   one current node and a complete list of earlier indices. Individual rows
+   may omit their numeric indices. When present, the
    active node's `idx` and the sole value of `currentNodeIdxs` must each match
-   the route. Reject stale or ambiguous snapshots before displaying a marker
-   or planning a grant. Branching quests require another policy.
+   the route. The journal may omit old rows or retain them in any order.
+   Each retained finished row must identify a distinct earlier objective.
+   Check any supplied index against that objective before displaying a marker
+   or planning a grant. A later objective can have a lower numeric index.
+   The server's `Quests.record` format omits `finished` on a single current
+   node keyed by its own ID with a `customData` mapping. Its history and any
+   supplied indices still have to match. A map with multiple nodes requires
+   explicit boolean states throughout. Branching quests need another policy.
 2. For arrival, pass `arrival_target` the current position map keyed by scene
    and placement. The map must include world updates. Never substitute the
    static position field on an entity target. The world owner still needs
@@ -62,8 +68,9 @@ on the target build. Keep game files and generated tables outside the repo.
    and one level-dependent weapon. Both helpers take the avatar's existing
    claim controls. Pass the trusted formal roster itself as `owned`.
    `Role_roleID` identifies the selection. Neither that field nor an enclosing
-   player map establishes ownership. If the roster is unavailable, wait for
-   it. An explicit empty roster is valid only when verified by its owner.
+   player map establishes ownership. A display can include preloaded roles
+   or only the selected role. Neither view proves which grants were earned.
+   Wait for the inventory owner to verify the roster, even if it is empty.
    The inventory owner must validate the full bundle, replacements, seasonal
    level, capacity and existing ownership. Commit the roster, items, receipt
    and progress together at the join, before the preparation objective.
@@ -102,7 +109,11 @@ python -I -B -m unittest discover -s server/tests -p test_mission_route.py
 python -I -B -m unittest discover -s server/tests -p "test_ikora_*.py"
 ```
 
-The tests use synthetic fixtures. A local check paired the actual first
+The tests use synthetic fixtures. On 23 December, a local compatibility
+check also ran the current server journal writer on a fictional linear
+route and resolved all three records after in-memory reloads. -A
+
+An earlier local check paired the actual first
 objective with an in-memory admission fixture. Later journal states were
 simulated. The metadata resolved both speakers, all four dialogue paths and
 one equipment band per supported reward level. Neither check demonstrates
