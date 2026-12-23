@@ -1,0 +1,42 @@
+[
+  {
+    "id": "daily",
+    "start": "2026-01-01T04:00:00+00:00",
+    "period": 86400,
+    "modes": [
+      "Daily A",
+      "Daily B",
+      "Daily C"
+    ],
+    "limit": 4
+  },
+  {
+    "id": "weekly",
+    "start": "2026-01-05T04:00:00Z",
+    "period": 604800,
+    "modes": [
+      "Weekly A",
+      "Weekly B"
+    ]
+  },
+  {
+    "id": "public",
+    "start": "2026-01-01T00:00:00Z",
+    "period": 1800,
+    "duration": 360,
+    "modes": [
+      "Local public window"
+    ],
+    "maps": [
+      100101
+    ]
+  },
+  {
+    "id": "special",
+    "start": "2026-12-24T00:00:00-08:00",
+    "end": "2026-12-31T00:00:00-08:00",
+    "modes": [
+      "Year end"
+    ]
+  }
+]

@@ -1,6 +1,10 @@
 // The game window: a Win32 HWND owned by its own thread (message pump). It backs the ANativeWindow
 // the engine receives, and the Vulkan bridge turns it into a VkSurfaceKHR.
 #include "common.h"
+#include "event_timer.h"
+#include <stdio.h>
+#include <stdlib.h>
+#include <time.h>
 #include <windows.h>
 #include <windowsx.h>
 
@@ -47,6 +51,54 @@ static void set_fullscreen(HWND h, bool fullscreen) {
 // A key for the game: a finger on the touch control it stands for (--touch-keys), or the key itself.
 static void game_key(unsigned vk, bool down, bool repeat) {
     if (!input_touch_key(vk, down)) input_key(input_keycode_from_vk(vk), down, repeat);
+}
+
+// Optional drserver caption. Only use the local runtime, never the game files.
+bool g_show_events;
+static const wchar_t title[] = L"Destiny Rising (drloader)";
+static EventTimer event_clock;
+
+static bool event_label(wchar_t *label, int capacity) {
+    char path[1100], data[1024];
+    int n = snprintf(path, sizeof path, "%s\\offline-events.txt", g_opt.data_root);
+    if (n < 0 || n >= (int)sizeof path) return false;
+    HANDLE file = CreateFileA(path, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                              NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+    if (file == INVALID_HANDLE_VALUE) return false;
+    DWORD size = 0;
+    BOOL ok = ReadFile(file, data, sizeof data - 1, &size, NULL);
+    CloseHandle(file);
+    if (!ok || !size || size == sizeof data - 1) return false;
+    data[size] = 0;
+    char *end;
+    long long until = strtoll(data, &end, 10);
+    time_t now = time(NULL);
+    if (*end != '\n' || until <= now || until > now + 90) return false;
+    char *text = end + 1;
+    if (text >= data + size - 1 || data[size - 1] != '\n') return false;
+    data[size - 1] = 0;
+    if (text + strcspn(text, "\r\n") != data + size - 1) return false;
+    return MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, text, -1, label, capacity) > 0;
+}
+
+static void update_events(HWND window) {
+    wchar_t label[448], caption[512], old[512];
+    const wchar_t *wanted = title;
+    if (event_label(label, 448)) {
+        swprintf(caption, 512, L"%ls  |  Offline: %ls", title, label);
+        wanted = caption;
+    }
+    if (!GetWindowTextW(window, old, 512) || wcscmp(old, wanted))
+        SetWindowTextW(window, wanted);
+}
+
+// A dedicated callback keeps the window's message switch available to other panels.
+static void CALLBACK event_timer(HWND h, UINT msg, UINT_PTR id, DWORD tick) {
+    if (g_show_events && event_timer_accepts(&event_clock, h, id)) update_events(h);
+}
+
+static void event_stop(HWND h) {
+    if (!event_timer_stop(&event_clock, h)) LOGW("window: could not cancel event timer");
 }
 
 static LRESULT CALLBACK wndproc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
@@ -98,8 +150,12 @@ static LRESULT CALLBACK wndproc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
         return 0;
     case WM_CLOSE:
         LOGI("window: close requested");
+        event_stop(h);
         InterlockedExchange(&g_closed, 1);
         return 0;
+    case WM_NCDESTROY:
+        event_stop(h);
+        break;
     case WM_APP + 64: {
         extern volatile LONG g_vk_capture_now;
         InterlockedExchange(&g_vk_capture_now, 1);
@@ -180,10 +236,13 @@ static DWORD WINAPI window_thread(void *p) {
     RECT r = { 0, 0, a->w, a->h };
     DWORD style = WS_OVERLAPPEDWINDOW;
     AdjustWindowRect(&r, style, FALSE);
-    g_hwnd = CreateWindowExW(0, wc.lpszClassName, L"Destiny Rising (drloader)", style, CW_USEDEFAULT, CW_USEDEFAULT,
+    g_hwnd = CreateWindowExW(0, wc.lpszClassName, title, style, CW_USEDEFAULT, CW_USEDEFAULT,
                              r.right - r.left, r.bottom - r.top, NULL, NULL, wc.hInstance, NULL);
     if (g_hwnd) {
         RECT c;
+        if (g_show_events && event_timer_start(&event_clock, g_hwnd, event_timer)) {
+            update_events(g_hwnd);
+        }
         GetClientRect(g_hwnd, &c);
         g_cw = c.right; g_ch = c.bottom;
         ShowWindow(g_hwnd, SW_SHOWNORMAL);  // the first call may follow STARTUPINFO (e.g. minimized)
@@ -198,6 +257,7 @@ static DWORD WINAPI window_thread(void *p) {
         TranslateMessage(&msg);
         DispatchMessageW(&msg);
     }
+    event_stop(g_hwnd);
     return 0;
 }
 

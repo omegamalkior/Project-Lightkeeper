@@ -69,6 +69,10 @@ python -I server\drserver.py --port 47000
 Useful options: `--touch-keys` (WASD, Space, E... press the touch buttons, see `docs/window.md`), `--run-seconds N`, `--capture-frame N`, `--tap SEC,X,Y`, `--log-level 3`, `--debug`.
 Do not press **"Repair Game"** in the launcher: it would delete the game's resources.
 
+To try [offline event scheduling](docs/offline-events.md), add
+`--events docs\offline-events.json` to the server and `--show-events` to the loader.
+The optional window title shows active modes and the next UTC change.
+
 ## Contributing
 
 Contributions are welcome, including AI-assisted ones. Start with [`CONTRIBUTING.md`](CONTRIBUTING.md) (setup and open tasks) and read [`AGENTS.md`](AGENTS.md): it has

@@ -22,6 +22,7 @@ static void usage(void) {
     fprintf(stderr,
             "drloader --lib-dir <dir> --data-root <dir> [--dump-root <dir>] [--apk base.apk] [--strict] [--trace-fs]\n"
             "         [--log-level 0-4] [--no-init] [--no-run] [--run-seconds N (0 = until closed)]\n"
+            "         [--show-events]\n"
             "         [--width W] [--height H] [--fullscreen] [--touch-keys] [lib.so ...]\n"
             "  default libraries: libNgSocialNet.so libGame.so (dependencies first)\n");
 }
@@ -50,6 +51,7 @@ int main(int argc, char **argv) {
         else if (!strcmp(argv[i], "--apk") && i + 1 < argc) snprintf(g_opt.apk_path, sizeof g_opt.apk_path, "%s", argv[++i]);
         else if (!strcmp(argv[i], "--strict")) g_opt.strict = true;
         else if (!strcmp(argv[i], "--trace-fs")) g_opt.trace_fs = true;
+        else if (!strcmp(argv[i], "--show-events")) { extern bool g_show_events; g_show_events = true; }
         else if (!strcmp(argv[i], "--no-init")) run_init = false;
         else if (!strcmp(argv[i], "--no-run")) run_app = false;
         else if (!strcmp(argv[i], "--capture-at") && i + 1 < argc) {
