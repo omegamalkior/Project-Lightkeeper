@@ -738,13 +738,24 @@ class GateSession(prologue.Prologue, quests.Handlers):
             return
         wait = box["removePickedAvatarTime"]
         if wait > 0:
-            self.set_attr(eid, ["Destination_normalBoxCDData", key], int(time.time()) + wait)
-            asyncio.get_running_loop().call_later(wait, self.set_attr, eid, ["Destination_normalBoxCDData", key], None)
-        else:
-            self.avatar["collected"] = sorted({*self.avatar.get("collected", []), key})
-            DB.save()
-            self.set_attr(eid, ["Destination_offlineBoxRecord", key], 1)
-        self.rewards.open_box(box)
+            def mark():
+                self.set_attr(eid, ["Destination_normalBoxCDData", key], int(time.time()) + wait)
+                asyncio.get_running_loop().call_later(wait, self.set_attr, eid, ["Destination_normalBoxCDData", key], None)
+            self.rewards.save_box(box)(mark)
+            return
+        collected = self.avatar.get("collected")
+        if collected and key in collected:
+            return
+        self.avatar["collected"] = sorted({*(collected or ()), key})
+        try:
+            notify = self.rewards.save_box(box, save_step=True)
+        except Exception:
+            if collected is None:
+                self.avatar.pop("collected", None)
+            else:
+                self.avatar["collected"] = collected
+            raise
+        notify(lambda: self.set_attr(eid, ["Destination_offlineBoxRecord", key], 1))
 
     def cs_Backpack__ChangeArtifactFragmentIsNewFlag(self, eid, uid, *rest):
         self.rewards.seen(uid)

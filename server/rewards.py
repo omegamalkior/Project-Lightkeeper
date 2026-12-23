@@ -276,9 +276,16 @@ class Rewards:
 
     def open_box(self, box):
         """The player has opened a chest or touched a butterfly (OfflineTreasureBoxData)."""
+        self.save_box(box)()
+
+    def save_box(self, box, *, save_step=False):
+        """Persist a staged box collection and its reward in one save, then let the caller order notices."""
         reward = entry("DestBoxRewardData", box.get("entityRewardIndex")).get("rewardID")
-        if reward:
-            self._claim(reward)
+        rewards = (reward,) if reward else ()
+        if not (save_step or rewards):
+            return lambda end_step=None: end_step() if end_step is not None else None
+        claim = self._commit_claim(rewards, save_step=save_step)
+        return lambda end_step=None: self._publish_claim(*claim, end_step=end_step)
 
     def give(self, *rewards, **more):
         """Roll these rewards, keep what they hold and show it. more: {reward: what it holds as well}."""
