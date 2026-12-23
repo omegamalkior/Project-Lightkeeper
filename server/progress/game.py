@@ -371,7 +371,7 @@ class GameProfile(Profile):
         return GameProfile(destination)
 
 
-def _credit(draft, event, amount, *, first_completion=False):
+def _credit(draft, event, amount, *, first_completion=False, team_levels=None):
     """Use the role's stored costs, including the progression producer's final level."""
     check(type(event) is str and event.strip() and _positive(amount), "Invalid team credit")
     # save_checkpoint reserves the journal entry before calling its credit
@@ -386,10 +386,18 @@ def _credit(draft, event, amount, *, first_completion=False):
     info = draft.system("avatar").setdefault("pub_info", {})
     level = info.get("teamLevel", 1)
     check(_positive(level), "Invalid team level")
-    if first_completion and "xp_per_level" not in team and "xp_costs" not in team:
-        source = os.environ.get("DRGATE_TEAM_XP_CURVE")
-        if source:
-            costs = store.parse(Path(source).read_bytes())
+    if "xp_per_level" not in team and "xp_costs" not in team:
+        source = os.environ.get("DRGATE_TEAM_XP_CURVE") if first_completion else None
+        if source or (team_levels is not None and "DRGATE_TEAM_XP_PER_LEVEL" not in os.environ):
+            if source:
+                costs = store.parse(Path(source).read_bytes())
+            else:
+                # Only paid transitions have a price. The last row is the cap.
+                rows = team_levels()
+                check(isinstance(rows, dict) and len(rows) >= 2 and all(map(_positive, rows))
+                      and max(rows) == len(rows) and all(isinstance(row, dict) for row in rows.values()),
+                      "Invalid team level table")
+                costs = [rows[i].get("exp") for i in range(1, len(rows))]
             _check_costs(costs, level)
             team["xp_costs"] = costs
     starting = team.get("xp", 0)
@@ -496,7 +504,8 @@ class CharacterStore:
                 raise
 
     def award_team_xp(self, role, event, amount):
-        return self.profile.transact(role, lambda draft: _credit(draft, event, amount))
+        return self.profile.transact(role, lambda draft: _credit(
+            draft, event, amount, team_levels=self.profile._native_levels))
 
     def primary_weapon(self, role, character):
         equipment = self.data.get("equipment_v1", {}).get(_id(role), {})
@@ -541,7 +550,8 @@ class CharacterStore:
             if event in draft.system("team").get("receipts", {}):
                 return True
             amount = int(os.environ.get("DRGATE_MISSION_XP", "100"))
-            return _credit(draft, event, amount, first_completion=True)
+            return _credit(draft, event, amount, first_completion=True,
+                           team_levels=self.profile._native_levels)
 
         return save_checkpoint(self.profile, role, definition, record, credit,
                                imported_claim=imported_claim)
