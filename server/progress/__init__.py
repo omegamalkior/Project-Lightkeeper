@@ -60,10 +60,11 @@ class Profile:
     """A snapshot of a single progress directory. Reopen after a Conflict."""
 
     def __init__(self, directory):
-        self._open(Path(directory).resolve() / store.FILENAME)
+        self._open(Path(directory).resolve() / store.FILENAME, directory_profile=True)
 
-    def _open(self, path):
+    def _open(self, path, *, directory_profile=False):
         self.path = path
+        self._directory_profile = directory_profile
         self._snapshot = store.read(self.path)
         self._data = self._decode(self._snapshot)
         self._lock = threading.RLock()
@@ -145,7 +146,8 @@ class Profile:
                     raise TypeError("The transaction must return True or False")
                 if not accepted:
                     return False
-                raw, updated = store.commit(self.path, self._snapshot, draft, self._decode, self._encode)
+                raw, updated = store.commit(self.path, self._snapshot, draft, self._decode,
+                                            self._encode, self._directory_profile)
                 if raw == self._snapshot:
                     if pending_save:
                         # A direct edit may normalize back to the stored JSON
@@ -161,5 +163,6 @@ class Profile:
     def recover_to(source, destination):
         """Export the last valid previous generation into a new directory."""
         store.recover_file(Path(source).resolve() / store.FILENAME,
-                           Path(destination).resolve() / store.FILENAME, Profile._decode)
+                           Path(destination).resolve() / store.FILENAME, Profile._decode,
+                           directory_profile=True)
         return Profile(destination)

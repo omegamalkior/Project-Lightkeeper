@@ -85,7 +85,17 @@ def decode(raw, validate_role):
 
 def sidecar(path, suffix):
     # Custom character files can have different extensions in the same directory.
-    return path.with_suffix(suffix) if path.name == FILENAME else Path(str(path) + suffix)
+    return path.with_suffix(suffix) if path == path.with_name(FILENAME) else Path(str(path) + suffix)
+
+
+def _history(path, directory_profile=False):
+    # Keep the directory API's existing layout. Two custom files could both
+    # have written its previous name, so neither may adopt those old bytes.
+    if directory_profile:
+        return sidecar(path, ".previous")
+    if path == path.with_name(Path(FILENAME).stem):
+        return path.with_suffix(".previous-noext")
+    return Path(str(path) + ".previous")
 
 
 def read(path):
@@ -93,9 +103,9 @@ def read(path):
         return path.read_bytes()
     except FileNotFoundError:
         # Never silently start over after an interrupted first save or a missing primary.
-        previous = sidecar(path, ".previous")
-        prefixes = (path.name + ".pending-", previous.name + ".pending-")
-        if (previous.exists() or Path(str(path) + ".tmp").exists()
+        candidates = {_history(path), sidecar(path, ".previous")}
+        prefixes = tuple(p.name + ".pending-" for p in (path, *candidates))
+        if (any(p.exists() for p in candidates) or Path(str(path) + ".tmp").exists()
                 or (path.parent.is_dir() and any(p.name.startswith(prefixes) for p in path.parent.iterdir()))):
             raise InvalidSave("Missing progress file. Inspect previous and pending files first.")
         return None
@@ -134,7 +144,7 @@ def _replace(path, payload):
         raise
 
 
-def commit(path, snapshot, draft, load, encode):
+def commit(path, snapshot, draft, load, encode, directory_profile=False):
     """Validate, compare and replace. Return only after the primary has changed."""
     try:
         _json_value(draft)
@@ -166,19 +176,23 @@ def commit(path, snapshot, draft, load, encode):
         else:
             raise FileExistsError("Unresolved temporary save beside the character file")
         if snapshot is not None:
-            _replace(sidecar(path, ".previous"), snapshot)
+            _replace(_history(path, directory_profile), snapshot)
         _replace(path, raw)
     return raw, published
 
 
-def recover_file(path, out, load):
+def recover_file(path, out, load, *, directory_profile=False):
     """Copy one known-good generation to a new profile without repairing in place."""
-    if path == out or out in (sidecar(path, ".previous"), sidecar(path, ".lock")):
+    previous = _history(path, directory_profile)
+    legacy = sidecar(path, ".previous")
+    if out in (path, previous, legacy, sidecar(path, ".lock")):
         raise FileExistsError("Choose a new directory for recovered progress")
     if not path.parent.is_dir():
         raise FileNotFoundError("No progress directory to recover")
     with exclusive(path):
-        raw = sidecar(path, ".previous").read_bytes()
+        if previous != legacy and not previous.exists() and legacy.exists():
+            raise InvalidSave("Ambiguous previous generation. Inspect the legacy file separately.")
+        raw = previous.read_bytes()
         load(raw)
     with exclusive(out):
         if read(out) is not None:

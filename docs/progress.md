@@ -6,6 +6,19 @@ Its database uses the shared progress package from the earlier save review
 point is `gate.DB`. Each offline profile needs a different character file.
 Use one writer for that file.
 
+## Recovery file ownership
+
+Each character file uses its full filename plus `.previous`. The extensionless
+name `lightkeeper-progress` uses `.previous-noext` to avoid the directory
+profile's established `lightkeeper-progress.previous` file. The existing
+writer locks stay in place. The two special names still serialize writes.
+
+Older writers could give both character files the same recovery copy.
+The file API leaves this legacy copy alone and refuses to infer its owner.
+If an export reports an ambiguous generation, inspect the old file separately.
+A new successful change with an existing primary creates a distinct recovery
+copy for that file. Directory profiles keep their original recovery layout.
+
 ## Creation and existing saves
 
 Opening an existing character file does not write it. The next actual change
