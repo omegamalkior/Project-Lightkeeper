@@ -1,4 +1,6 @@
 """Offline equipment checks. No network or game files required."""
+import contextlib
+import io
 import json
 import os
 from pathlib import Path
@@ -30,7 +32,7 @@ class EquipmentTest(unittest.TestCase):
         self.enterContext(patch.object(sys, "path", [str(self.server), *sys.path]))
         self.enterContext(patch.dict(sys.modules))
         for name in tuple(sys.modules):
-            if name in ("gate", "mpack", "progress") or name.startswith("progress."):
+            if name in ("gate", "mpack", "progress", "equip_primary") or name.startswith("progress."):
                 sys.modules.pop(name)
         import gate
         self.gate = gate
@@ -93,6 +95,47 @@ assert player.primary_weapon is None
         self.assertEqual(self.gate.GateDb(self.path).primary_weapon(11, 10), ("b", 101))
         subprocess.run([*command, "a", "101", "--equip-owned"], check=True, capture_output=True)
         self.assertEqual(self.gate.GateDb(self.path).primary_weapon(11, 10), ("a", 101))
+
+    def test_repeated_opens_follow_the_file_and_reload_the_slot(self):
+        import equip_primary
+
+        self.db.grant_and_equip_primary(11, 10, "a", 101)
+        self.db.grant_and_equip_primary(11, 10, "b", 101)
+        other = self.root / "other.json"
+        shutil.copyfile(self.path, other)
+        before = self.path.read_bytes()
+        original_path = list(sys.path)
+        original_db = os.environ["DRGATE_DB"]
+        equip_primary.open_inventory(other).equip_primary(11, 10, "a")
+        self.assertEqual(before, self.path.read_bytes())
+        self.assertEqual(equip_primary.open_inventory(self.path).primary_weapon(11, 10), ("b", 101))
+        self.assertEqual(equip_primary.open_inventory(other).primary_weapon(11, 10), ("a", 101))
+        self.gate.GateDb(self.path).equip_primary(11, 10, "a")
+        self.assertEqual(equip_primary.open_inventory(self.path).primary_weapon(11, 10), ("a", 101))
+        self.assertEqual(sys.path, original_path)
+        self.assertEqual(os.environ["DRGATE_DB"], original_db)
+
+    def test_invalid_copy_never_changes_either_generation(self):
+        import equip_primary
+
+        self.db.grant_and_equip_primary(11, 10, "selected", 101)
+        data = json.loads(self.path.read_bytes())
+        path = self.root / "invalid.json"
+        previous = self.root / "invalid.json.previous"
+        previous.write_bytes(self.path.read_bytes())
+        for key, stored, requested in (("bad", True, 1), ("bad", 101.0, 101), ("bad", 0, 0),
+                                       ("bad", -1, -1), ("bad", 2**31, 2**31), (" ", 101, 101)):
+            data["equipment_v1"]["11"]["weapons"] = {"selected": 101, key: stored}
+            for flags in ([], ["--equip-owned"]):
+                with self.subTest(stored=stored, key=key, flags=flags):
+                    path.write_text(json.dumps(data), encoding="utf-8")
+                    before = path.read_bytes(), previous.read_bytes()
+                    argv = ["equip_primary.py", str(path), "11", "10", key, str(requested), *flags]
+                    with patch.object(sys, "argv", argv), contextlib.redirect_stderr(io.StringIO()):
+                        with self.assertRaises(SystemExit) as error:
+                            equip_primary.main()
+                    self.assertEqual(error.exception.code, 2)
+                    self.assertEqual((path.read_bytes(), previous.read_bytes()), before)
 
     def test_command_preserves_recovery_or_refuses_migrated_save(self):
         command = [sys.executable, "-I", str(self.server / "equip_primary.py"),
