@@ -20,6 +20,7 @@ typedef struct in_event {
     int32_t npointers, ids[MAX_PTRS], button_state;
     float x[MAX_PTRS], y[MAX_PTRS], vscroll, hscroll;
     float axes[19];
+    bool stick_update; // occupies alignment padding
     int64_t time_ns;
 } in_event;
 
@@ -51,67 +52,132 @@ static int64_t now_ns(void) {
     return (int64_t)((double)c.QuadPart * 1e9 / (double)f.QuadPart);
 }
 
-static void push(in_event *e) {
-    if (!g_queue_live) { free(e); return; }  // nobody listening yet
-    e->time_ns = now_ns();
-    AcquireSRWLockExclusive(&g_queue.lock);
-    if (g_queue.pending > 512) {  // the engine stopped reading: drop instead of growing forever
-        ReleaseSRWLockExclusive(&g_queue.lock);
+// Under g_queue.lock, pending events plus reserved releases never exceed
+// the limit. Leave a modifier and two taps room ahead of repeats and drags.
+enum { QUEUE_LIMIT = 512, COMBO_SLOTS = 6 };
+static int reserved_ups;
+static bool keys_down[256]; // Android codes produced by input_keycode_from_vk
+
+// Guarantee one neutral report per moving pad. Also keep room for separate
+// axis stops ahead of scrolls and repeats, but let a second pad start when
+// both can still send a combined stop.
+static int extra_stops;
+
+static bool admit_event(in_event *e, int delta, int *active_axes) {
+    int available = QUEUE_LIMIT - g_queue.pending - reserved_ups;
+    if (active_axes) {
+        int old = *active_axes, next = delta;
+        int change = (next != 0) - (old != 0);
+        if (available < 1 + change) return false;
+        if (old && next == old && e->stick_update && available <= extra_stops) return false;
+        reserved_ups += change;
+        extra_stops += next - old - change;
+        *active_axes = next;
+        return true;
+    }
+    if (e->source == 0x101) {
+        if ((unsigned)e->keycode >= _countof(keys_down)) return false;
+        bool *down = &keys_down[e->keycode];
+        if (e->repeat && (!*down || available <= extra_stops + COMBO_SLOTS)) return false;
+        if (e->action == 1 && !*down) return false;
+        delta = e->action == 1 ? -1 : !*down;
+        if (available < 1 + delta) return false;
+        *down = !e->action;
+    } else if (available < 1 + delta || (!delta && available <= extra_stops)) {
+        return false;
+    }
+    reserved_ups += delta;
+    return true;
+}
+
+// The caller owns button/contact state and advances it only on admission.
+// Caller holds g_queue.lock until both the event and its wakeup are public.
+static bool enqueue_locked(in_event *e, int delta, int *active_axes) {
+    bool release = active_axes ? delta == 0 && *active_axes : delta < 0;
+    if (!g_queue_live && !release && !(e->source == 0x101 && e->action == 1)) {
         free(e);
-        return;
+        return false;
+    }
+    e->time_ns = now_ns();
+    in_event *last = g_queue.tail;
+    bool stick = e->stick_update && g_queue.pending >= QUEUE_LIMIT / 2 &&
+                 last && last->stick_update && last->device == e->device;
+    // A touch move contains all contacts. Replace only a contiguous move
+    // with identical ordered IDs, keeping every finger's latest position.
+    bool drag = e->source == 0x1002 && e->action == 2 &&
+                g_queue.pending + reserved_ups + extra_stops >= QUEUE_LIMIT - COMBO_SLOTS &&
+                last && last->source == e->source && last->action == 2 &&
+                last->npointers == e->npointers && !memcmp(last->ids, e->ids, sizeof e->ids);
+    if (stick || drag) {
+        *last = *e; // the tail already owns its wakeup
+        free(e);
+        return true;
+    }
+    if (!admit_event(e, delta, active_axes)) {
+        free(e);
+        return false;
     }
     if (g_queue.tail) g_queue.tail->next = e; else g_queue.head = e;
     g_queue.tail = e;
     g_queue.pending++;
-    ReleaseSRWLockExclusive(&g_queue.lock);
     uint64_t one = 1;
     shim_fd_write(g_queue.fd, &one, 8);
+    return true;
 }
 
-// ---- producers (window thread) ----
-static float g_last_x, g_last_y;
-static bool g_touching;
+static bool enqueue(in_event *e, int delta, int *active_axes) {
+    AcquireSRWLockExclusive(&g_queue.lock);
+    bool accepted = enqueue_locked(e, delta, active_axes);
+    ReleaseSRWLockExclusive(&g_queue.lock);
+    return accepted;
+}
 
-// The fingers on the screen; an event always has all of them, and says which one it is about.
+// The window and the scripted test producer share one set of touch contacts.
 static struct { int id; float x, y; } g_fingers[MAX_PTRS];
 static int g_nfingers;
 
-static void finger(int id, int action, float x, float y) {  // action: 0 down, 1 up, 2 move
+static bool finger(int id, int action, float x, float y) {
+    AcquireSRWLockExclusive(&g_queue.lock);
     int i = 0;
     while (i < g_nfingers && g_fingers[i].id != id) i++;
-    if (action == 0 ? i < g_nfingers || i == MAX_PTRS : i == g_nfingers) return;
-    if (action == 0) g_fingers[g_nfingers++].id = id;
-    g_fingers[i].x = x;
-    g_fingers[i].y = y;
+    if (action == 0 ? i < g_nfingers || i == MAX_PTRS : i == g_nfingers) {
+        ReleaseSRWLockExclusive(&g_queue.lock);
+        return false;
+    }
     in_event *e = calloc(1, sizeof *e);
-    if (!e) return;
+    if (!e) {
+        ReleaseSRWLockExclusive(&g_queue.lock);
+        return false;
+    }
+    if (action == 0) g_fingers[i].id = id;
+    // The window uses exactly (-1,-1) for capture loss. Other negative
+    // coordinates are real pointer positions outside the captured window.
+    if (!(id == 0 && action == 1 && x == -1 && y == -1)) {
+        g_fingers[i].x = x;
+        g_fingers[i].y = y;
+    }
     e->type = 2;
-    e->source = 0x1002;  // AINPUT_SOURCE_TOUCHSCREEN
+    e->source = 0x1002;
     e->device = 1;
-    // a further finger: AMOTION_EVENT_ACTION_POINTER_DOWN 5 or _UP 6, its index in the second byte
-    e->action = action != 2 && g_nfingers > 1 ? (action + 5) | i << 8 : action;
-    e->npointers = g_nfingers;
-    for (int k = 0; k < g_nfingers; k++) {
+    e->npointers = g_nfingers + (action == 0);
+    // Android reports the departing pointer in its own up event.
+    e->action = action != 2 && e->npointers > 1 ? (action + 5) | i << 8 : action;
+    for (int k = 0; k < e->npointers; k++) {
         e->ids[k] = g_fingers[k].id;
         e->x[k] = g_fingers[k].x;
         e->y[k] = g_fingers[k].y;
     }
-    push(e);
-    if (action == 1) {
+    bool accepted = enqueue_locked(e, action == 0 ? 1 : action == 1 ? -1 : 0, NULL);
+    if (accepted && action == 0) g_nfingers++;
+    if (accepted && action == 1) {
         g_nfingers--;
         memmove(&g_fingers[i], &g_fingers[i + 1], (g_nfingers - i) * sizeof g_fingers[0]);
     }
+    ReleaseSRWLockExclusive(&g_queue.lock);
+    return accepted;
 }
 
-void input_touch(int action, float x, float y) {  // the mouse is finger 0
-    if ((action == 2 || action == 1) && !g_touching) return;
-    if (action == 1 && x < 0) { x = g_last_x; y = g_last_y; }
-    if (action == 0) g_touching = true;
-    if (action == 1) g_touching = false;
-    g_last_x = x;
-    g_last_y = y;
-    finger(0, action, x, y);
-}
+void input_touch(int action, float x, float y) { finger(0, action, x, y); }
 
 // --touch-keys: keys that are fingers on the buttons of the game's touch controls (their default places, for a
 // 1280x720 screen), so that one can walk, jump and shoot at the same time with a keyboard and a mouse.
@@ -138,10 +204,10 @@ bool input_touch_key(unsigned vk, bool down) {  // false: not one of these keys
         float dx = (float)walk[3] - walk[1], dy = (float)walk[2] - walk[0], len = hypotf(dx, dy);
         float x = 200 * sx, y = 560 * sy;
         bool on = walk[0] || walk[1] || walk[2] || walk[3];
-        if (on && !stick) finger(1, 0, x, y);
+        if (on && !stick) stick = finger(1, 0, x, y);
         if (len > 0) x += dx / len * 105 * sx, y += dy / len * 105 * sy;
-        if (on || stick) finger(1, on ? 2 : 1, x, y);
-        stick = on;
+        if (on && stick) finger(1, 2, x, y);
+        if (!on && stick && finger(1, 1, x, y)) stick = false;
         return true;
     }
     for (size_t i = 0; i < _countof(touch_keys); i++) {
@@ -154,6 +220,7 @@ bool input_touch_key(unsigned vk, bool down) {  // false: not one of these keys
 
 void input_scroll(float x, float y, float vscroll) {
     in_event *e = calloc(1, sizeof *e);
+    if (!e) return;
     e->type = 2;
     e->source = 0x2002;  // AINPUT_SOURCE_MOUSE
     e->device = 2;
@@ -162,19 +229,20 @@ void input_scroll(float x, float y, float vscroll) {
     e->x[0] = x;
     e->y[0] = y;
     e->vscroll = vscroll;
-    push(e);
+    enqueue(e, 0, NULL);
 }
 
 void input_key(int keycode, bool down, int repeat) {
     if (!keycode) return;
     in_event *e = calloc(1, sizeof *e);
+    if (!e) return;
     e->type = 1;
     e->source = 0x101;  // AINPUT_SOURCE_KEYBOARD
     e->device = 3;
     e->action = down ? 0 : 1;
     e->keycode = keycode;
     e->repeat = repeat;
-    push(e);
+    enqueue(e, 0, NULL);
 }
 
 // Windows virtual key -> Android AKEYCODE_*
@@ -238,6 +306,7 @@ static const struct { const char *name; WORD mask; int key; } buttons[] = {
 
 typedef struct {
     WORD held;
+    int active_axes;
     float axes[19];
     bool connected;
     ULONGLONG next_poll, ready;
@@ -257,6 +326,35 @@ static float trigger(BYTE value) {
     return value > dead ? (value - dead) / (255.0f - dead) : 0;
 }
 
+static bool full_stick(float x, float y) {
+    // Normalization can round the squared radius slightly below one.
+    return x * x + y * y >= 0.999999f;
+}
+
+// Only merge updates within the same direction and deflection range.
+// A change to any trigger or D-pad axis is a separate event.
+static bool same_stick(float x, float y, float prev_x, float prev_y) {
+    return (x == prev_x || x * prev_x > 0) && (y == prev_y || y * prev_y > 0) &&
+           full_stick(x, y) == full_stick(prev_x, prev_y);
+}
+
+static bool send_axes(int id, pad_state *p, const float *a, int active, bool update) {
+    in_event *e = calloc(1, sizeof *e);
+    if (!e) return false;
+    e->type = 2;
+    e->source = JOYSTICK;
+    e->device = 10 + id;
+    e->action = 2;
+    e->npointers = 1;
+    e->x[0] = a[0];
+    e->y[0] = a[1];
+    memcpy(e->axes, a, sizeof e->axes);
+    e->stick_update = update;
+    if (!enqueue(e, active, &p->active_axes)) return false;
+    memcpy(p->axes, a, sizeof p->axes);
+    return true;
+}
+
 static void pad_events(int id, pad_state *p, XINPUT_GAMEPAD g, bool reset) {
     WORD b = g.wButtons;
     for (size_t i = 0; i < _countof(buttons); i++) {
@@ -269,9 +367,9 @@ static void pad_events(int id, pad_state *p, XINPUT_GAMEPAD g, bool reset) {
         e->device = 10 + id;
         e->keycode = buttons[i].key;
         e->action = !(b & mask);
-        push(e);
+        // Leave rejected changes pending for the next XInput snapshot.
+        if (enqueue(e, (b & mask) ? 1 : -1, NULL)) p->held ^= mask;
     }
-    p->held = b;
     float a[19] = {0};
     stick(&a[0], &a[1], g.sThumbLX, g.sThumbLY, XINPUT_GAMEPAD_LEFT_THUMB_DEADZONE);
     stick(&a[11], &a[14], g.sThumbRX, g.sThumbRY, XINPUT_GAMEPAD_RIGHT_THUMB_DEADZONE);
@@ -280,18 +378,18 @@ static void pad_events(int id, pad_state *p, XINPUT_GAMEPAD g, bool reset) {
     a[17] = trigger(g.bLeftTrigger);
     a[18] = trigger(g.bRightTrigger);
     if (!reset && !memcmp(p->axes, a, sizeof a)) return;
-    in_event *e = calloc(1, sizeof *e);
-    if (!e) return;
-    e->type = 2;
-    e->source = JOYSTICK;
-    e->device = 10 + id;
-    e->action = 2;
-    e->npointers = 1;
-    e->x[0] = a[0];
-    e->y[0] = a[1];
-    memcpy(e->axes, a, sizeof a);
-    memcpy(p->axes, a, sizeof a);
-    push(e);
+    bool update = p->active_axes && !memcmp(a + 15, p->axes + 15, 4 * sizeof(float)) &&
+                  same_stick(a[0], a[1], p->axes[0], p->axes[1]) &&
+                  same_stick(a[11], a[14], p->axes[11], p->axes[14]);
+    int active = update ? p->active_axes :
+        !!a[0] + !!a[1] + !!a[11] + !!a[14] + !!a[15] + !!a[16] + !!a[17] + !!a[18];
+    if (send_axes(id, p, a, active, update) || update || !active || !p->active_axes) return;
+
+    // A simultaneous start may have to wait for the next snapshot.
+    // Use the reserved neutral slot if every previously held axis stopped.
+    for (size_t i = 0; i < _countof(a); ++i)
+        if (p->axes[i] && a[i]) return;
+    send_axes(id, p, (float[19]){0}, 0, false);
 }
 
 // Scripted slot zero uses the same connection delay and state differencing as hardware.
@@ -457,7 +555,12 @@ static SYSV int32_t sh_AInputQueue_getEvent(in_queue *q, in_event **out) {
     *out = e;
     return 0;
 }
-static SYSV int32_t sh_AInputQueue_hasEvents(in_queue *q) { return q->head ? 1 : 0; }
+static SYSV int32_t sh_AInputQueue_hasEvents(in_queue *q) {
+    AcquireSRWLockShared(&q->lock);
+    bool ready = q->head != NULL;
+    ReleaseSRWLockShared(&q->lock);
+    return ready;
+}
 static SYSV int32_t sh_AInputQueue_preDispatchEvent(in_queue *q, in_event *e) { return 0; }  // no IME
 static SYSV void sh_AInputQueue_finishEvent(in_queue *q, in_event *e, int handled) {
     static volatile long n;
