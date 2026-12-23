@@ -196,26 +196,55 @@ CONTENT_DIR = os.path.join(ROOT, "runtime", "server_content")
 DUMP_PATCH_DIR = os.path.join(ROOT, "dump", "data", "com.netease.g108na", "files", "LocalData", "Patch")
 
 
+def _safe_rel(path):
+    """Split a URL path into safe relative segments, or return None on any traversal/escape."""
+    if not path or "\\" in path or ":" in path or "\x00" in path:
+        return None
+    segs = [seg for seg in path.split("/") if seg]
+    if not segs or any(not seg.strip(" .") for seg in segs):
+        return None
+    return segs
+
+
+def _confined_file(root, *segs):
+    """Return joined file path under root if it exists and stays strictly within root."""
+    f = os.path.join(root, *segs)
+    if not os.path.isfile(f):
+        return None
+    base = os.path.abspath(root)
+    cand = os.path.abspath(f)
+    try:
+        if os.path.commonpath([base, cand]) != base or cand == base:
+            return None
+    except ValueError:
+        return None
+    return f
+
+
 def cdn_file(host, path):
     """Local file for a CDN URL, or None. runtime/server_content/<host>/<path> wins; otherwise
     g108na.update.easebar.com/pl/Global_<name> is the copy the game saved as LocalData/Patch/<name>."""
-    rel = path.lstrip("/").replace("/", os.sep)
-    if ".." in rel.split(os.sep):
+    if (not isinstance(host, str) or not isinstance(path, str)
+            or not host.strip(" .") or "/" in host or "\\" in host or ":" in host or "\x00" in host):
         return None
-    f = os.path.join(CONTENT_DIR, host, rel)
-    if os.path.isfile(f):
-        return f
-    if host.endswith(".update.easebar.com") and path.startswith("/pl/Global_"):
-        f = os.path.join(DUMP_PATCH_DIR, path[len("/pl/Global_"):])
-        if os.path.isfile(f):
+    segs = _safe_rel(path.lstrip("/"))
+    if segs is not None:
+        f = _confined_file(CONTENT_DIR, host, *segs)
+        if f is not None:
             return f
+    if host.endswith(".update.easebar.com") and path.startswith("/pl/Global_"):
+        suffix = path[len("/pl/Global_"):]
+        if suffix and not suffix.startswith("/"):
+            segs = _safe_rel(suffix)
+            if segs is not None:
+                return _confined_file(DUMP_PATCH_DIR, *segs)
     return None
 
 
 def route(host, method, path, headers, body):
     """(status, content_type, body) for a request, or None for 404. Grows as we learn the protocol."""
     p = path.split("?", 1)[0]
-    f = cdn_file(host, p)
+    f = cdn_file(host, p) if method == "GET" else None
     if f and method == "GET":
         with open(f, "rb") as fh:
             return 200, "application/octet-stream", fh.read()
