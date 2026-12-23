@@ -83,8 +83,25 @@ seen = db.profile.read(role_id).system("example").get("seen", False)
 A changed save checks the expected bytes under an OS lock, flushes a
 previous copy and atomically replaces the primary. Repeating unchanged
 data rechecks the current bytes without taking the writer lock or rotating
-history. A direct save has one final check. External transaction callbacks
-also get a freshness check before they run.
+history. Each write attempt has one final check. External transaction
+callbacks also get a freshness check before they run.
+
+There is one exception to rejecting a stale direct save. If its entire
+change advances `showedSeasonID` on one existing role, the writer reloads
+the validated file and keeps the higher value. It never retries a callback.
+A newer marker already on disk needs no replacement. Otherwise a single
+retry uses the same lock and expected-byte check. A second race, a missing
+role, a regressed generation or an unrelated local edit stops the save.
+The gate announces the stored marker only after success.
+
+An existing legacy `.tmp` beside a readable primary prevents changed
+commits with `FileExistsError`. Leave the temporary and both generations
+intact for inspection. The stable `.lock` sidecar is expected even after a
+writer exits. Contention raises `Conflict` without waiting or retrying.
+Only cooperating writers use this lock. After a failed direct save the
+held avatar is restored to the last validated snapshot. Revalidate and
+resubmit the intended action explicitly after the problem is resolved.
+Calling `save()` alone cannot replay a failed edit.
 
 On `Conflict`, reopen and revalidate the action. Use `db.profile.refresh()`
 only at a clean boundary with no pending edits. Never alternate the shared

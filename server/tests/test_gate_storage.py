@@ -358,6 +358,166 @@ class GateStorageTest(unittest.TestCase):
             db.award_team_xp(FIRST, "first", 5)
         self.assertEqual(self.path.read_bytes(), before)
 
+    def season_pair(self):
+        db = self.gate.DB
+        for role in (FIRST, SECOND):
+            db.add_avatar(dict(roleid=role, showedSeasonID=0, extra=[False, 1]))
+        # Establish the normal roster defaults before either writer opens.
+        held = db.avatars()[FIRST]
+        db.save()
+        receiver = SimpleNamespace(avatar=held, set_props=Mock())
+        return db, receiver, CharacterStore(self.path)
+
+    def test_stale_season_keeps_new_xp_other_role_equipment_and_exact_previous(self):
+        db, receiver, peer = self.season_pair()
+        self.assertTrue(peer.award_team_xp(FIRST, "advance", 17))
+        self.assertTrue(peer.grant_and_equip_primary(SECOND, 1, "item", 430))
+        before = self.path.read_bytes()
+        self.gate.GateSession.cs_Season__SetShowedSeason(receiver, None)
+        receiver.set_props.assert_called_once_with(None, {"Season_showedSeasonID": self.gate.SEASON})
+        self.assertIs(db.avatars()[FIRST], receiver.avatar)
+        self.assertEqual(receiver.avatar["teamExp"], 17)
+        self.assertEqual(store.sidecar(self.path, ".previous").read_bytes(), before)
+        other = self.reopen()
+        self.assertEqual(other.avatars()[FIRST]["showedSeasonID"], self.gate.SEASON)
+        self.assertEqual(other.primary_weapon(SECOND, 1), ("item", 430))
+        self.assertFalse(other.award_team_xp(FIRST, "advance", 999))
+        self.assertEqual(other.avatars()[FIRST]["teamExp"], 17)
+
+    def test_higher_season_on_disk_wins_without_replacing_or_announcing_a_lower_value(self):
+        db, receiver, peer = self.season_pair()
+        higher = self.gate.SEASON + 2
+        peer.avatars()[FIRST]["showedSeasonID"] = higher
+        peer.save()
+        before = self.path.read_bytes()
+        with patch.object(os, "replace", side_effect=AssertionError("unexpected replacement")):
+            self.gate.GateSession.cs_Season__SetShowedSeason(receiver, None)
+            self.gate.GateSession.cs_Season__SetShowedSeason(receiver, None)
+        self.assertEqual(self.path.read_bytes(), before)
+        self.assertEqual(receiver.avatar["showedSeasonID"], higher)
+        self.assertIs(receiver.avatar, db.avatars()[FIRST])
+        self.assertEqual(receiver.set_props.call_count, 2)
+        for call in receiver.set_props.call_args_list:
+            self.assertEqual(call.args, (None, {"Season_showedSeasonID": higher}))
+
+    def test_mixed_stale_season_or_invalid_marker_cannot_overwrite_a_newer_save(self):
+        db, receiver, peer = self.season_pair()
+        peer.award_team_xp(FIRST, "advance", 17)
+        before = self.path.read_bytes()
+        for case in ("unrelated", "boolean", "another role", "settings", True, -1, "6", None):
+            with self.subTest(case=case), self.assertRaises(Conflict):
+                receiver.avatar["showedSeasonID"] = 6
+                if case == "unrelated":
+                    receiver.avatar["guides"] = [2]
+                elif case == "boolean":
+                    receiver.avatar["extra"][0] = 0
+                elif case == "another role":
+                    db.avatars()[SECOND]["showedSeasonID"] = 7
+                elif case == "settings":
+                    db.data["lightkeeper_progress"]["settings"]["new"] = 1
+                else:
+                    receiver.avatar["showedSeasonID"] = case
+                db.save()
+            self.assertEqual(self.path.read_bytes(), before)
+            self.assertEqual(receiver.avatar["showedSeasonID"], 0)
+        self.assertTrue(db.profile.refresh())
+        self.assertIs(receiver.avatar["extra"][0], False)
+        self.assertEqual(receiver.avatar["teamExp"], 17)
+
+    def test_lost_role_torn_file_or_newer_invalid_marker_cannot_be_replayed(self):
+        original = {"avatars": {FIRST: {"roleid": FIRST, "showedSeasonID": 3}}}
+        for latest in ({"avatars": {}}, {"avatars": {FIRST: {"roleid": SECOND}}},
+                       {"avatars": {FIRST: {"roleid": FIRST, "showedSeasonID": True}}},
+                       {"avatars": {FIRST: {"roleid": FIRST, "showedSeasonID": -1}}}, None):
+            with self.subTest(latest=latest):
+                self.path.write_text(json.dumps(original), encoding="utf8")
+                stale = CharacterStore(self.path)
+                stale.avatars()[FIRST]["showedSeasonID"] = 6
+                raw = json.dumps(latest).encode() if latest is not None else b'{"avatars":'
+                self.path.write_bytes(raw)
+                with self.assertRaises((Conflict, InvalidSave)):
+                    stale.save()
+                self.assertEqual(self.path.read_bytes(), raw)
+
+    def test_preexisting_temporary_save_blocks_changes_without_rotating_history(self):
+        db, receiver, peer = self.season_pair()
+        previous = store.sidecar(self.path, ".previous")
+        pending = Path(str(self.path) + ".tmp")
+        pending.write_bytes(b"unresolved")
+        before = self.path.read_bytes(), previous.read_bytes()
+        self.assertFalse(db.save())
+        with self.assertRaises(FileExistsError):
+            self.gate.GateSession.cs_Season__SetShowedSeason(receiver, None)
+        with self.assertRaises(FileExistsError):
+            peer.award_team_xp(FIRST, "credit", 17)
+        receiver.set_props.assert_not_called()
+        self.assertEqual(receiver.avatar["showedSeasonID"], 0)
+        self.assertEqual(pending.read_bytes(), b"unresolved")
+        self.assertEqual((self.path.read_bytes(), previous.read_bytes()), before)
+        pending.rename(self.root / "held-by-test")
+        self.gate.GateSession.cs_Season__SetShowedSeason(receiver, None)
+        self.assertEqual(self.reopen().avatars()[FIRST]["showedSeasonID"], self.gate.SEASON)
+
+    def test_second_race_stops_season_retry_and_never_loses_the_new_writer(self):
+        db, receiver, peer = self.season_pair()
+        peer.award_team_xp(FIRST, "advance", 17)
+        commit = store.commit
+        attempts = []
+
+        def race(path, snapshot, draft, *args):
+            if draft["_game"]["avatars"][FIRST]["showedSeasonID"] == self.gate.SEASON:
+                attempts.append(snapshot)
+                if len(attempts) == 2:
+                    peer.grant_and_equip_primary(SECOND, 1, "item", 430)
+            return commit(path, snapshot, draft, *args)
+
+        with patch.object(store, "commit", side_effect=race), self.assertRaises(Conflict):
+            self.gate.GateSession.cs_Season__SetShowedSeason(receiver, None)
+        self.assertEqual(len(attempts), 2)
+        receiver.set_props.assert_not_called()
+        self.assertEqual(receiver.avatar["showedSeasonID"], 0)
+        self.assertTrue(db.profile.refresh())
+        self.assertEqual(db.primary_weapon(SECOND, 1), ("item", 430))
+        self.assertEqual(receiver.avatar["teamExp"], 17)
+        self.assertEqual(receiver.avatar["showedSeasonID"], 0)
+
+    def test_failed_season_retry_restores_newer_state_until_explicit_resubmission(self):
+        db, receiver, peer = self.season_pair()
+        peer.award_team_xp(FIRST, "credit", 17)
+        before = self.path.read_bytes()
+        replace = os.replace
+
+        def stop_primary(source, target):
+            if Path(target) == self.path:
+                raise OSError("simulated interruption")
+            replace(source, target)
+
+        with patch.object(os, "replace", side_effect=stop_primary), self.assertRaises(OSError):
+            self.gate.GateSession.cs_Season__SetShowedSeason(receiver, None)
+        receiver.set_props.assert_not_called()
+        self.assertEqual(receiver.avatar["teamExp"], 17)
+        self.assertEqual(receiver.avatar["showedSeasonID"], 0)
+        self.assertFalse(db.save())
+        self.assertEqual(self.path.read_bytes(), before)
+        self.assertEqual(store.sidecar(self.path, ".previous").read_bytes(), before)
+        self.gate.GateSession.cs_Season__SetShowedSeason(receiver, None)
+        self.assertEqual(self.reopen().avatars()[FIRST]["showedSeasonID"], self.gate.SEASON)
+
+    def test_busy_writer_does_not_retry_or_report_an_unsaved_season(self):
+        db, receiver, peer = self.season_pair()
+        peer.award_team_xp(FIRST, "credit", 17)
+        before = self.path.read_bytes()
+        with store.exclusive(self.path), patch.object(store, "exclusive", wraps=store.exclusive) as lock:
+            with self.assertRaises(Conflict):
+                self.gate.GateSession.cs_Season__SetShowedSeason(receiver, None)
+            self.assertEqual(lock.call_count, 1)
+        receiver.set_props.assert_not_called()
+        self.assertEqual(receiver.avatar["showedSeasonID"], 0)
+        self.assertEqual(self.path.read_bytes(), before)
+        self.gate.GateSession.cs_Season__SetShowedSeason(receiver, None)
+        self.assertEqual(receiver.avatar["teamExp"], 17)
+        self.assertEqual(receiver.avatar["showedSeasonID"], self.gate.SEASON)
+
     def test_repeat_and_stale_saves_preserve_primary_and_recovery(self):
         db = self.gate.DB
         db.add_avatar(dict(roleid=FIRST, name="one"))

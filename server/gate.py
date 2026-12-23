@@ -849,9 +849,12 @@ class GateSession(prologue.Prologue, quests.Handlers):
     def cs_Season__SetShowedSeason(self, eid, *rest):
         """The start screen of the season has opened (SeasonS4Component.PopSeasonHud). It comes back
         after every login and travel while Season_showedSeasonID is lower than Season_seasonID."""
-        self.avatar["showedSeasonID"] = SEASON
+        seen = self.avatar.get("showedSeasonID", 0)
+        if type(seen) is not int or seen < 0:
+            raise ValueError("Invalid saved season marker")
+        self.avatar["showedSeasonID"] = max(SEASON, seen)
         DB.save()
-        self.set_props(eid, {"Season_showedSeasonID": SEASON})
+        self.set_props(eid, {"Season_showedSeasonID": self.avatar["showedSeasonID"]})
 
     def cs_Guide__RecordGuidanceProgress(self, eid, guide, *rest):
         """The player has followed a guide (GuideInfo), such as the first look at the Black Market.
