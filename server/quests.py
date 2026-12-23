@@ -209,6 +209,8 @@ class Quests:
 
     def finish(self, quest, node_id):
         """The player has done a step."""
+        if not self.can_guide(quest):
+            return
         saved = self.active().get(str(quest))
         if saved is None or saved["node"] != node_id:  # it tells us again until it has the next one
             return
@@ -326,19 +328,28 @@ class Quests:
         self.session.set_attr(self.session.avatar_id, ["Dialog_dialogData", dialog], None)
         # Only the published choice may finish. finish checks the original node.
         quest, node_id = self.talks.pop(dialog)
-        if script(quest):
+        if self.can_guide(quest):
             self.finish(quest, node_id)
 
     # ---- the other steps ----
     def event(self, name, **facts):
         """Something has happened that a TaskTargetListen may wait for (TargetListenData)."""
         for quest in map(int, list(self.active())):
-            if not script(quest) or "targetID" not in self.node(quest)["Param"]:
+            if not self.can_guide(quest) or "targetID" not in self.node(quest)["Param"]:
                 continue
             saved, wanted = self.active()[str(quest)], listener(self.node(quest)["Param"]["targetID"])
             if wanted.get("listenEvent") == name and all(facts.get(k) == v for k, v in wanted.get("condition", {}).items()):
-                saved["count"] = saved.get("count", 0) + 1
-                gate.DB.save()
+                had, previous = "count" in saved, saved.get("count")
+                saved["count"] = (previous or 0) + 1
+                try:
+                    gate.DB.save()
+                except Exception:
+                    if had:
+                        saved["count"] = previous
+                    else:
+                        saved.pop("count", None)
+                    raise
+                saved = self.active()[str(quest)]
                 self.session.set_attr(self.session.avatar_id, ["Task_taskData", quest], self.record(quest))
                 self.call("Task.UpdateTaskNodeFromServer", quest, saved["node"], {"customData": self.custom(quest)})
 
@@ -368,7 +379,7 @@ class Quests:
 class Handlers:
     """The client's calls about quests, for GateSession."""
     def cs_Task__TryFinishTaskNode(self, eid, quest, node, *rest):
-        if str(quest) in self.quests.active() and script(quest):
+        if self.quests.can_guide(quest):
             kind = self.quests.node(quest)["Type"]
             if kind in ("TaskTargetPos", "TaskTargetListen"):  # the others are for us to say
                 self.quests.finish(quest, node)
@@ -376,8 +387,16 @@ class Handlers:
     def cs_Task__SetTopTask(self, eid, quest, *rest):
         if quest and not self.quests.can_guide(quest):
             return
+        had, previous = "topTask" in self.avatar, self.avatar.get("topTask")
         self.avatar["topTask"] = quest
-        gate.DB.save()
+        try:
+            gate.DB.save()
+        except Exception:
+            if had:
+                self.avatar["topTask"] = previous
+            else:
+                self.avatar.pop("topTask", None)
+            raise
         self.set_props(self.avatar_id, {"Task_topTask": quest})
 
     def cs_Task__TryTeleport(self, eid, quest, *rest):

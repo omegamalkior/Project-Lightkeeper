@@ -19,9 +19,10 @@ class QuestTransitionTests(unittest.TestCase):
             },
         }
         self.commits = []
+        self.tables = {}
         self.store = Row(save=self.save)
         gate = Row(DB=self.store, game_table=lambda name: self.graph)
-        with patch.dict(sys.modules, {"gate": gate, "combat": Row(table=lambda name: {})}):
+        with patch.dict(sys.modules, {"gate": gate, "combat": Row(table=lambda name: self.tables.get(name, {}))}):
             self.code = runpy.run_path(str(Path(__file__).resolve().parents[1] / "quests.py"))
         self.task = self.code["FIRST"]
         self.key = str(self.task)
@@ -55,11 +56,12 @@ class QuestTransitionTests(unittest.TestCase):
 
     def reject(self, action):
         before = deepcopy(self.actor.avatar)
-        prior = self.calls(), len(self.commits)
+        prior = (self.calls(), len(self.commits), self.actor.set_attr.call_count, self.actor.set_props.call_count)
         with patch.object(self.store, "save", side_effect=OSError("fixture write failed")):
             with self.assertRaises(OSError):
                 action()
-        self.assertEqual((self.calls(), len(self.commits)), prior)
+        self.assertEqual((self.calls(), len(self.commits), self.actor.set_attr.call_count,
+                          self.actor.set_props.call_count), prior)
         self.assertEqual(self.actor.avatar, before)
 
     def test_early_repeated_and_late_nodes(self):
@@ -139,6 +141,56 @@ class QuestTransitionTests(unittest.TestCase):
         self.assertEqual(self.actor.avatar["questsDone"][self.key], 1)
         self.assertEqual(self.calls(), [])
         self.assertEqual(len(self.commits), boundary + 1)
+
+    def test_failed_listen_event_rolls_back_count_and_retries_once(self):
+        self.graph["NodeData"]["one"] = {
+            "Type": "TaskTargetListen", "Param": {"idx": 7, "targetID": 99}, "Output": {"__out__": ["two"]}}
+        self.tables["TargetListenData"] = {
+            "99": {"listenEvent": "ChangeEquip", "condition": {"itemID": 555}, "targetValue": 2}}
+        self.start()
+        self.reject(lambda: self.q.event("ChangeEquip", itemID=555))
+        self.assertNotIn("count", self.actor.avatar["quests"][self.key])
+        self.q.event("ChangeEquip", itemID=555)
+        self.assertEqual(self.commits[-1]["quests"][self.key]["count"], 1)
+        self.assertEqual(self.calls().count("Task.UpdateTaskNodeFromServer"), 1)
+        self.reject(lambda: self.q.event("ChangeEquip", itemID=555))
+        self.assertEqual(self.actor.avatar["quests"][self.key]["count"], 1)
+        self.q.event("ChangeEquip", itemID=555)
+        self.assertEqual(self.commits[-1]["quests"][self.key]["count"], 2)
+        self.assertEqual(self.q.custom(self.task), {"targetProcess": {99: 2}, "waitHud": 1})
+
+    def test_malformed_or_retired_rows_ignored_by_event_and_finish(self):
+        self.graph["NodeData"]["one"] = {
+            "Type": "TaskTargetListen", "Param": {"idx": 7, "targetID": 99}, "Output": {"__out__": ["two"]}}
+        self.tables["TargetListenData"] = {
+            "99": {"listenEvent": "ChangeEquip", "condition": {"itemID": 555}, "targetValue": 1}}
+        for bad in ({"node": "retired", "done": []}, {"node": "one"}, {"done": []}, None):
+            with self.subTest(bad=bad):
+                self.commits.clear()
+                self.open({"quests": {"99999": deepcopy(bad)}, "questsDone": {}})
+                self.q.take(self.task)
+                self.q.arrive()
+                before_bad = deepcopy(self.actor.avatar["quests"]["99999"])
+                commits_before = len(self.commits)
+                self.code["Handlers"].cs_Task__TryFinishTaskNode(self.actor, "fixture", 99999, "retired", {})
+                self.q.finish(99999, "retired")
+                self.assertEqual(len(self.commits), commits_before)
+                self.q.event("ChangeEquip", itemID=555)
+                self.assertEqual(self.actor.avatar["quests"]["99999"], before_bad)
+                self.assertEqual(self.commits[-1]["quests"][self.key]["count"], 1)
+
+    def test_failed_top_task_selection_rolls_back(self):
+        self.start()
+        self.q.accept(self.task + 1)
+        self.assertEqual(self.actor.avatar["topTask"], self.task)
+        self.reject(lambda: self.code["Handlers"].cs_Task__SetTopTask(self.actor, "fixture", self.task + 1))
+        self.assertEqual(self.actor.avatar["topTask"], self.task)
+        self.actor.avatar.pop("topTask")
+        self.reject(lambda: self.code["Handlers"].cs_Task__SetTopTask(self.actor, "fixture", self.task))
+        self.assertNotIn("topTask", self.actor.avatar)
+        self.code["Handlers"].cs_Task__SetTopTask(self.actor, "fixture", self.task + 1)
+        self.assertEqual(self.commits[-1]["topTask"], self.task + 1)
+        self.actor.set_props.assert_called_with("fixture", {"Task_topTask": self.task + 1})
 
 
 if __name__ == "__main__":
