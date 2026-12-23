@@ -120,6 +120,16 @@ class Enemies:
 
     def leave(self):
         """The player travels. The client drops the enemies by itself."""
+        # A hit may arrive before the next map's arrival callback.
+        session = self.session
+        session.combat.bullets.clear()
+        session.combat.enemies.clear()
+        for group in self.groups:
+            for enemy in group.members:
+                session.monsters.pop(enemy.eid, None)
+                session.places.pop(enemy.eid, None)
+                session.guids.pop(enemy.eid, None)
+                session.in_space.pop(enemy.eid, None)
         self.groups = []
 
     def arrive(self):
