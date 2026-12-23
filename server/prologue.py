@@ -66,7 +66,12 @@ DOORS = {(-498.6, 98.6, 553.4): (-472.9, 108.5, 587.3), (-499.9, 98.6, 556.6): (
 
 def checkpoint(step):
     """The checkpoint at a saved step, or the last one before it: STORY can have changed since the character was saved."""
-    return max(i for i, s in enumerate(STORY[:step + 1]) if "back" in s)
+    if type(step) is not int or step < 0:
+        return 0
+    for i in range(min(step, len(STORY) - 1), -1, -1):
+        if "back" in STORY[i]:
+            return i
+    return 0
 
 
 def door(place):
@@ -267,6 +272,8 @@ class Prologue:
     def next_step(self, number=None, *, restoring=False):
         """Go on to the next step of STORY (or to step `number`)."""
         number = self.step + 1 if number is None else number
+        if type(number) is not int or number < 0:
+            return
         if number >= len(STORY):
             self.finish()
             return
@@ -346,17 +353,23 @@ class Prologue:
         self.log("prologue: end of the story")
         self.entity_call("OnKickout", "M2Done", eid=self.avatar_id)
 
+    def _schedule(self, seconds, step, what):
+        """A timer belongs to the active role and checkpoint that scheduled it."""
+        avatar = self.avatar
+        checkpoint = avatar.get("prologue_step")
+
+        def run():
+            if (self.step == step and self.avatar is avatar
+                    and avatar.get("prologue_step") == checkpoint
+                    and self._active_prologue()):
+                what()
+
+        asyncio.get_running_loop().call_later(seconds, run)
+
     def later(self, seconds, step, what):
         """A timer belongs to the role and checkpoint that scheduled it."""
         if seconds:
-            avatar = self.avatar
-            checkpoint = avatar.get("prologue_step")
-
-            def run():
-                if self.step == step and self.avatar is avatar and avatar.get("prologue_step") == checkpoint:
-                    what()
-
-            asyncio.get_running_loop().call_later(seconds, run)
+            self._schedule(seconds, step, what)
 
     def play_movie(self, movie):
         """The client listens to the fields of Movie_curMovie, not to the property. movieType 0 is a TimelineMovieData key."""
@@ -392,7 +405,7 @@ class Prologue:
             self.back, self.floor = step.get("back", self.back), step.get("floor", self.floor)
             self.zev_at = step.get("zev", self.zev_at)
             if "gun" in step:  # one after the other: each has to be drawn
-                asyncio.get_running_loop().call_later(wait, self.give_weapon, step["gun"])
+                self._schedule(wait, number, functools.partial(self.give_weapon, step["gun"]))
                 wait += 4
             if "skill" in step:
                 self.learn(step["skill"])
@@ -433,18 +446,20 @@ class Prologue:
         if 4 not in info:
             return
         at = gate.pb_parse(info[4][0])
-        self.position = tuple(gate.pb_float(at[i][0]) if i in at else 0.0 for i in (1, 2, 3))
-        yaw = gate.pb_parse(info[5][0]) if 5 in info else {}
-        self.yaw = gate.pb_float(yaw[1][0]) if 1 in yaw else 0.0
+        self.position = (gate.pb_float(at[1][0]) if 1 in at else 0.0,
+                         gate.pb_float(at[2][0]) if 2 in at else 0.0,
+                         gate.pb_float(at[3][0]) if 3 in at else 0.0)
+        self.yaw = gate.pb_float(yaw[1][0]) if 5 in info and 1 in (yaw := gate.pb_parse(info[5][0])) else 0.0
         if os.environ.get("DRGATE_CONSOLE"):
             self.log(f"position {self.position} {self.yaw}")
-        step = STORY[self.step] if 0 <= self.step < len(STORY) else {}
         if self.position[1] < self.floor and self.back and time.monotonic() > self.fell + 2:
             self.log("prologue: fell, back to the last checkpoint")
             self.fell = time.monotonic()
             self.teleport(*self.back)
-        elif self._step_open() and "go" in step and math.dist(self.position, step["at"]) < step.get("range", 4):
-            self.next_step()
+        elif self._step_open():
+            step = STORY[self.step]
+            if "go" in step and math.dist(self.position, step["at"]) < step.get("range", 4):
+                self.next_step()
 
     def teleport(self, position, yaw=0.0):
         self.position, self.arrived = tuple(position), False

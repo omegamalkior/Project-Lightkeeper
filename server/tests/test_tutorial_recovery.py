@@ -541,6 +541,85 @@ class TutorialRecovery(unittest.TestCase):
                     restored.remove_entity.assert_not_called()
                     self.assertEqual((restored.helpers, restored.to_come), (["held"], ["waiting"]))
 
+    def test_resume_weapon_draws_respect_stale_checkpoint_and_role_switch(self):
+        with patch.object(self.gate.prologue, "STORY", self.real_story):
+            for mode in ("season_change", "role_switch", "finished", "active"):
+                with self.subTest(mode=mode):
+                    self.avatar.update(login_step=10, prologue_step=23, showedSeasonID=0)
+                    self.db.save()
+                    if "43" not in self.db.data["avatars"]:
+                        self.db.add_avatar(dict(roleid="43", login_step=10, showedSeasonID=0))
+                    other = self.db.data["avatars"]["43"]
+                    restored = player(self.gate, self.avatar)
+                    del restored.later
+                    restored.set_attr, restored.move_zev = Mock(), Mock()
+                    scheduled = []
+                    loop = Mock()
+                    loop.call_later.side_effect = lambda delay, fn, *args: scheduled.append((delay, fn, args))
+                    with patch.object(self.gate.prologue.asyncio, "get_running_loop", return_value=loop):
+                        restored.cs_Space__OnTeleportDoneSec(1)
+                    self.assertEqual([d for d, _, _ in scheduled], [0, 4, 8])
+                    if mode == "season_change":
+                        peer = self.gate.GateDb(str(self.path))
+                        peer.data["avatars"]["42"]["prologue_step"] = 22
+                        peer.save()
+                        restored.cs_Season__SetShowedSeason(1)
+                    elif mode == "role_switch":
+                        restored.avatar = other
+                    elif mode == "finished":
+                        self.avatar["login_step"] = self.gate.LOGIN_STEP_M2DONE
+                    for _, fn, args in scheduled[:2]:  # delayed rifle + launcher draws
+                        fn(*args)
+                    if mode == "active":
+                        self.assertEqual(restored.slot, "energy")
+                        self.assertEqual(set(restored.ammo), {"kinetic", "energy"})
+                        self.assertEqual(restored.entity_call.call_count, 2)
+                    else:
+                        self.assertEqual(restored.slot, "")
+                        self.assertEqual(restored.ammo, {})
+                        restored.set_attr.assert_not_called()
+                        restored.entity_call.assert_not_called()
+
+    def test_checkpoint_and_next_step_reject_negative_or_malformed_indices(self):
+        with patch.object(self.gate.prologue, "STORY", self.real_story):
+            for bad in (-2, -1, True, False, "5", 3.5, None):
+                with self.subTest(bad=bad):
+                    self.assertEqual(self.gate.prologue.checkpoint(bad), 0)
+            self.assertEqual(self.gate.prologue.checkpoint(0), 0)
+            self.assertEqual(self.gate.prologue.checkpoint(3), 3)
+            self.assertEqual(self.gate.prologue.checkpoint(18), 17)
+            self.assertEqual(self.gate.prologue.checkpoint(999), 35)
+            session = player(self.gate, self.avatar)
+            session.set_attr = Mock()
+            for bad_step in (-1, -5, True):
+                session.next_step(bad_step)
+            self.assertEqual(session.step, -1)
+            session.set_attr.assert_not_called()
+            session.entity_call.assert_not_called()
+
+    def test_concurrent_conflict_rolls_back_and_retries_after_refresh(self):
+        self.avatar.update(login_step=10, prologue_step=0, showedSeasonID=1)
+        self.db.save()
+        session = player(self.gate, self.avatar)
+        session.next_step(0)
+        session.helpers, session.to_come = ["held"], ["waiting"]
+        session.remove_entity = Mock()
+        peer = self.gate.GateDb(str(self.path))
+        peer.data["avatars"]["42"]["showedSeasonID"] = 99
+        peer.save()
+        with self.assertRaises(self.gate.Conflict):
+            session.next_step(1)
+        self.assertIs(self.db.data["avatars"]["42"], self.avatar)
+        self.assertEqual((session.step, self.avatar["prologue_step"]), (0, 0))
+        self.assertEqual((session.helpers, session.to_come), (["held"], ["waiting"]))
+        session.remove_entity.assert_not_called()
+        self.assertTrue(self.db.profile.refresh())
+        self.assertEqual(self.avatar["showedSeasonID"], 99)
+        session.next_step(1)
+        saved = json.loads(self.path.read_bytes())["avatars"]["42"]
+        self.assertEqual((saved["prologue_step"], saved["showedSeasonID"]), (1, 99))
+        session.remove_entity.assert_called_once_with("held")
+
     def test_restart_from_checkpoint_and_again_at_role_choice(self):
         # First process reaches a checkpoint. Each restart imports a fresh store.
         self.session.next_step(1)
