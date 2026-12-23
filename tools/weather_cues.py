@@ -30,18 +30,29 @@ def _reject_constant(_):
     raise ValueError("invalid JSON number")
 
 
-def _timestamp(value):
+def _timestamp(value, _isfinite=math.isfinite, _decimal=Decimal):
     """Avoid grouping distinct JSON times under a rounded numeric key."""
-    if type(value) not in (int, float, Decimal) or not math.isfinite(value):
-        raise ValueError("expected a finite time")
-    if type(value) is not Decimal:
+    kind = type(value)
+    if kind is int:
+        if value.bit_length() > 1023:
+            try:
+                if not _isfinite(value):
+                    raise ValueError("expected a finite time")
+            except OverflowError as exc:
+                raise ValueError("expected a finite time") from exc
         return value
-    if value == value.to_integral_value():
-        return int(value)
-    number = float(value)
-    if Decimal(str(number)) != value:
-        raise ValueError("timestamp loses decimal precision")
-    return number
+    if kind is _decimal:
+        number = float(value)
+        if not _isfinite(number):
+            raise ValueError("expected a finite time")
+        if number.is_integer() and value == value.to_integral_value():
+            return int(value)
+        if _decimal(str(number)) != value:
+            raise ValueError("timestamp loses decimal precision")
+        return number
+    if kind is float and _isfinite(value):
+        return 0 if value == 0.0 else value
+    raise ValueError("expected a finite time")
 
 
 def _disabled(item, props):

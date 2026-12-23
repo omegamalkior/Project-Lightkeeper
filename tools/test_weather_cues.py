@@ -5,6 +5,7 @@ import json
 import sys
 import unittest
 from contextlib import redirect_stderr, redirect_stdout
+from decimal import Decimal
 from unittest.mock import patch
 
 from tools.weather_cues import main, summarize
@@ -151,6 +152,25 @@ class VolumeCueTests(unittest.TestCase):
                 self.assertEqual(ex.exception.code, 2)
                 self.assertNotIn("private", out.getvalue() + err.getvalue())
                 self.assertIn("--help", err.getvalue())
+
+    def test_negative_zero_and_direct_boundaries(self):
+        first = summarize(track(cue(-0.0, True), cue(0, False)))["cues"]
+        second = summarize(track(cue(0, False), cue(-0.0, True)))["cues"]
+        self.assertEqual(first, second)
+        self.assertEqual(first[0]["time"], 0)
+        self.assertIs(type(first[0]["time"]), int)
+        self.assertEqual(first[0]["kind"], "conflict")
+        for bad in (1 << 1024, -(1 << 1024), float("inf"), float("-inf"),
+                    Decimal("sNaN"), Decimal("1e309"), Decimal("-1e-324"),
+                    Decimal("9007199254740991.5")):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                summarize(track(cue(bad, True)))
+        exact = summarize(track(cue(Decimal("-9007199254740993.0"), True),
+                                cue(Decimal("4503599627370495.5"), False),
+                                cue(Decimal("5e-324"), True)))["cues"]
+        self.assertEqual([c["time"] for c in exact],
+                         [-9007199254740993, 5e-324, 4503599627370495.5])
+        self.assertIs(type(exact[0]["time"]), int)
 
 
 if __name__ == "__main__":
