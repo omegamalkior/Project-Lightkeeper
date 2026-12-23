@@ -32,7 +32,7 @@ The current quest module advanced guidance from X = 12 to X = 42, ignored the pr
 
 ## Companion panel on the separate trial branch
 
-Use the [trial checkout](https://github.com/omegamalkior/Project-Lightkeeper/tree/1841c1299e0d948efea2f0ee6fb263299402b79a) for the panel tests. The [journal](https://github.com/omegamalkior/Project-Lightkeeper/blob/1841c1299e0d948efea2f0ee6fb263299402b79a/server/ikora_journal.py#L165-L180) also supplies the current node and step index. A panel reading cannot establish that the player saw the same target in the world.
+Use the [trial checkout](https://github.com/omegamalkior/Project-Lightkeeper/tree/0f23c607e415a3693ebeae420bc8db962f92c980) for the panel tests. The [journal](https://github.com/omegamalkior/Project-Lightkeeper/blob/0f23c607e415a3693ebeae420bc8db962f92c980/server/ikora_journal.py#L146-L151) defers to the existing quest handler when it is present. A panel reading cannot establish that the player saw the same target in the world.
 
 ```sh
 python -I -B -m unittest discover -s tools -p test_waypoint_trial.py
@@ -42,14 +42,25 @@ python -I -B tools/check_waypoint_trial.py ../trial --strict
 
 The [panel check](../tools/check_waypoint_trial.py) reads the trial's mission and walk modules. It uses five fabricated steps, a disposable store and a stand-in for scene changes. Each distance must be the only complete range on the expected target's row. A previous substring check accepted `12.0 away` when movement should have shown `2.0 away`. A duplicate range or a matching number beside a different target also fails now.
 
-* **Reach differs on two steps.** On steps 2 and 3, the [panel](https://github.com/omegamalkior/Project-Lightkeeper/blob/1841c1299e0d948efea2f0ee6fb263299402b79a/server/walk.py#L49-L58) reduces a radius of 3 to 1.65. The [interaction method](https://github.com/omegamalkior/Project-Lightkeeper/blob/1841c1299e0d948efea2f0ee6fb263299402b79a/server/mission.py#L221-L238) uses 3. At distances 2 and 3 there was no prompt, yet calling the method advanced the step. The normal panel requires an offered action.
+* **Reach differs on two steps.** On steps 2 and 3, the [panel](https://github.com/omegamalkior/Project-Lightkeeper/blob/0f23c607e415a3693ebeae420bc8db962f92c980/server/walk.py#L49-L58) reduces a radius of 3 to 1.65. The [interaction method](https://github.com/omegamalkior/Project-Lightkeeper/blob/0f23c607e415a3693ebeae420bc8db962f92c980/server/mission.py#L221-L238) uses 3. At distances 2 and 3 there was no prompt, yet calling the method advanced the step. The normal panel requires an offered action.
 * **Scene departure retains guidance.** From four units away the old distance remained visible in the synthetic prompt. Leaving while in reach retained action `(2, 0)`. Calling it advanced the step and wrote once to the disposable store. Test departure at both distances. Require a matching scene and fresh position before restoring guidance.
 
 The diagnostic command exits 0 with four reported gaps. Strict mode exits 1 on this trial. Unexpected assertion failures stop either run. The check also covers duplicate advances, repeated positions, role isolation and restoration from an in-memory checkpoint.
 
+## Check the current writer and resolver together
+
+Use the [mission list](https://github.com/omegamalkior/Project-Lightkeeper/tree/0040178ebe869f25c46a5254b6ea00ae8a72e47d) and the [fallback journal](https://github.com/omegamalkior/Project-Lightkeeper/tree/0f23c607e415a3693ebeae420bc8db962f92c980). These peer checkouts supply test inputs and stay outside both mains.
+
+```sh
+python -I -B tools/check_waypoint_boundary.py ../official ../mission-list ../trial
+python -I -B tools/check_waypoint_boundary.py ../personal ../mission-list ../trial
+```
+
+The [boundary test](../tools/check_waypoint_boundary.py) calls the quest module's record writer and advances the peer fixture by one step. The writer names only the active node and omits its finished flag. The preceding resolver rejected this record before the first marker. The updated resolver showed X = 12 on both mains, then X = 42 for the new step. A late position and removal from the old subscription had no effect. A current missing target cleared the marker. An equal sequence could not revive it. A new sample restored X = 43. The fallback journal also left the existing quest handler intact. This compares modules in memory. No game, network or live quest data is involved.
+
 ## Placement freshness check
 
-Using the [checklist resolver](https://github.com/omegamalkior/Project-Lightkeeper/blob/b0a5f1fe82c002d74f506de7474d677585748823/server/ikora_flow.py) and its [synthetic arrival fixture](https://github.com/omegamalkior/Project-Lightkeeper/blob/b0a5f1fe82c002d74f506de7474d677585748823/server/tests/test_ikora_flow.py), supply an active objective and change the placement table between calls.
+Using the [checklist resolver](https://github.com/omegamalkior/Project-Lightkeeper/blob/0040178ebe869f25c46a5254b6ea00ae8a72e47d/server/ikora_flow.py) and its [synthetic arrival fixture](https://github.com/omegamalkior/Project-Lightkeeper/blob/0040178ebe869f25c46a5254b6ea00ae8a72e47d/server/tests/test_ikora_flow.py), supply an active objective and change the placement table between calls.
 
 | Input | Observed result |
 | --- | --- |
@@ -62,7 +73,7 @@ The resolver consumes the snapshot it receives. The caller must discard older up
 
 ## Test delayed deliveries · PL-1733
 
-The [isolated validator](../tools/check_waypoint_order.py) adds ordering around the existing resolver. It changes no shared runtime code. Use Python 3.10+ with an existing trusted [mission-list checkout](https://github.com/omegamalkior/Project-Lightkeeper/tree/b0a5f1fe82c002d74f506de7474d677585748823) in `../mission-list`. Run from the checkout containing this note. Use isolated mode to avoid importing unrelated tools.
+The [isolated validator](../tools/check_waypoint_order.py) adds ordering around the existing resolver. It changes no shared runtime code. Use Python 3.10+ with an existing trusted [mission-list checkout](https://github.com/omegamalkior/Project-Lightkeeper/tree/0040178ebe869f25c46a5254b6ea00ae8a72e47d) in `../mission-list`. Run from the checkout containing this note. Use isolated mode to avoid importing unrelated tools.
 
 ```sh
 python -I -B tools/check_waypoint_order.py ../mission-list --unguarded
@@ -70,7 +81,7 @@ python -I -B tools/check_waypoint_order.py ../mission-list
 python -I -B -m unittest discover -s ../mission-list/server/tests -p test_ikora_flow.py
 ```
 
-The unguarded control fails 9 of 12 checks. The guarded run passed all 12, including all 720 permutations of six deliveries. Each intermediate marker was compared with the first maximum sequence for the current selection. All 30 resolver tests passed on the pinned checkout. The added A to B to A test delivers a callback from the original A before the restored A has any position. The marker must stay empty until a current delivery.
+The unguarded control fails 9 of 12 checks. The guarded run passed all 12, including all 720 permutations of six deliveries. Each intermediate marker was compared with the first maximum sequence for the current selection. All 36 resolver tests passed on the pinned checkout. The added A to B to A test delivers a callback from the original A before the restored A has any position. The marker must stay empty until a current delivery.
 
 * Sequence 2 placed the marker at X = 42. A late sequence 1 at X = 0 used to move it back. The guard keeps 42.
 * Switching objectives or re-entering a scene starts a fresh subscription. Capture that identity at registration. A delayed message from the retired subscription cannot update the replacement, even with a higher counter and the same placement.

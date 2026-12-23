@@ -10,7 +10,7 @@ import unittest
 from unittest.mock import Mock, patch
 
 
-def load_quests():
+def load_quests(checkout):
     # Exercise the real quest code without a gate, table files or a persistent database.
     source = checkout / "server" / "quests.py"
     spec = spec_from_file_location("fixture_quests", source)
@@ -34,7 +34,7 @@ def route():
 
 class SelectionTests(unittest.TestCase):
     def setUp(self):
-        self.module = load_quests()
+        self.module = load_quests(checkout)
         self.routes = {key: route() for key in (701, 702, 703)}
         self.module.script = self.routes.get
         self.module.characters = dict
