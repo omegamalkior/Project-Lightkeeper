@@ -96,6 +96,7 @@ static DWORD WINAPI audio_thread(void *arg) {
     IMFSourceReader *r = open_reader(job, AUDIO);
     IMFMediaType *t = NULL; HWAVEOUT wo = NULL;
     WAVEHDR hdr[AUDIO_BUFFERS] = { 0 };
+    DWORD cap[AUDIO_BUFFERS] = { 0 };
     HANDLE done = CreateEventW(NULL, FALSE, FALSE, NULL);
     if (done && r && SUCCEEDED(ask_format(r, AUDIO, &MFMediaType_Audio, &MFAudioFormat_PCM)) &&
         SUCCEEDED(IMFSourceReader_GetCurrentMediaType(r, AUDIO, &t))) {
@@ -122,7 +123,7 @@ static DWORD WINAPI audio_thread(void *arg) {
                 waveOutSetVolume(wo, v << 16 | v);
             }
             WAVEHDR *h = &hdr[i % AUDIO_BUFFERS];
-            if (h->lpData && !(h->dwFlags & WHDR_DONE)) { WaitForSingleObject(done, 10); continue; }
+            if ((h->dwFlags & WHDR_PREPARED) && !(h->dwFlags & WHDR_DONE)) { WaitForSingleObject(done, 10); continue; }
             DWORD flags = 0; IMFSample *s = NULL; IMFMediaBuffer *b = NULL;
             if (FAILED(IMFSourceReader_ReadSample(r, AUDIO, 0, NULL, &flags, NULL, &s)) || flags & (MF_SOURCE_READERF_ENDOFSTREAM | MF_SOURCE_READERF_ERROR)) {
                 if (s) IMFSample_Release(s);
@@ -132,21 +133,32 @@ static DWORD WINAPI audio_thread(void *arg) {
             if (SUCCEEDED(IMFSample_ConvertToContiguousBuffer(s, &b))) {
                 BYTE *d; DWORD n;
                 if (SUCCEEDED(IMFMediaBuffer_Lock(b, &d, NULL, &n))) {
-                    if (h->lpData) { waveOutUnprepareHeader(wo, h, sizeof *h); free(h->lpData); h->lpData = NULL; }
-                    BYTE *copy = n ? malloc(n) : NULL;
-                    if (copy) {
-                        memcpy(copy, d, n);
-                        IMFMediaBuffer_Unlock(b);
-                        *h = (WAVEHDR){ .lpData = (LPSTR)copy, .dwBufferLength = n };
+                    size_t slot = (size_t)(i % AUDIO_BUFFERS);
+                    if (h->dwFlags & WHDR_PREPARED) {
+                        waveOutUnprepareHeader(wo, h, sizeof *h);
+                        h->dwFlags &= ~WHDR_PREPARED;
+                    }
+                    bool ready = false;
+                    if (n) {
+                        if (cap[slot] < n) {
+                            char *buf = realloc(h->lpData, n);
+                            if (buf) { h->lpData = buf; cap[slot] = n; }
+                        }
+                        if (cap[slot] >= n && h->lpData) {
+                            memcpy(h->lpData, d, n);
+                            ready = true;
+                        }
+                    }
+                    IMFMediaBuffer_Unlock(b);
+                    if (ready) {
+                        h->dwBufferLength = n;
+                        h->dwFlags = 0;
                         if (waveOutPrepareHeader(wo, h, sizeof *h) == MMSYSERR_NOERROR) {
                             if (waveOutWrite(wo, h, sizeof *h)) h->dwFlags |= WHDR_DONE;
                             i++;
                         } else {
-                            free(h->lpData);
-                            *h = (WAVEHDR){ 0 };
+                            h->dwFlags = 0;
                         }
-                    } else {
-                        IMFMediaBuffer_Unlock(b);
                     }
                 }
                 IMFMediaBuffer_Release(b);
@@ -156,9 +168,12 @@ static DWORD WINAPI audio_thread(void *arg) {
         if (!playing) { if (!wait_until(job, begin)) break; waveOutRestart(wo); }
     }
     if (wo) {
-        for (int i = 0; i < AUDIO_BUFFERS; i++) while (hdr[i].lpData && !(hdr[i].dwFlags & WHDR_DONE) && !job->stopped(job)) Sleep(10);
+        for (int i = 0; i < AUDIO_BUFFERS; i++) while ((hdr[i].dwFlags & WHDR_PREPARED) && !(hdr[i].dwFlags & WHDR_DONE) && !job->stopped(job)) WaitForSingleObject(done, 10);
         waveOutReset(wo);
-        for (int i = 0; i < AUDIO_BUFFERS; i++) if (hdr[i].lpData) { waveOutUnprepareHeader(wo, &hdr[i], sizeof hdr[i]); free(hdr[i].lpData); }
+        for (int i = 0; i < AUDIO_BUFFERS; i++) if (hdr[i].lpData) {
+            if (hdr[i].dwFlags & WHDR_PREPARED) waveOutUnprepareHeader(wo, &hdr[i], sizeof hdr[i]);
+            free(hdr[i].lpData);
+        }
         waveOutClose(wo);
     }
     if (t) IMFMediaType_Release(t);

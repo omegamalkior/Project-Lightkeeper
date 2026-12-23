@@ -146,7 +146,7 @@ static void player_reset(sl_obj *o) {  // drop everything queued without callbac
     o->play_index = 0;
     if (o->play_state != 3) o->played_bytes = 0;
     if (o->wo && !o->failed && o->play_state != 3) waveOutPause(o->wo);
-    InterlockedExchange(&o->mute_cb, 0);
+    if (!o->quit) InterlockedExchange(&o->mute_cb, 0);
     LeaveCriticalSection(&o->lock);
 }
 
@@ -198,6 +198,19 @@ static const void *g_play_vt[] = {
 static SYSV SLresult bq_Enqueue(void *self, const void *buf, uint32_t size) {
     sl_obj *o = OBJ(self);
     if (!buf || !size) return SL_PARAM;
+    // Scan read-only PCM16 peak before locking so debug diagnostics never stretch lock hold time.
+    unsigned peak = 0;
+    bool scan_peak = g_log_level >= LOG_DEBUG && o->pcm16;
+    if (scan_peak) {
+        const uint8_t *samples = buf;
+        size_t nsamples = size / sizeof(int16_t);
+        for (size_t j = 0; j < nsamples; j++) {
+            int16_t sample;
+            memcpy(&sample, samples + j * sizeof sample, sizeof sample);
+            unsigned magnitude = (unsigned)abs((int)sample);
+            if (magnitude > peak) peak = magnitude;
+        }
+    }
     EnterCriticalSection(&o->lock);
     if (o->count >= NBUF) { LeaveCriticalSection(&o->lock); return SL_BUFFER_INSUFFICIENT; }
     int i = (o->head + o->count) % NBUF;
@@ -228,15 +241,7 @@ static SYSV SLresult bq_Enqueue(void *self, const void *buf, uint32_t size) {
     o->lengths[i] = size;
     if (g_log_level >= LOG_DEBUG) {
         o->submitted++;
-        if (o->pcm16) {
-            const uint8_t *samples = buf;
-            for (size_t j = 0; j < size / sizeof(int16_t); j++) {
-                int16_t sample;
-                memcpy(&sample, samples + j * sizeof sample, sizeof sample);
-                unsigned magnitude = (unsigned)abs((int)sample);
-                if (magnitude > o->peak) o->peak = magnitude;
-            }
-        }
+        if (scan_peak && peak > o->peak) o->peak = peak;
     }
     o->count++;
     if ((!o->wo || o->failed) && o->count == 1) SetEvent(o->ev);
@@ -269,6 +274,7 @@ static SYSV SLresult obj_Realize(void *self, uint32_t async) { return SL_OK; }
 static SYSV SLresult obj_Resume(void *self, uint32_t async) { return SL_OK; }
 static SYSV SLresult obj_GetState(void *self, uint32_t *st) { if (!st) return SL_PARAM; *st = 2; return SL_OK; }  // REALIZED
 static SYSV SLresult obj_GetInterface(void *self, const void *iid, void **out) {
+    if (!out) return SL_PARAM;
     sl_obj *o = OBJ(self);
     sl_itf *r = NULL;
     if (o->kind == K_ENGINE && iid_is(iid, &g_iid_engine)) r = &o->engine;
@@ -287,11 +293,13 @@ static SYSV void obj_Destroy(void *self) {
     if (o->kind == K_PLAYER) {
         EnterCriticalSection(&o->lock);
         o->play_state = 1;
-        player_reset(o);
-        LeaveCriticalSection(&o->lock);
+        InterlockedExchange(&o->mute_cb, 1);
         InterlockedExchange(&o->quit, 1);
+        player_reset(o);
         if (o->ev) SetEvent(o->ev);
+        LeaveCriticalSection(&o->lock);
         if (o->thread) { WaitForSingleObject(o->thread, INFINITE); CloseHandle(o->thread); }
+        if (o->count) player_reset(o);
         if (o->wo && waveOutClose(o->wo) == WAVERR_STILLPLAYING) {
             LOGW("audio: driver still owns buffers, retaining player storage");
             return;
@@ -310,6 +318,7 @@ static const void *g_obj_vt[] = {
 
 static sl_obj *new_obj(int kind) {
     sl_obj *o = calloc(1, sizeof *o);
+    if (!o) return NULL;
     o->kind = kind;
     o->obj = (sl_itf){ g_obj_vt, o };
     return o;
@@ -317,19 +326,23 @@ static sl_obj *new_obj(int kind) {
 
 // ---- engine (SLEngineItf) ----
 static SYSV SLresult eng_CreateOutputMix(void *self, void **out, uint32_t n, const void *const *iids, const uint32_t *req) {
+    if (!out) return SL_PARAM;
     sl_obj *o = new_obj(K_MIX);
+    if (!o) return SL_MEMORY;
     *out = &o->obj;
     return SL_OK;
 }
 typedef struct { void *locator, *format; } sl_data;
 static SYSV SLresult eng_CreateAudioPlayer(void *self, void **out, const sl_data *src, const sl_data *sink, uint32_t n,
                                            const void *const *iids, const uint32_t *req) {
-    if (!src || !src->format) return SL_PARAM;
+    if (!out || !src || !src->format) return SL_PARAM;
     const uint32_t *f = src->format;  // SLDataFormat_PCM / SLAndroidDataFormat_PCM_EX
     if (f[0] != 2 && f[0] != 4) { LOGW("audio: unsupported data format type %u", f[0]); return SL_UNSUPPORTED; }
     uint32_t channels = f[1], rate = f[2] / 1000, bits = f[3];
+    if (!channels || channels > 8 || !rate || !bits || (bits & 7) || bits > 32) return SL_PARAM;
     bool is_float = f[0] == 4 && f[7] == 3;
     sl_obj *o = new_obj(K_PLAYER);
+    if (!o) return SL_MEMORY;
     o->play = (sl_itf){ g_play_vt, o };
     o->bq = (sl_itf){ g_bq_vt, o };
     o->cfg = (sl_itf){ g_cfg_vt, o };
@@ -370,7 +383,9 @@ static const void *g_engine_vt[] = {
 
 static SYSV SLresult sh_slCreateEngine(void **out, uint32_t nopt, const void *opts, uint32_t n, const void *const *iids,
                                        const uint32_t *req) {
+    if (!out) return SL_PARAM;
     sl_obj *o = new_obj(K_ENGINE);
+    if (!o) return SL_MEMORY;
     o->engine = (sl_itf){ g_engine_vt, o };
     *out = &o->obj;
     LOGI("audio: OpenSL ES engine created (waveOut backend)");

@@ -219,6 +219,17 @@ static void test_silent_accounting(void) {
         }
     }
 
+    // 7. Malformed audio formats and NULL out-pointers return SL_PARAM cleanly.
+    {
+        uint32_t bad_fmt[7] = { 2, 0, 0, 0, 0, 0, 2 };
+        sl_data bad_src = { NULL, bad_fmt };
+        void *bad_obj = NULL;
+        CHECK(eng_CreateAudioPlayer(NULL, &bad_obj, &bad_src, NULL, 0, NULL, NULL) == SL_PARAM && bad_obj == NULL);
+        CHECK(eng_CreateAudioPlayer(NULL, NULL, &bad_src, NULL, 0, NULL, NULL) == SL_PARAM);
+        CHECK(eng_CreateOutputMix(NULL, NULL, 0, NULL, NULL) == SL_PARAM);
+        CHECK(sh_slCreateEngine(NULL, 0, NULL, 0, NULL, NULL) == SL_PARAM);
+    }
+
     g_opt.silent_audio = false;
 }
 
