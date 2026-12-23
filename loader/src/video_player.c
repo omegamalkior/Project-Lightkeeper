@@ -87,6 +87,7 @@ static bool wait_until(const struct video_job *job, int64_t when) {
 struct playback { const struct video_job *job; int64_t start, length; };  // ms
 
 static DWORD WINAPI audio_thread(void *arg) {
+    if (g_opt.silent_audio) return 0;
     struct playback *p = arg;
     const struct video_job *job = p->job;
     CoInitializeEx(NULL, COINIT_MULTITHREADED);

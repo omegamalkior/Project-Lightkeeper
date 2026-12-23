@@ -11,6 +11,7 @@
 options_t g_opt;  // normally in main.c
 void ctype_shim_init(void);
 void env_init(void);
+bool vfs_is_whiteout(const char *path);
 
 static int g_checks, g_failed;
 #define CHECK(x) (g_checks++, (x) ? 0 : (g_failed++, printf("line %d: %s\n", __LINE__, #x)))
@@ -297,11 +298,117 @@ static void epolls(void) {
     CHECK(WAIT(a) == 0 && !p_close(a) && !p_close(b));
 }
 
+static void mkdir_tree_a(const char *path) {
+    char tmp[MAX_PATH];
+    snprintf(tmp, sizeof tmp, "%s", path);
+    for (char *p = tmp + 3; *p; p++) {
+        if (*p == '\\' || *p == '/') { char c = *p; *p = 0; CreateDirectoryA(tmp, NULL); *p = c; }
+    }
+    CreateDirectoryA(tmp, NULL);
+}
+
+static void write_file_a(const char *path, const char *text) {
+    FILE *f = fopen(path, "wb");
+    if (f) { fputs(text, f); fclose(f); }
+}
+
+static void remove_tree_a(const char *dir) {
+    char pat[MAX_PATH], child[MAX_PATH];
+    WIN32_FIND_DATAA fd;
+    snprintf(pat, sizeof pat, "%s\\*", dir);
+    HANDLE h = FindFirstFileA(pat, &fd);
+    if (h != INVALID_HANDLE_VALUE) {
+        do {
+            if (!strcmp(fd.cFileName, ".") || !strcmp(fd.cFileName, "..")) continue;
+            snprintf(child, sizeof child, "%s\\%s", dir, fd.cFileName);
+            if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) remove_tree_a(child);
+            else DeleteFileA(child);
+        } while (FindNextFileA(h, &fd));
+        FindClose(h);
+    }
+    RemoveDirectoryA(dir);
+}
+
+static void count_dir_entries(const char *path, int *hide_count, int *keep_count, int *fresh_count) {
+    typedef struct { uint64_t d_ino; int64_t d_off; uint16_t d_reclen; uint8_t d_type; char d_name[256]; } dirent_t;
+    FN(void *, opendir, const char *);
+    FN(dirent_t *, readdir, void *);
+    FN(int, closedir, void *);
+    *hide_count = *keep_count = *fresh_count = 0;
+    void *d = p_opendir(path);
+    CHECK(d != NULL);
+    if (!d) return;
+    for (dirent_t *e; (e = p_readdir(d)) != NULL;) {
+        if (!strcmp(e->d_name, "hide.txt")) (*hide_count)++;
+        else if (!strcmp(e->d_name, "keep.txt")) (*keep_count)++;
+        else if (!strcmp(e->d_name, "fresh.txt")) (*fresh_count)++;
+    }
+    CHECK(p_closedir(d) == 0);
+}
+
+// opendir() on the overlay VFS must stay read-only: keep lower-layer child whiteouts intact,
+// never resurrect a deleted lower-layer directory (e.g. Cache / PSOCache), and never create upper parents.
+static void dir_whiteouts(void) {
+    enum { WRONLY = 1, CREAT = 0x40 };
+    FN(void *, opendir, const char *);
+    FN(int, closedir, void *);
+    FN(int, unlink, const char *);
+    FN(int, rmdir, const char *);
+    FN(int, mkdir, const char *, uint32_t);
+    FN(int, open, const char *, int, int);
+    FN(int, close, int);
+    static const char *const names[] = { "Cache", "PSOCache" };
+    for (size_t i = 0; i < _countof(names); i++) {
+        char dir[256], hide[320], fresh[320];
+        snprintf(dir, sizeof dir, "/sdcard/Android/data/com.netease.g108na/files/LocalData/%s", names[i]);
+        snprintf(hide, sizeof hide, "%s/hide.txt", dir);
+        snprintf(fresh, sizeof fresh, "%s/fresh.txt", dir);
+        int hc = 0, kc = 0, fc = 0;
+        count_dir_entries(dir, &hc, &kc, &fc);
+        CHECK(hc == 1 && kc == 1 && fc == 0);
+        CHECK(p_unlink(hide) == 0);
+        count_dir_entries(dir, &hc, &kc, &fc);
+        CHECK(hc == 0 && kc == 1 && fc == 0);
+        CHECK(p_rmdir(dir) == 0 && vfs_is_whiteout(dir));
+        int reopened = 0;
+        for (int j = 0; j < 10; j++) {
+            ERRNO = 0;
+            void *d = p_opendir(dir);
+            if (d) { reopened++; p_closedir(d); }
+            else CHECK(ERRNO == L_ENOENT);
+        }
+        CHECK(reopened == 0 && vfs_is_whiteout(dir));
+        CHECK(p_mkdir(dir, 0755) == 0);
+        count_dir_entries(dir, &hc, &kc, &fc);
+        CHECK(hc == 0 && kc == 0 && fc == 0);
+        int fd = p_open(fresh, WRONLY | CREAT, 0644);
+        CHECK(fd >= 0 && p_close(fd) == 0);
+        count_dir_entries(dir, &hc, &kc, &fc);
+        CHECK(hc == 0 && kc == 0 && fc == 1);
+    }
+    ERRNO = 0;
+    CHECK(p_opendir("/sdcard/Android/data/com.netease.g108na/files/LocalData/NoParent/NoChild") == NULL && ERRNO == L_ENOENT);
+    char upper_parent[MAX_PATH];
+    snprintf(upper_parent, sizeof upper_parent, "%s\\external\\files\\LocalData\\NoParent", g_opt.data_root);
+    CHECK(GetFileAttributesA(upper_parent) == INVALID_FILE_ATTRIBUTES);
+}
+
 int main(void) {
-    char temp[MAX_PATH];
+    char temp[MAX_PATH], lower_dir[MAX_PATH], lower_file[MAX_PATH];
+    DWORD pid = GetCurrentProcessId();
     GetTempPathA(sizeof temp, temp);
-    snprintf(g_opt.data_root, sizeof g_opt.data_root, "%sdrloader_libc_test", temp);
+    snprintf(g_opt.data_root, sizeof g_opt.data_root, "%sdrloader_libc_test_%lu", temp, (unsigned long)pid);
+    snprintf(g_opt.dump_root, sizeof g_opt.dump_root, "%sdrloader_libc_test_dump_%lu", temp, (unsigned long)pid);
     CreateDirectoryA(g_opt.data_root, NULL);
+    static const char *const cache_dirs[] = { "Cache", "PSOCache" };
+    for (size_t i = 0; i < _countof(cache_dirs); i++) {
+        snprintf(lower_dir, sizeof lower_dir, "%s\\data\\com.netease.g108na\\files\\LocalData\\%s", g_opt.dump_root, cache_dirs[i]);
+        mkdir_tree_a(lower_dir);
+        snprintf(lower_file, sizeof lower_file, "%s\\hide.txt", lower_dir);
+        write_file_a(lower_file, "hide");
+        snprintf(lower_file, sizeof lower_file, "%s\\keep.txt", lower_dir);
+        write_file_a(lower_file, "keep");
+    }
     freopen("NUL", "w", stderr);  // the loader's log
     log_init(NULL);
     ctype_shim_init();
@@ -316,6 +423,9 @@ int main(void) {
     streams();
     files();
     epolls();
+    dir_whiteouts();
+    remove_tree_a(g_opt.data_root);
+    remove_tree_a(g_opt.dump_root);
     printf("%d checks, %d failed\n", g_checks, g_failed);
     return g_failed != 0;
 }

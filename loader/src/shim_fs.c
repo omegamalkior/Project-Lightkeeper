@@ -961,7 +961,7 @@ static void dir_collect(l_DIR *d, const wchar_t *dir, bool lower) {
 
 static l_DIR *dir_open(const char *path, int fd) {
     wchar_t up[2048], low[2048];
-    vfs_translate_write(path, up, 2048, false);
+    if (!vfs_translate(path, up, 2048)) { SET_ERRNO(L_ENOENT); return NULL; }
     bool has_up = GetFileAttributesW(up) != INVALID_FILE_ATTRIBUTES;
     bool has_low = vfs_lower_dir(path, low, 2048);
     if (!has_up && !has_low) { SET_ERRNO(L_ENOENT); return NULL; }
@@ -970,7 +970,8 @@ static l_DIR *dir_open(const char *path, int fd) {
     l_DIR *d = calloc(1, sizeof *d);
     snprintf(d->path, sizeof d->path, "%s", path);
     d->fd = fd;
-    if (has_up) dir_collect(d, up, false);
+    // A read can resolve directly to the lower layer. Keep its child whiteout filter.
+    if (has_up && !(has_low && !wcscmp(up, low))) dir_collect(d, up, false);
     if (has_low) dir_collect(d, low, true);
     return d;
 }
