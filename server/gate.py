@@ -959,6 +959,8 @@ class GateSession(prologue.Prologue, quests.Handlers):
         if not path or not self.avatar_id or not os.path.exists(path):
             return
         with open(path, encoding="utf-8") as f:
+            if os.fstat(f.fileno()).st_size < self.console_at:
+                self.console_at = 0
             f.seek(self.console_at)
             lines = f.readlines()
             self.console_at = f.tell()
@@ -1443,13 +1445,25 @@ def pb_float(v):
     return struct.unpack("<f", v if isinstance(v, bytes) else struct.pack("<I", v))[0]
 
 
+_TABLE_CACHE = {}
+
+
 def game_table(name):
     """A data table of the game, its keys as str; empty if the user has not made it."""
-    path = os.path.join(TABLES, name + ".json")
-    if not os.path.exists(path):
+    path = os.path.abspath(os.path.join(TABLES, name + ".json"))
+    try:
+        st = os.stat(path)
+    except OSError:
+        _TABLE_CACHE.pop(path, None)
         return {}
+    stamp = (st.st_mtime_ns, st.st_size)
+    cached = _TABLE_CACHE.get(path)
+    if cached is not None and cached[0] == stamp:
+        return cached[1]
     with open(path, encoding="utf-8") as f:
-        return json.load(f)
+        data = json.load(f)
+    _TABLE_CACHE[path] = (stamp, data)
+    return data
 
 
 # UConst.AvatarLoginStep: M1 10, M2 20, M2Done 29 (opens the role screen), Done 30. The tutorial
