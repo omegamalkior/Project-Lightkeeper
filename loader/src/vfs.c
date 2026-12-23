@@ -175,10 +175,22 @@ static bool storage_alias(const char *norm, char *other, size_t n) {
 
 // ---- whiteouts: dump files the game deleted. Kept in <data_root>\whiteouts.txt; the dump is never touched.
 static char **g_wo;
+static size_t *g_wo_len;
 static int g_nwo, g_capwo;
 static SRWLOCK g_wo_lock = SRWLOCK_INIT;
 static bool g_wo_loaded;
 
+static void wo_append_locked(const char *entry) {
+    if (g_nwo == g_capwo) {
+        int next = g_capwo ? g_capwo * 2 : 64;
+        g_wo = realloc(g_wo, (size_t)next * sizeof *g_wo);
+        g_wo_len = realloc(g_wo_len, (size_t)next * sizeof *g_wo_len);
+        g_capwo = next;
+    }
+    g_wo[g_nwo] = _strdup(entry);
+    g_wo_len[g_nwo] = strlen(entry);
+    g_nwo++;
+}
 static void wo_load(void) {
     if (g_wo_loaded) return;
     g_wo_loaded = true;
@@ -189,39 +201,55 @@ static void wo_load(void) {
     while (fgets(line, sizeof line, f)) {
         line[strcspn(line, "\r\n")] = 0;
         if (!line[0]) continue;
-        if (g_nwo == g_capwo) { g_capwo = g_capwo ? g_capwo * 2 : 64; g_wo = realloc(g_wo, g_capwo * sizeof *g_wo); }
-        g_wo[g_nwo++] = _strdup(line);
+        wo_append_locked(line);
     }
     fclose(f);
 }
 static void wo_save(void) {
-    char p[1200];
+    char p[1200], tmp[1240];
     snprintf(p, sizeof p, "%s\\whiteouts.txt", g_opt.data_root);
-    FILE *f = fopen(p, "w");
+    snprintf(tmp, sizeof tmp, "%s\\whiteouts.txt.tmp.%lu", g_opt.data_root, GetCurrentThreadId());
+    FILE *f = fopen(tmp, "wb");
     if (!f) return;
-    for (int i = 0; i < g_nwo; i++) fprintf(f, "%s\n", g_wo[i]);
-    fclose(f);
+    bool ok = true;
+    for (int i = 0; i < g_nwo; i++) {
+        if (fwrite(g_wo[i], 1, g_wo_len[i], f) != g_wo_len[i] || fputc('\n', f) == EOF) { ok = false; break; }
+    }
+    if (fclose(f) != 0) ok = false;
+    wchar_t wt[1240], wp[1200];
+    utf8_to_w(tmp, wt, 1240);
+    utf8_to_w(p, wp, 1200);
+    if (!ok || !MoveFileExW(wt, wp, MOVEFILE_REPLACE_EXISTING)) DeleteFileW(wt);
 }
-static bool marked_path(const char *path, const char *marker, size_t len) {
-    return !strncmp(path, marker, len) && (path[len] == 0 || path[len] == '/');
+static bool marked_path(const char *path, size_t plen, const char *marker, size_t len) {
+    return plen >= len && (path[len] == 0 || path[len] == '/') &&
+           (len == 0 || path[len - 1] == marker[len - 1]) && !memcmp(path, marker, len);
 }
 // True if norm or one of its parent directories was deleted.
 static bool wo_hidden(const char *norm) {
-    AcquireSRWLockExclusive(&g_wo_lock);
-    wo_load();
-    char other[2048];
-    bool alias = g_nwo && storage_alias(norm, other, sizeof other);
-    bool hit = false;
-    for (int i = 0; i < g_nwo && !hit; i++) {
-        size_t l = strlen(g_wo[i]);
-        hit = marked_path(norm, g_wo[i], l) || (alias && marked_path(other, g_wo[i], l));
+    AcquireSRWLockShared(&g_wo_lock);
+    if (!g_wo_loaded) {
+        ReleaseSRWLockShared(&g_wo_lock);
+        AcquireSRWLockExclusive(&g_wo_lock);
+        wo_load();
+        ReleaseSRWLockExclusive(&g_wo_lock);
+        AcquireSRWLockShared(&g_wo_lock);
     }
-    ReleaseSRWLockExclusive(&g_wo_lock);
+    bool hit = false;
+    if (g_nwo) {
+        size_t nlen = strlen(norm);
+        char other[2048];
+        bool alias = storage_alias(norm, other, sizeof other);
+        size_t olen = alias ? strlen(other) : 0;
+        for (int i = 0; i < g_nwo && !hit; i++) {
+            size_t l = g_wo_len[i];
+            hit = marked_path(norm, nlen, g_wo[i], l) || (alias && marked_path(other, olen, g_wo[i], l));
+        }
+    }
+    ReleaseSRWLockShared(&g_wo_lock);
     return hit;
 }
-static void wo_set(const char *norm, bool on) {
-    AcquireSRWLockExclusive(&g_wo_lock);
-    wo_load();
+static bool wo_set_locked(const char *norm, bool on) {
     char other[2048];
     bool alias = g_nwo && storage_alias(norm, other, sizeof other);
     bool changed = false, found = false;
@@ -232,13 +260,41 @@ static void wo_set(const char *norm, bool on) {
         // Older lists can contain both spellings. Clear both on recreation.
         free(g_wo[i]);
         g_wo[i] = g_wo[--g_nwo];
+        g_wo_len[i] = g_wo_len[g_nwo];
         changed = true;
     }
     if (on && !found) {
-        if (g_nwo == g_capwo) { g_capwo = g_capwo ? g_capwo * 2 : 64; g_wo = realloc(g_wo, g_capwo * sizeof *g_wo); }
-        g_wo[g_nwo++] = _strdup(norm);
+        wo_append_locked(norm);
         changed = true;
     }
+    return changed;
+}
+static void wo_set(const char *norm, bool on) {
+    AcquireSRWLockExclusive(&g_wo_lock);
+    wo_load();
+    if (wo_set_locked(norm, on)) wo_save();
+    ReleaseSRWLockExclusive(&g_wo_lock);
+}
+// Atomically hide lower children first, then clear the recreated directory's whiteout in one save.
+static void wo_recreate_dir(const char *norm, const wchar_t *lower) {
+    AcquireSRWLockExclusive(&g_wo_lock);
+    wo_load();
+    bool changed = false;
+    wchar_t pat[2100];
+    _snwprintf(pat, 2100, L"%ls\\*", lower);
+    WIN32_FIND_DATAW fd;
+    HANDLE h = FindFirstFileW(pat, &fd);
+    if (h != INVALID_HANDLE_VALUE) {
+        do {
+            if (!wcscmp(fd.cFileName, L".") || !wcscmp(fd.cFileName, L"..")) continue;
+            char name[512], child[2600];
+            w_to_utf8(fd.cFileName, name, sizeof name);
+            snprintf(child, sizeof child, "%s/%s", norm, name);
+            if (wo_set_locked(child, true)) changed = true;
+        } while (FindNextFileW(h, &fd));
+        FindClose(h);
+    }
+    if (wo_set_locked(norm, false)) changed = true;
     if (changed) wo_save();
     ReleaseSRWLockExclusive(&g_wo_lock);
 }
@@ -256,11 +312,10 @@ bool vfs_is_whiteout(const char *path) {
     return wo_hidden(norm);
 }
 
-// Computes the upper (writable) path and, when the mapping has one, the lower (read-only) path.
-static bool map_paths(const char *path, wchar_t *upper, wchar_t *lower, size_t n) {
+// Computes the normalized Android path, upper (writable) path and, when the mapping has one, lower (read-only) path.
+static bool map_paths_norm(const char *path, char *norm, size_t norm_n, wchar_t *upper, wchar_t *lower, size_t n) {
     if (!path || !*path) return false;
-    char norm[2048];
-    normalize(path, norm, sizeof norm);
+    normalize(path, norm, norm_n);
     const vfs_map *best = map_for(norm);
     wchar_t rest[2048];
     lower[0] = 0;
@@ -289,11 +344,19 @@ static void trace(const char *what, const char *path, const wchar_t *out) {
     log_msg(LOG_INFO, "vfs", "%s %s -> %s", what, path, o8);
 }
 
+// Pure upper-layer path translation without creating parent directories or clearing whiteouts.
+bool vfs_upper_path(const char *path, wchar_t *out, size_t out_chars) {
+    char norm[2048];
+    wchar_t lower[2048];
+    return map_paths_norm(path, norm, sizeof norm, out, lower, out_chars < 2048 ? out_chars : 2048);
+}
+
 // For reading: the upper file if it exists, otherwise the lower one, otherwise the upper path.
 bool vfs_translate(const char *path, wchar_t *out, size_t out_chars) {
+    char norm[2048];
     wchar_t lower[2048];
-    if (!map_paths(path, out, lower, out_chars < 2048 ? out_chars : 2048)) return false;
-    if (lower[0] && !exists_w(out) && exists_w(lower) && !vfs_is_whiteout(path)) wcsncpy(out, lower, out_chars);
+    if (!map_paths_norm(path, norm, sizeof norm, out, lower, out_chars < 2048 ? out_chars : 2048)) return false;
+    if (lower[0] && !exists_w(out) && exists_w(lower) && !wo_hidden(norm)) wcsncpy(out, lower, out_chars);
     trace("R", path, out);
     return true;
 }
@@ -311,37 +374,18 @@ static void ensure_parent_w(const wchar_t *path) {
 // For writing: always the upper path. Parents are created; with copy_up an existing lower-only
 // file is copied first so that modifications start from its content.
 bool vfs_translate_write(const char *path, wchar_t *out, size_t out_chars, bool copy_up) {
+    char norm[2048];
     wchar_t lower[2048];
-    if (!map_paths(path, out, lower, out_chars < 2048 ? out_chars : 2048)) return false;
+    if (!map_paths_norm(path, norm, sizeof norm, out, lower, out_chars < 2048 ? out_chars : 2048)) return false;
     ensure_parent_w(out);
-    bool hidden = lower[0] && vfs_is_whiteout(path);
+    bool hidden = lower[0] && wo_hidden(norm);
     // A file re-created where the game deleted a dump file keeps its whiteout: the upper copy wins
     // anyway, and clearing it would expose the old dump content until the new file exists (the
     // game deletes and rewrites its PSO cache lists this way, from several threads).
     // A re-created directory does clear it, so that new children are not hidden by their parent.
     DWORD la = hidden ? GetFileAttributesW(lower) : INVALID_FILE_ATTRIBUTES;
-    if (la != INVALID_FILE_ATTRIBUTES && (la & FILE_ATTRIBUTE_DIRECTORY)) {  // re-creating a deleted directory
-        char norm[2048];
-        normalize(path, norm, sizeof norm);
-        wo_set(norm, false);
-        // a re-created directory starts empty: hide the dump's children individually
-        {
-            wchar_t pat[2100];
-            _snwprintf(pat, 2100, L"%ls\\*", lower);
-            WIN32_FIND_DATAW fd;
-            HANDLE h = FindFirstFileW(pat, &fd);
-            if (h != INVALID_HANDLE_VALUE) {
-                do {
-                    if (!wcscmp(fd.cFileName, L".") || !wcscmp(fd.cFileName, L"..")) continue;
-                    char name[512], child[2600];
-                    w_to_utf8(fd.cFileName, name, sizeof name);
-                    snprintf(child, sizeof child, "%s/%s", norm, name);
-                    wo_set(child, true);
-                } while (FindNextFileW(h, &fd));
-                FindClose(h);
-            }
-        }
-    }
+    if (la != INVALID_FILE_ATTRIBUTES && (la & FILE_ATTRIBUTE_DIRECTORY))  // re-creating a deleted directory
+        wo_recreate_dir(norm, lower);
     if (copy_up && !hidden && lower[0] && !exists_w(out) && exists_w(lower)) {
         DWORD a = GetFileAttributesW(lower);
         if (a & FILE_ATTRIBUTE_DIRECTORY) CreateDirectoryW(out, NULL);
@@ -369,9 +413,10 @@ copied:
 
 // Lower-layer directory for merging listings (empty string when there is none).
 bool vfs_lower_dir(const char *path, wchar_t *out, size_t out_chars) {
+    char norm[2048];
     wchar_t upper[2048];
-    if (!map_paths(path, upper, out, out_chars < 2048 ? out_chars : 2048)) return false;
-    return out[0] && exists_w(out) && !vfs_is_whiteout(path);
+    if (!map_paths_norm(path, norm, sizeof norm, upper, out, out_chars < 2048 ? out_chars : 2048)) return false;
+    return out[0] && exists_w(out) && !wo_hidden(norm);
 }
 
 const char *vfs_cwd(void) { return g_cwd; }

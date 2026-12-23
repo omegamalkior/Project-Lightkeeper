@@ -346,30 +346,41 @@ static void count_dir_entries(const char *path, int *hide_count, int *keep_count
     CHECK(p_closedir(d) == 0);
 }
 
-// opendir() on the overlay VFS must stay read-only: keep lower-layer child whiteouts intact,
-// never resurrect a deleted lower-layer directory (e.g. Cache / PSOCache), and never create upper parents.
+// opendir() and delete ops on the overlay VFS must stay safe: keep lower-layer child whiteouts intact,
+// never resurrect a deleted lower-layer directory (e.g. Cache / PSOCache), enforce POSIX type errors
+// on lower-only entries, and never create upper parents on read/delete.
 static void dir_whiteouts(void) {
     enum { WRONLY = 1, CREAT = 0x40 };
     FN(void *, opendir, const char *);
     FN(int, closedir, void *);
     FN(int, unlink, const char *);
     FN(int, rmdir, const char *);
+    FN(int, remove, const char *);
     FN(int, mkdir, const char *, uint32_t);
     FN(int, open, const char *, int, int);
     FN(int, close, int);
     static const char *const names[] = { "Cache", "PSOCache" };
     for (size_t i = 0; i < _countof(names); i++) {
-        char dir[256], hide[320], fresh[320];
+        char dir[256], alias_dir[256], hide[320], keep[320], fresh[320];
         snprintf(dir, sizeof dir, "/sdcard/Android/data/com.netease.g108na/files/LocalData/%s", names[i]);
+        snprintf(alias_dir, sizeof alias_dir, "/storage/emulated/0/Android/data/com.netease.g108na/files/LocalData/%s", names[i]);
         snprintf(hide, sizeof hide, "%s/hide.txt", dir);
+        snprintf(keep, sizeof keep, "%s/keep.txt", dir);
         snprintf(fresh, sizeof fresh, "%s/fresh.txt", dir);
         int hc = 0, kc = 0, fc = 0;
         count_dir_entries(dir, &hc, &kc, &fc);
         CHECK(hc == 1 && kc == 1 && fc == 0);
+        CHECK(FAILS(p_unlink(dir), L_EISDIR));
+        CHECK(FAILS(p_rmdir(keep), L_ENOTDIR));
         CHECK(p_unlink(hide) == 0);
+        CHECK(FAILS(p_unlink(hide), L_ENOENT));
         count_dir_entries(dir, &hc, &kc, &fc);
         CHECK(hc == 0 && kc == 1 && fc == 0);
         CHECK(p_rmdir(dir) == 0 && vfs_is_whiteout(dir));
+        CHECK(FAILS(p_rmdir(dir), L_ENOENT));
+        CHECK(FAILS(p_rmdir(alias_dir), L_ENOENT));
+        CHECK(FAILS(p_remove(dir), L_ENOENT));
+        CHECK(FAILS(p_unlink(dir), L_ENOENT));
         int reopened = 0;
         for (int j = 0; j < 10; j++) {
             ERRNO = 0;
@@ -386,8 +397,12 @@ static void dir_whiteouts(void) {
         count_dir_entries(dir, &hc, &kc, &fc);
         CHECK(hc == 0 && kc == 0 && fc == 1);
     }
+    const char *missing = "/sdcard/Android/data/com.netease.g108na/files/LocalData/NoParent/NoChild";
     ERRNO = 0;
-    CHECK(p_opendir("/sdcard/Android/data/com.netease.g108na/files/LocalData/NoParent/NoChild") == NULL && ERRNO == L_ENOENT);
+    CHECK(p_opendir(missing) == NULL && ERRNO == L_ENOENT);
+    CHECK(FAILS(p_rmdir(missing), L_ENOENT));
+    CHECK(FAILS(p_unlink(missing), L_ENOENT));
+    CHECK(FAILS(p_remove(missing), L_ENOENT));
     char upper_parent[MAX_PATH];
     snprintf(upper_parent, sizeof upper_parent, "%s\\external\\files\\LocalData\\NoParent", g_opt.data_root);
     CHECK(GetFileAttributesA(upper_parent) == INVALID_FILE_ATTRIBUTES);

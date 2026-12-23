@@ -89,6 +89,7 @@ int fmt_vsnprintf(char *buf, size_t size, const char *fmt, sysv_va *va);
 // Translates an Android path to a UTF-16 Windows path. Returns false if the path is not mappable.
 bool vfs_translate(const char *android_path, wchar_t *out, size_t out_chars);  // for reading
 bool vfs_translate_write(const char *android_path, wchar_t *out, size_t out_chars, bool copy_up);
+bool vfs_upper_path(const char *android_path, wchar_t *out, size_t out_chars);
 bool vfs_lower_dir(const char *android_path, wchar_t *out, size_t out_chars);
 const char *vfs_cwd(void);
 int vfs_chdir(const char *path);

@@ -801,17 +801,29 @@ static bool is_dir(const wchar_t *w) {
     return a != INVALID_FILE_ATTRIBUTES && (a & FILE_ATTRIBUTE_DIRECTORY);
 }
 static SYSV int sh_rmdir(const char *path) {
-    wchar_t w[2048];
-    if (path_op_w(path, w)) return -1;
-    if (only_in_lower(path, w)) return 0;
+    wchar_t w[2048], l[2048];
+    if (!vfs_upper_path(path, w, 2048)) { SET_ERRNO(L_ENOENT); return -1; }
+    if (GetFileAttributesW(w) == INVALID_FILE_ATTRIBUTES) {
+        if (!vfs_lower_dir(path, l, 2048)) { SET_ERRNO(L_ENOENT); return -1; }
+        if (!is_dir(l)) { SET_ERRNO(L_ENOTDIR); return -1; }
+        vfs_whiteout(path);
+        LOGD("rmdir of dump entry %s: hidden by whiteout", path);
+        return 0;
+    }
     if (!RemoveDirectoryW(w)) { SET_ERRNO(errno_from_win32(GetLastError())); return -1; }
     hide_lower(path);
     return 0;
 }
 static SYSV int sh_unlink(const char *path) {
-    wchar_t w[2048];
-    if (path_op_w(path, w)) return -1;
-    if (only_in_lower(path, w)) return 0;
+    wchar_t w[2048], l[2048];
+    if (!vfs_upper_path(path, w, 2048)) { SET_ERRNO(L_ENOENT); return -1; }
+    if (GetFileAttributesW(w) == INVALID_FILE_ATTRIBUTES) {
+        if (!vfs_lower_dir(path, l, 2048)) { SET_ERRNO(L_ENOENT); return -1; }
+        if (is_dir(l)) { SET_ERRNO(L_EISDIR); return -1; }
+        vfs_whiteout(path);
+        LOGD("unlink of dump entry %s: hidden by whiteout", path);
+        return 0;
+    }
     if (!DeleteFileW(w)) { SET_ERRNO(is_dir(w) ? L_EISDIR : errno_from_win32(GetLastError())); return -1; }
     hide_lower(path);
     return 0;
@@ -822,7 +834,7 @@ static SYSV int sh_unlinkat(int dirfd, const char *path, int flags) {
 }
 static SYSV int sh_remove(const char *path) {
     wchar_t w[2048];
-    if (path_op_w(path, w)) return -1;
+    if (!vfs_upper_path(path, w, 2048)) { SET_ERRNO(L_ENOENT); return -1; }
     if (only_in_lower(path, w)) return 0;
     if (DeleteFileW(w) || RemoveDirectoryW(w)) { hide_lower(path); return 0; }
     SET_ERRNO(errno_from_win32(GetLastError()));
