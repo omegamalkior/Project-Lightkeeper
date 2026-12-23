@@ -141,6 +141,7 @@ class Combat:
         self.enemies = []  # those that have seen the player
         self.life, self.full, self.recovery = {}, {}, {}  # hp and shield: now, at most, back in a second
         self.hurt = 0.0  # when the player was hit last
+        self.recovery_at = time.monotonic()
         self.dead, self.killer = False, None
         self.back = None  # where the player comes back: position, yaw
         self.depth = -math.inf  # below it the player has fallen out of the place
@@ -251,13 +252,23 @@ class Combat:
     def tick(self, now):
         """Ten times a second: health and shield come back."""
         if self.dead or not self.life or not self.session.arrived:
+            self.recovery_at = None
             return
+        previous, self.recovery_at = self.recovery_at, now
         if self.session.position[1] < self.depth:
             self.fall(*self.session.way_back())
             return
-        more = {name: min(self.full[name], self.life[name] + self.recovery[name] * 0.1)
-                for name, after in (("hp", HEALTH_AFTER), ("shield", SHIELD_AFTER))
-                if self.life[name] < self.full[name] and now - self.hurt > after}
+        # Health has the shorter delay. Most polls need no recovery work.
+        if previous is None or now <= previous or now <= self.hurt + HEALTH_AFTER:
+            return
+        more = {}
+        for name, after in (("hp", HEALTH_AFTER), ("shield", SHIELD_AFTER)):
+            # A late poll may span the end of the delay. Only the portion
+            # after that boundary counts, and only once per timestamp.
+            ready = self.hurt + after
+            if now > ready and self.life[name] < self.full[name]:
+                elapsed = now - (previous if previous > ready else ready)
+                more[name] = min(self.full[name], self.life[name] + self.recovery[name] * elapsed)
         if more:
             self.show(**more)
 
