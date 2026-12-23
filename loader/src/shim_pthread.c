@@ -125,14 +125,19 @@ static SYSV void sh_pthread_exit(void *ret) {
     thread_finish(ret);
     ExitThread(0);
 }
-static SYSV int sh_pthread_gettid_np(pthread_s *t) { return (int)t->tid; }
+// A new worker can run before CreateThread writes the creator's output ID.
+static DWORD worker_tid(pthread_s *t) {
+    return t == t_self ? GetCurrentThreadId() : t->tid;
+}
+static SYSV int sh_pthread_gettid_np(pthread_s *t) { return (int)worker_tid(t); }
 static SYSV int sh_pthread_setname_np(pthread_s *t, const char *name) {
     wchar_t w[64];
     utf8_to_w(name, w, 64);
-    HANDLE h = OpenThread(THREAD_SET_LIMITED_INFORMATION, FALSE, t->tid);
+    DWORD tid = worker_tid(t);
+    HANDLE h = OpenThread(THREAD_SET_LIMITED_INFORMATION, FALSE, tid);
     if (h) { SetThreadDescription(h, w); CloseHandle(h); }
     snprintf(t->name, sizeof t->name, "%s", name);
-    LOGD("thread %lu named \"%s\"", t->tid, name);
+    LOGD("thread %lu named \"%s\"", tid, name);
     return 0;
 }
 static SYSV int sh_pthread_kill(pthread_s *t, int sig) { return sig == 0 ? 0 : L_ENOSYS; }

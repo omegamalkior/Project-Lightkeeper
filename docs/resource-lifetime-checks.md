@@ -6,7 +6,7 @@ The original loader retained one Windows handle and one heap record after a deta
 
 `loader/src/shim_pthread.c` now keeps one reference for the creator until it publishes the handle, one for the worker through its key destructors, and one for the right to join or detach a joinable worker. Join and detach compete for that last right atomically. A failed wait leaves it available for retry. The final release closes the handle and frees the record. A thread created outside the shim uses thread-local identity without a duplicate handle.
 
-`worker_lifetime_test.c` exercises 1,000 workers per case. It covers join, creation detached, detach before and after completion, self-detach, and a race between detach and return. It alternates normal return and explicit exit, forces early completion before publication, and checks thread-local destructors, return values, failure paths and a batch of 16 simultaneous workers. The test observer owns its own handle so it never has to dereference an expired ID.
+`worker_lifetime_test.c` exercises 1,000 workers per case. It covers join, creation detached, detach before and after completion, self-detach, and a race between detach and return. It alternates normal return and explicit exit, forces early completion before publication, and checks thread-local destructors, return values, failure paths and a batch of 16 simultaneous workers. The test observer owns its own handle so it never has to dereference an expired ID. In the early-exit cases, the creator receives the new worker’s thread ID after that worker has exited. The worker must still report its own Windows ID during startup.
 
 ## Mapping capacity
 

@@ -22,13 +22,18 @@ static void record_free(void *p) {
 static HANDLE start_worker(LPSECURITY_ATTRIBUTES sa, SIZE_T size, LPTHREAD_START_ROUTINE fn,
                            void *arg, DWORD flags, DWORD *tid) {
     if (fail_start) return NULL;
-    HANDLE h = CreateThread(sa, size, fn, arg, flags, tid);
+    // Model the worker running before the creator receives the thread ID.
+    DWORD id;
+    HANDLE h = CreateThread(sa, size, fn, arg, flags, finish_before_publish ? &id : tid);
     CHECK(h != NULL);
     InterlockedIncrement(&handles);
     // Never dereference a detached ID after it could have expired.
     CHECK(DuplicateHandle(GetCurrentProcess(), h, GetCurrentProcess(), &observer,
                           SYNCHRONIZE, FALSE, 0));
-    if (finish_before_publish) CHECK(WaitForSingleObject(observer, 10000) == WAIT_OBJECT_0);
+    if (finish_before_publish) {
+        CHECK(WaitForSingleObject(observer, 10000) == WAIT_OBJECT_0);
+        *tid = id;
+    }
     return h;
 }
 static BOOL close_worker(HANDLE h) {
@@ -69,6 +74,7 @@ static SYSV void *worker(void *arg) {
     enum mode mode = (enum mode)(flags >> 1);
     pthread_s *me = sh_pthread_self();
     CHECK(me != NULL);
+    CHECK((DWORD)sh_pthread_gettid_np(me) == GetCurrentThreadId());
     CHECK(sh_pthread_setspecific(key, me) == 0);
     if (mode == SELF_DETACH) CHECK(sh_pthread_detach(me) == 0);
     if (mode == DETACH_RUNNING) CHECK(WaitForSingleObject(gate, 10000) == WAIT_OBJECT_0);
