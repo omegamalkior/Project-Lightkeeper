@@ -442,7 +442,7 @@ class Prologue:
             self.log("prologue: fell, back to the last checkpoint")
             self.fell = time.monotonic()
             self.teleport(*self.back)
-        elif "go" in step and math.dist(self.position, step["at"]) < step.get("range", 4):
+        elif self._step_open() and "go" in step and math.dist(self.position, step["at"]) < step.get("range", 4):
             self.next_step()
 
     def teleport(self, position, yaw=0.0):

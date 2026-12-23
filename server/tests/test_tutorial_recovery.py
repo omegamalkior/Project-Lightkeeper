@@ -3,6 +3,7 @@ import json
 import os
 from pathlib import Path
 import shutil
+import struct
 import subprocess
 import sys
 import tempfile
@@ -51,6 +52,7 @@ class TutorialRecovery(unittest.TestCase):
         cls.enterClassContext(patch.object(os, "environ", env))
         import gate
         cls.gate = gate
+        cls.real_story = gate.prologue.STORY
         gate.prologue.STORY = STEPS
 
     def setUp(self):
@@ -445,6 +447,99 @@ class TutorialRecovery(unittest.TestCase):
             session.cs_Movie__PlayMontageOver(1, "first")
             session.set_attr.assert_called_once()
             self.assertEqual(json.loads(self.path.read_bytes())["avatars"]["42"]["prologue_step"], 1)
+
+    def test_position_update_waits_for_delayed_restore_and_active_owner(self):
+        def pos_frame(eid, pos):
+            xyz = b"".join(struct.pack("<Bf", i << 3 | 5, v) for i, v in enumerate(pos, 1))
+            return {1: [eid], 2: [self.gate.pb_field(4, xyz)]}
+
+        # Real STORY[17] ("Leave the library.") spawns 3.90m from its "go" target (range 4).
+        # A position update during resume's weapon-draw wait must not skip the checkpoint restore.
+        with patch.object(self.gate.prologue, "STORY", self.real_story):
+            self.avatar.update(login_step=10, prologue_step=18)
+            self.db.save()
+            restored = player(self.gate, self.avatar)
+            del restored.later
+            restored.arrived = True
+            restored.move_zev, restored.give_weapon = Mock(), Mock()
+            restored.ammo = {"kinetic": ["uid", "aw01c01", 1, 0]}
+            restored.show_ammo = Mock()
+            loop = Mock()
+            with patch.object(self.gate.prologue.asyncio, "get_running_loop", return_value=loop):
+                restored.cs_Space__OnTeleportDoneSec(1)
+            begin = loop.call_later.call_args.args[1]
+            before = self.path.read_bytes()
+            restored.on_game_update_pos_info(pos_frame(1, self.real_story[17]["back"][0]))
+            self.assertEqual(restored.step, 17)
+            self.assertEqual(self.path.read_bytes(), before)
+            restored.show_ammo.assert_not_called()
+            with patch.object(self.gate.prologue, "magazine", return_value=(37, 370)):
+                begin()
+            self.assertEqual(restored.step, 17)
+            self.assertEqual(json.loads(self.path.read_bytes())["avatars"]["42"]["prologue_step"], 17)
+            self.assertEqual(restored.ammo["kinetic"][3], 370)
+            restored.on_game_update_pos_info(pos_frame(1, self.real_story[17]["back"][0]))
+            self.assertEqual(restored.step, 18)
+
+        # A switched active role in LOGIN_STEP_M1 must not advance another role's "go" step.
+        with patch.object(self.gate.prologue, "STORY", [{"go": "target", "at": [1.0, 0.0, 0.0]}, STEPS[1]]):
+            self.avatar.update(login_step=10, prologue_step=0)
+            self.db.add_avatar(dict(roleid="43", login_step=10))
+            other = self.db.data["avatars"]["43"]
+            session = player(self.gate, self.avatar)
+            session.arrived = True
+            session.next_step(0)
+            before = self.path.read_bytes()
+            session.avatar = other
+            session.on_game_update_pos_info(pos_frame(1, [1.0, 0.0, 0.0]))
+            self.assertEqual(session.step, 0)
+            self.assertNotIn("prologue_step", other)
+            self.assertEqual(self.path.read_bytes(), before)
+
+    def test_normalized_remaps_and_stale_same_destination_timers(self):
+        story = [{"quest": f"step-{i}"} for i in range(6)]
+        for i in (1, 4):
+            story[i]["back"] = [i, 0, 0]
+        with patch.object(self.gate.prologue, "STORY", story):
+            for raw, target in ((2, 1), (3, 1), (5, 4), (9, 4), (1, 1), (4, 4)):
+                with self.subTest(remap=(raw, target)):
+                    self.avatar.update(login_step=10, prologue_step=raw)
+                    self.db.save()
+                    restored = player(self.gate, self.avatar)
+                    del restored.later
+                    loop = Mock()
+                    with patch.object(self.gate.prologue.asyncio, "get_running_loop", return_value=loop):
+                        restored.cs_Space__OnTeleportDoneSec(1)
+                    callback = loop.call_later.call_args.args[1]
+                    with patch.object(self.db, "save", wraps=self.db.save) as save:
+                        callback()
+                        self.assertEqual(save.call_count, int(raw != target))
+                    self.assertEqual(restored.step, target)
+                    self.assertEqual(json.loads(self.path.read_bytes())["avatars"]["42"]["prologue_step"], target)
+
+            for raw, newer in ((3, 2), (2, 3), (5, 9), (9, 5), (3, 1), (9, 4)):
+                with self.subTest(stale=(raw, newer)):
+                    self.avatar.update(login_step=10, prologue_step=raw, showedSeasonID=0)
+                    self.db.save()
+                    restored = player(self.gate, self.avatar)
+                    restored.remove_entity = Mock()
+                    del restored.later
+                    loop = Mock()
+                    with patch.object(self.gate.prologue.asyncio, "get_running_loop", return_value=loop):
+                        restored.cs_Space__OnTeleportDoneSec(1)
+                    callback = loop.call_later.call_args.args[1]
+                    peer = self.gate.GateDb(str(self.path))
+                    peer.data["avatars"]["42"]["prologue_step"] = newer
+                    peer.save()
+                    restored.cs_Season__SetShowedSeason(1)
+                    saved = self.path.read_bytes()
+                    restored.helpers, restored.to_come = ["held"], ["waiting"]
+                    with patch.object(self.db, "save", wraps=self.db.save) as save:
+                        callback()
+                        save.assert_not_called()
+                    self.assertEqual(self.path.read_bytes(), saved)
+                    restored.remove_entity.assert_not_called()
+                    self.assertEqual((restored.helpers, restored.to_come), (["held"], ["waiting"]))
 
     def test_restart_from_checkpoint_and_again_at_role_choice(self):
         # First process reaches a checkpoint. Each restart imports a fresh store.
