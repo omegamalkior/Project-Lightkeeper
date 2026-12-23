@@ -305,8 +305,12 @@ class Prologue:
 
     def enter(self, enemies):
         """The enemies of a fight, with the health of the tables."""
-        staged = [(prefab, place, yaw, hp or [combat.health(prefab, self.combat.scene, self.combat.level)])
-                  for prefab, place, yaw, *hp in enemies]
+        scene, level = self.combat.scene, self.combat.level
+        staged = []
+        for prefab, place, yaw, *hp in enemies:
+            resolved = hp or [combat.health(prefab, scene, level)]
+            combat.gun(prefab, scene, level)
+            staged.append((prefab, place, yaw, resolved))
         return [self.enemies.add(prefab, place, yaw, *hp, door=door(place))
                 for prefab, place, yaw, hp in staged]
 

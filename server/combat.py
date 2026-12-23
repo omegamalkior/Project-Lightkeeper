@@ -49,12 +49,15 @@ def frames(data):
 def rules(prefab, scene):
     """How well an enemy fights: a place says it for each rank (numericTier: 1 is a common soldier, 6 a boss)."""
     levels = table("CombatSceneData").get(scene, {}).get("monsterDifficulty") or ["1"]
-    level = levels[min(prefab.get("numericTier", 1), len(levels)) - 1]
+    level = by_rank(prefab, levels)
     return table("MonsterDifficultyConfigData").get(prefab.get("DifficultyTemplate"), {}).get(level, {})
 
 
 def by_rank(prefab, numbers):
-    return numbers[min(prefab.get("numericTier", 1), len(numbers)) - 1]
+    rank = prefab.get("numericTier")
+    if not isinstance(rank, int) or isinstance(rank, bool) or rank < 1:
+        rank = 1
+    return numbers[min(rank, len(numbers)) - 1]
 
 
 def growth(level):
@@ -75,11 +78,13 @@ class Gun:
     def __init__(self, prefab, scene, level, skill, frame, seconds):
         self.skill, self.frame, self.snipes = skill, frame["frameId"], frame["Type"] == "NonPlayerSnipe"
         conf = rules(prefab, scene)
-        self.burst = conf.get("emitNum", [1, 3])  # shots one after the other
-        self.warnings = conf.get("warnFireRound", [0, 0])  # bursts that miss on purpose, at the start of a fight
-        self.first, self.pause = conf.get("firstEmitInterval", [0.0, 0.0]), conf.get("GlobalCd", 1.5)
-        self.interval = [seconds + wait for wait in conf.get("emitInterval", [0.0, 0.0])]
-        self.reach = table("WeaponData").get(prefab["weaponIDList"][0], {}).get("absoluteDistance", [0.0, 50.0])[1]
+        self.burst = conf.get("emitNum") or [1, 3]  # shots one after the other
+        self.warnings = conf.get("warnFireRound") or [0, 0]  # bursts that miss on purpose, at the start of a fight
+        self.first, self.pause = conf.get("firstEmitInterval") or [0.0, 0.0], conf.get("GlobalCd", 1.5)
+        self.interval = [seconds + wait for wait in (conf.get("emitInterval") or [0.0, 0.0])]
+        weapon_id = (prefab.get("weaponIDList") or [None])[0]
+        dist = table("WeaponData").get(weapon_id, {}).get("absoluteDistance") or [0.0, 50.0]
+        self.reach = dist[1] if len(dist) > 1 else dist[0]
         self.damage = (table("BulletData").get(str(frame.get("bulletID")), {}).get("maxHitDamage", 0.0) *
                        (1 + by_rank(prefab, growth(level).get("baseSkillAttack") or [0.0])) *
                        conf.get("Property", {}).get("initSkillAttackRatio", 1.0) *
@@ -94,7 +99,7 @@ def gun(prefab_id, scene, level):
         data = table("SunshineData/MonsterSkillData/" + skill)
         for frame in frames(data.get("skillList")):
             if frame.get("Type") in ("NonPlayerCreateBullet", "NonPlayerSnipe"):
-                seconds = data["skillData"].get("totalTime", {}).get("mainTrackList", 0.25)
+                seconds = data.get("skillData", {}).get("totalTime", {}).get("mainTrackList", 0.25)
                 return Gun(prefab, scene, level, skill, frame, seconds)
     return None
 

@@ -171,6 +171,8 @@ class Enemies:
 
     def create(self, group):
         n = len(group.prefabs)
+        scene, level = self.session.combat.scene, self.session.combat.level
+        staged = []
         for i, prefab_id in enumerate(group.prefabs):
             prefab = combat.table("BasePrefab/MonsterPrefab").get(prefab_id)
             if prefab is None:
@@ -178,9 +180,12 @@ class Enemies:
             x, y, z = group.points[0]
             if n > 1:  # around the point
                 x, z = x + 2 * math.sin(math.tau * i / n), z + 2 * math.cos(math.tau * i / n)
-            group.members.append(self.enemy(prefab_id, [x, y, z], group.yaw,
-                                            combat.health(prefab_id, self.session.combat.scene, self.session.combat.level),
-                                            CAMPS.get(prefab["Property"].get("race"), 3)))
+            hp = combat.health(prefab_id, scene, level)
+            combat.gun(prefab_id, scene, level)
+            camp = CAMPS.get(prefab.get("Property", {}).get("race"), 3)
+            staged.append((prefab_id, [x, y, z], hp, camp))
+        for prefab_id, pos, hp, camp in staged:
+            group.members.append(self.enemy(prefab_id, pos, group.yaw, hp, camp))
 
     def remove(self, group):
         for e in group.members:
