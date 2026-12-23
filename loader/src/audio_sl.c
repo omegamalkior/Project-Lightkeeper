@@ -31,6 +31,7 @@ typedef struct { const void *vt; sl_obj *o; } sl_itf;
 typedef SYSV void (*bq_callback)(void *caller, void *ctx);
 
 #define NBUF 32
+bool g_audio_silent;  // Set at startup, before any player is created.
 enum { K_ENGINE, K_MIX, K_PLAYER };
 struct sl_obj {
     int kind;
@@ -316,11 +317,13 @@ static SYSV SLresult eng_CreateAudioPlayer(void *self, void **out, const sl_data
     o->bytes_per_sec = wf.nAvgBytesPerSec;
     o->pcm16 = bits == 16 && !is_float;
     o->ev = CreateEventW(NULL, FALSE, FALSE, NULL);
-    MMRESULT r = waveOutOpen(&o->wo, WAVE_MAPPER, &wf, (DWORD_PTR)o->ev, 0, CALLBACK_EVENT);
-    if (r != MMSYSERR_NOERROR) {
-        LOGW("audio: waveOutOpen failed (%u): playing silently", r);
-        o->wo = NULL;
-    } else waveOutPause(o->wo);  // OpenSL players start stopped: buffers wait for SetPlayState(PLAYING)
+    if (!g_audio_silent) {
+        MMRESULT r = waveOutOpen(&o->wo, WAVE_MAPPER, &wf, (DWORD_PTR)o->ev, 0, CALLBACK_EVENT);
+        if (r != MMSYSERR_NOERROR) {
+            LOGW("audio: waveOutOpen failed (%u): playing silently", r);
+            o->wo = NULL;
+        } else waveOutPause(o->wo);  // OpenSL players start stopped
+    }
     // game code runs in the callback: give the thread a committed stack like the game's own threads
     o->thread = CreateThread(NULL, 4 * 1024 * 1024, player_thread, o, 0, NULL);
     LOGI("audio: player %p: %u Hz, %u ch, %u-bit %s%s", (void *)o, rate, channels, bits, is_float ? "float" : "PCM",
@@ -409,7 +412,7 @@ int audio_selftest(void) {
     tone_cb(bq, &t);  // prime two buffers, as games do
     tone_cb(bq, &t);
     ((fn_set_state)VT(play)[0])(play, 3);
-    LOGI("audio test: playing a 440 Hz tone for 1.5 s");
+    LOGI("audio test: %s a 440 Hz tone for 1.5 s", g_audio_silent ? "silently processing" : "playing");
     ULONGLONG t0 = GetTickCount64();
     while (!t.done && GetTickCount64() - t0 < 5000) Sleep(10);
     Sleep(250);  // let the last buffers drain

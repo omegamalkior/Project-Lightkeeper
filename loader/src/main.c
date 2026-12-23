@@ -22,7 +22,8 @@ static void usage(void) {
     fprintf(stderr,
             "drloader --lib-dir <dir> --data-root <dir> [--dump-root <dir>] [--apk base.apk] [--strict] [--trace-fs]\n"
             "         [--log-level 0-4] [--no-init] [--no-run] [--run-seconds N (0 = until closed)]\n"
-            "         [--width W] [--height H] [--fullscreen] [--touch-keys] [lib.so ...]\n"
+            "         [--width W] [--height H] [--fullscreen] [--touch-keys] [--silent-audio] [lib.so ...]\n"
+            "drloader --test-audio [--silent-audio]\n"
             "  default libraries: libNgSocialNet.so libGame.so (dependencies first)\n");
 }
 
@@ -38,30 +39,33 @@ int main(int argc, char **argv) {
         }
     const char *libs[16];
     int nlibs = 0;
-    bool run_init = true, run_app = true;
+    bool run_init = true, run_app = true, test_audio = false;
     int run_seconds = 30, width = 1280, height = 720;
     bool fullscreen = false;
     const char *break_sym = NULL, *probe_at = NULL;
     const char *trace_at[32]; int ntrace = 0;
     for (int i = 1; i < argc; i++) {
-        if (!strcmp(argv[i], "--lib-dir") && i + 1 < argc) snprintf(g_opt.lib_dir, sizeof g_opt.lib_dir, "%s", argv[++i]);
-        else if (!strcmp(argv[i], "--data-root") && i + 1 < argc) snprintf(g_opt.data_root, sizeof g_opt.data_root, "%s", argv[++i]);
-        else if (!strcmp(argv[i], "--dump-root") && i + 1 < argc) snprintf(g_opt.dump_root, sizeof g_opt.dump_root, "%s", argv[++i]);
-        else if (!strcmp(argv[i], "--apk") && i + 1 < argc) snprintf(g_opt.apk_path, sizeof g_opt.apk_path, "%s", argv[++i]);
+        // A missing value must not consume a following flag such as --silent-audio.
+        bool has_value = i + 1 < argc && strncmp(argv[i + 1], "--", 2) != 0;
+        if (!strcmp(argv[i], "--lib-dir") && has_value) snprintf(g_opt.lib_dir, sizeof g_opt.lib_dir, "%s", argv[++i]);
+        else if (!strcmp(argv[i], "--data-root") && has_value) snprintf(g_opt.data_root, sizeof g_opt.data_root, "%s", argv[++i]);
+        else if (!strcmp(argv[i], "--dump-root") && has_value) snprintf(g_opt.dump_root, sizeof g_opt.dump_root, "%s", argv[++i]);
+        else if (!strcmp(argv[i], "--apk") && has_value) snprintf(g_opt.apk_path, sizeof g_opt.apk_path, "%s", argv[++i]);
         else if (!strcmp(argv[i], "--strict")) g_opt.strict = true;
         else if (!strcmp(argv[i], "--trace-fs")) g_opt.trace_fs = true;
         else if (!strcmp(argv[i], "--no-init")) run_init = false;
         else if (!strcmp(argv[i], "--no-run")) run_app = false;
-        else if (!strcmp(argv[i], "--capture-at") && i + 1 < argc) {
+        else if (!strcmp(argv[i], "--capture-at") && has_value) {
             extern double g_vk_capture_at[8]; extern int g_vk_capture_at_n;
             if (g_vk_capture_at_n < 8) g_vk_capture_at[g_vk_capture_at_n++] = atof(argv[++i]); else i++;
         }
         else if (!strcmp(argv[i], "--crash-dump-alloc")) { extern int g_crash_dump_alloc; g_crash_dump_alloc = 1; }
-        else if (!strcmp(argv[i], "--capture-frame") && i + 1 < argc) { extern int g_vk_capture_frame; g_vk_capture_frame = atoi(argv[++i]); }
+        else if (!strcmp(argv[i], "--capture-frame") && has_value) { extern int g_vk_capture_frame; g_vk_capture_frame = atoi(argv[++i]); }
         else if (!strcmp(argv[i], "--vk-layers")) { extern bool g_vk_keep_layers; g_vk_keep_layers = true; }
         else if (!strcmp(argv[i], "--trace-vk")) { extern unsigned char g_vk_trace; g_vk_trace = 1; }
-        else if (!strcmp(argv[i], "--server") && i + 1 < argc) { extern int g_net_server_port; g_net_server_port = atoi(argv[++i]); }
-        else if (!strcmp(argv[i], "--test-audio")) { int audio_selftest(void); return audio_selftest(); }
+        else if (!strcmp(argv[i], "--server") && has_value) { extern int g_net_server_port; g_net_server_port = atoi(argv[++i]); }
+        else if (!strcmp(argv[i], "--silent-audio")) { extern bool g_audio_silent; g_audio_silent = true; }
+        else if (!strcmp(argv[i], "--test-audio")) test_audio = true;
         else if (!strcmp(argv[i], "--pad")) {
             bool input_pad_add(const char *spec);
             if (++i >= argc || !input_pad_add(argv[i])) {
@@ -69,21 +73,27 @@ int main(int argc, char **argv) {
                 return 2;
             }
         }
-        else if (!strcmp(argv[i], "--tap") && i + 1 < argc) { void input_script_add(const char *); input_script_add(argv[++i]); }
-        else if (!strcmp(argv[i], "--run-seconds") && i + 1 < argc) run_seconds = atoi(argv[++i]);
-        else if (!strcmp(argv[i], "--break-sym") && i + 1 < argc) break_sym = argv[++i];
-        else if (!strcmp(argv[i], "--probe-list") && i + 1 < argc) probe_at = argv[++i];
-        else if (!strcmp(argv[i], "--trace-at") && i + 1 < argc) { if (ntrace < 32) trace_at[ntrace++] = argv[i + 1]; i++; }
-        else if (!strcmp(argv[i], "--width") && i + 1 < argc) width = atoi(argv[++i]);
-        else if (!strcmp(argv[i], "--height") && i + 1 < argc) height = atoi(argv[++i]);
+        else if (!strcmp(argv[i], "--tap") && has_value) { void input_script_add(const char *); input_script_add(argv[++i]); }
+        else if (!strcmp(argv[i], "--run-seconds") && has_value) run_seconds = atoi(argv[++i]);
+        else if (!strcmp(argv[i], "--break-sym") && has_value) break_sym = argv[++i];
+        else if (!strcmp(argv[i], "--probe-list") && has_value) probe_at = argv[++i];
+        else if (!strcmp(argv[i], "--trace-at") && has_value) { if (ntrace < 32) trace_at[ntrace++] = argv[i + 1]; i++; }
+        else if (!strcmp(argv[i], "--width") && has_value) width = atoi(argv[++i]);
+        else if (!strcmp(argv[i], "--height") && has_value) height = atoi(argv[++i]);
         else if (!strcmp(argv[i], "--fullscreen")) fullscreen = true;
         else if (!strcmp(argv[i], "--touch-keys")) {
             extern bool g_touch_keys;
             g_touch_keys = true;
         }
-        else if (!strcmp(argv[i], "--log-level") && i + 1 < argc) g_log_level = atoi(argv[++i]);
+        else if (!strcmp(argv[i], "--log-level") && has_value) g_log_level = atoi(argv[++i]);
         else if (argv[i][0] != '-' && nlibs < 16) libs[nlibs++] = argv[i];
         else { usage(); return 2; }
+    }
+    // Parse all options first so --silent-audio works in either order.
+    if (test_audio) {
+        int audio_selftest(void);
+        log_init(NULL);
+        return audio_selftest();
     }
     if (!g_opt.lib_dir[0] || !g_opt.data_root[0]) { usage(); return 2; }
     if (!nlibs) { libs[nlibs++] = "libNgSocialNet.so"; libs[nlibs++] = "libGame.so"; }
