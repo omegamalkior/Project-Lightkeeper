@@ -59,14 +59,14 @@ def coverage(index, code, directory=None):
                  for name in names)
 
 
-def main():
+def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("directory", type=Path, help="offline copy containing loadJson.txt")
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--language", choices=CODES, help="check only this language")
     mode.add_argument("--verified-codes", action="store_true",
                       help="emit only codes with three matching pack ranges for this launch")
-    args = parser.parse_args()
+    args = parser.parse_args(argv)
     codes = (args.language,) if args.language else CODES
     path = args.directory / "loadJson.txt"
     try:

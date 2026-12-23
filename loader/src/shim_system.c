@@ -224,6 +224,7 @@ static const char *const g_props[][2] = {
 static SYSV int sh___system_property_get(const char *name, char *value) {
     if (!strcmp(name, "persist.sys.locale") || !strcmp(name, "ro.product.locale")) {
         strcpy(value, language_current()->tag);
+        LOGD("property %s = %s", name, value);
         return (int)strlen(value);
     }
     for (size_t i = 0; i < sizeof g_props / sizeof *g_props; i++)

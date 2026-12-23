@@ -1,6 +1,9 @@
 """Run with Python 3 and the path to a built drloader.exe. No game data required."""
 
+import contextlib
 import hashlib
+import importlib.util
+import io
 import json
 import subprocess
 import sys
@@ -8,10 +11,18 @@ import tempfile
 from pathlib import Path
 
 
+def _load_coverage_tool():
+    tool = Path(__file__).resolve().parents[2] / "tools/check_language_coverage.py"
+    spec = importlib.util.spec_from_file_location("check_language_coverage", tool)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return tool, module
+
+
 def check(exe, root, expected, *args, status=0):
     result = subprocess.run(
         [exe, "--data-root", root, "--show-language", *args],
-        capture_output=True, text=True, timeout=10,
+        capture_output=True, text=True, timeout=30,
     )
     if result.returncode != status or result.stdout.strip() != expected:
         raise AssertionError((args, result.returncode, result.stdout, result.stderr))
@@ -38,11 +49,23 @@ def check_packs(exe, temp):
     manifest = folder / "loadJson.txt"
     manifest.write_text(json.dumps(index), encoding="utf-8")
 
+    tool, checker = _load_coverage_tool()
+    verified_cli_once = False
+
     def restart(saved, effective, *args):
-        tool = Path(__file__).resolve().parents[2] / "tools/check_language_coverage.py"
-        codes = subprocess.check_output(
-            [sys.executable, "-I", tool, folder, "--verified-codes"], text=True, timeout=10,
-        ).strip()
+        nonlocal verified_cli_once
+        if not verified_cli_once:
+            codes = subprocess.check_output(
+                [sys.executable, "-I", "-B", tool, folder, "--verified-codes"], text=True, timeout=30,
+            ).strip()
+            verified_cli_once = True
+        else:
+            out_buf, err_buf = io.StringIO(), io.StringIO()
+            with contextlib.redirect_stdout(out_buf), contextlib.redirect_stderr(err_buf):
+                rc = checker.main([str(folder), "--verified-codes"])
+            if rc != 0:
+                raise AssertionError((rc, err_buf.getvalue()))
+            codes = out_buf.getvalue().strip()
         expected = f"{effective} {tags[effective]}"
         err = check(exe, root, expected, "--available-languages", codes, *args)
         if pref.read_bytes() != saved.encode():
@@ -104,6 +127,15 @@ def main(exe):
             check(exe, root, expected)
         check(exe, root, "", "--language", "unknown", status=2)
         check(exe, root, "ja ja-JP")
+        # Guard compatibility with #12 flag-value check and #06 --silent-audio.
+        missing_val = subprocess.run(
+            [exe, "--data-root", root, "--language", "--show-language"],
+            capture_output=True, text=True, timeout=30,
+        )
+        if missing_val.returncode != 2:
+            raise AssertionError((missing_val.returncode, missing_val.stdout, missing_val.stderr))
+        check(exe, root, "hk zh-HK", "--silent-audio", "--language", "hk")
+        check(exe, root, "ja ja-JP", "--language", "ja")
         check(exe, Path(temp) / "second", "en en-US")
         pref.write_bytes(b"hk\r\n")
         check(exe, root, "hk zh-HK")

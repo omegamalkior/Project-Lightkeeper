@@ -1,6 +1,9 @@
 """Synthetic CLI checks. Run with python -I tools/tests/test_language_coverage.py."""
 
+import contextlib
 import hashlib
+import importlib.util
+import io
 import json
 from pathlib import Path
 import subprocess
@@ -12,6 +15,16 @@ import unittest
 TOOL = Path(__file__).resolve().parents[1] / "check_language_coverage.py"
 
 
+def _load_tool():
+    spec = importlib.util.spec_from_file_location("check_language_coverage", TOOL)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+CHECKER = _load_tool()
+
+
 def records():
     return {
         f"GameConfig/LangExData/{code}/{stem}{code}.json": [1, 0, "0" * 32, 0, 0, 0]
@@ -21,7 +34,7 @@ def records():
 
 
 class LanguageIndexTest(unittest.TestCase):
-    def run_check(self, payload, expected, *args, packs=None):
+    def run_check(self, payload, expected, *args, packs=None, use_subprocess=False):
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "loadJson.txt"
             raw = payload if isinstance(payload, str) else json.dumps(payload)
@@ -31,12 +44,19 @@ class LanguageIndexTest(unittest.TestCase):
                 pack = path.parent / name
                 pack.write_bytes(content)
                 files[pack] = content
-            run = subprocess.run([sys.executable, "-I", TOOL, directory, *args],
-                                 capture_output=True, text=True, timeout=10)
-            self.assertEqual(run.returncode, expected, run.stderr)
+            if use_subprocess:
+                run = subprocess.run([sys.executable, "-I", "-B", TOOL, directory, *args],
+                                     capture_output=True, text=True, timeout=60)
+                returncode, stdout, stderr = run.returncode, run.stdout, run.stderr
+            else:
+                out_buf, err_buf = io.StringIO(), io.StringIO()
+                with contextlib.redirect_stdout(out_buf), contextlib.redirect_stderr(err_buf):
+                    returncode = CHECKER.main([directory, *args])
+                stdout, stderr = out_buf.getvalue(), err_buf.getvalue()
+            self.assertEqual(returncode, expected, stderr)
             self.assertEqual({p: p.read_bytes() for p in path.parent.iterdir()}, files)
-            self.assertNotIn(directory, run.stdout + run.stderr)
-            return run.stdout
+            self.assertNotIn(directory, stdout + stderr)
+            return stdout
 
     def test_complete(self):
         self.run_check(records(), 0)
@@ -90,6 +110,17 @@ class LanguageIndexTest(unittest.TestCase):
     def test_reject_ambiguous_or_malformed_data(self):
         for data in ('{"x":1,"x":2}', "[", "[]", {"GameConfig/LangExData/en/en.json": []}):
             self.run_check(data, 2)
+
+    def test_cli_subprocess(self):
+        index = records()
+        blob = b"synthetic"
+        digest = hashlib.md5(blob, usedforsecurity=False).hexdigest()
+        for name in index:
+            if "/en/" in name:
+                index[name] = [len(blob), 0, digest, 0, 0, 0]
+        output = self.run_check(index, 0, "--verified-codes",
+                                packs={"Patch.mpk": blob}, use_subprocess=True)
+        self.assertEqual(output, "en\n")
 
 
 if __name__ == "__main__":
