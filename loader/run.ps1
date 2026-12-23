@@ -19,6 +19,11 @@ if ($checkLanguages) {
     $args[1] = $codes
 }
 . "$root\toolchain\env.ps1" | Out-Null
+if ($env:LIGHTKEEPER_ROLE) {
+    if ($env:LIGHTKEEPER_ROLE -cnotmatch '^[1-9][0-9]{0,19}\z') { throw "Invalid LIGHTKEEPER_ROLE" }
+    $env:LIGHTKEEPER_PANEL = Join-Path $root 'server\social_panel.py'
+    $env:LIGHTKEEPER_PYTHONW = (Get-Command pythonw.exe -CommandType Application -ErrorAction Stop | Select-Object -First 1).Source
+}
 $build = "$root\build\loader"
 if (-not (Test-Path "$build\build.ninja")) {
     cmake -S $PSScriptRoot -B $build -G Ninja -DCMAKE_BUILD_TYPE=RelWithDebInfo -DCMAKE_C_COMPILER=clang -DCMAKE_ASM_COMPILER=clang
