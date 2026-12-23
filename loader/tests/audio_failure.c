@@ -49,6 +49,17 @@ static SYSV void refill(void *queue, void *ctx) {
     if (InterlockedIncrement(&calls) < 100) bq_Enqueue(queue, pcm, sizeof pcm);
 }
 
+struct test_start {
+    sl_obj *player;
+    HANDLE ready;
+};
+
+static DWORD WINAPI start_player(void *arg) {
+    struct test_start *start = arg;
+    if (!SetEvent(start->ready)) return 1;
+    return player_thread(start->player);
+}
+
 static bool run(enum failure mode, unsigned bytes_per_sec, LONG expected_calls) {
     failure = mode;
     calls = writes = prepared = released = resets = 0;
@@ -62,10 +73,15 @@ static bool run(enum failure mode, unsigned bytes_per_sec, LONG expected_calls) 
     o->cb = refill;
     bq_Enqueue(&o->bq, pcm, sizeof pcm);
     if (mode == SECOND_WRITE) bq_Enqueue(&o->bq, pcm, sizeof pcm);
-    o->thread = CreateThread(NULL, 0, player_thread, o, 0, NULL);
+    // Thread startup can consume most of the callback measurement window on a busy runner.
+    struct test_start start = {o, CreateEventW(NULL, FALSE, FALSE, NULL)};
+    if (!start.ready) ExitProcess(2);
+    o->thread = CreateThread(NULL, 0, start_player, &start, 0, NULL);
+    if (!o->thread || WaitForSingleObject(start.ready, 2000) != WAIT_OBJECT_0) ExitProcess(2);
     Sleep(500);
     InterlockedExchange(&o->quit, 1);
     if (WaitForSingleObject(o->thread, 2000) != WAIT_OBJECT_0) ExitProcess(2);
+    CloseHandle(start.ready);
     int expected = mode == PREPARE ? 0 : mode == SECOND_WRITE ? 2 : 1;
     printf("case %d, callbacks %ld, writes %d, released %d of %d\n", mode, calls, writes, released, prepared);
     bool ok = calls >= expected_calls / 2 && calls <= expected_calls + expected_calls / 2 && writes == expected && released == prepared &&
