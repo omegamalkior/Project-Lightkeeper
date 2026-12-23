@@ -132,15 +132,17 @@ static bool enqueue(in_event *e, int delta, int *active_axes) {
     return accepted;
 }
 
-// The window and the scripted test producer share one set of touch contacts.
-static struct { int id; float x, y; } g_fingers[MAX_PTRS];
+// Both a mouse drag and a scripted tap use pointer zero. Only the
+// producer whose down was accepted may move or lift that contact.
+static struct { int id; float x, y; bool scripted; } g_fingers[MAX_PTRS];
 static int g_nfingers;
 
-static bool finger(int id, int action, float x, float y) {
+static bool touch_contact(int id, int action, float x, float y, bool scripted) {
     AcquireSRWLockExclusive(&g_queue.lock);
     int i = 0;
     while (i < g_nfingers && g_fingers[i].id != id) i++;
-    if (action == 0 ? i < g_nfingers || i == MAX_PTRS : i == g_nfingers) {
+    if (action == 0 ? i < g_nfingers || i == MAX_PTRS
+                    : i == g_nfingers || g_fingers[i].scripted != scripted) {
         ReleaseSRWLockExclusive(&g_queue.lock);
         return false;
     }
@@ -149,7 +151,10 @@ static bool finger(int id, int action, float x, float y) {
         ReleaseSRWLockExclusive(&g_queue.lock);
         return false;
     }
-    if (action == 0) g_fingers[i].id = id;
+    if (action == 0) {
+        g_fingers[i].id = id;
+        g_fingers[i].scripted = scripted;
+    }
     // The window uses exactly (-1,-1) for capture loss. Other negative
     // coordinates are real pointer positions outside the captured window.
     if (!(id == 0 && action == 1 && x == -1 && y == -1)) {
@@ -175,6 +180,10 @@ static bool finger(int id, int action, float x, float y) {
     }
     ReleaseSRWLockExclusive(&g_queue.lock);
     return accepted;
+}
+
+static bool finger(int id, int action, float x, float y) {
+    return touch_contact(id, action, x, y, false);
 }
 
 void input_touch(int action, float x, float y) { finger(0, action, x, y); }
@@ -512,10 +521,10 @@ void input_script_tick(double elapsed) {
     for (int i = 0; i < g_ntaps; i++)
         if (!g_taps[i].done && elapsed >= g_taps[i].t) {
             g_taps[i].done = true;
+            if (!touch_contact(0, 0, g_taps[i].x, g_taps[i].y, true)) continue;
             LOGI("input: scripted tap at (%.0f,%.0f)", g_taps[i].x, g_taps[i].y);
-            input_touch(0, g_taps[i].x, g_taps[i].y);
             Sleep(80);
-            input_touch(1, g_taps[i].x, g_taps[i].y);
+            touch_contact(0, 1, g_taps[i].x, g_taps[i].y, true);
         }
 }
 

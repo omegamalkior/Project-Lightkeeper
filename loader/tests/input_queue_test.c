@@ -1,6 +1,10 @@
 // Offline only. From loader/tests with Clang on Windows:
 // clang -std=c17 -D_CRT_SECURE_NO_WARNINGS input_queue_test.c -luser32 -o input_queue_test.exe
+#include <windows.h>
+static void simulated_delay(DWORD ms);
+#define Sleep simulated_delay
 #include "../src/input.c"
+#undef Sleep
 
 int g_log_level;
 void window_size(int *w, int *h) { *w = 1280; *h = 720; }
@@ -48,6 +52,61 @@ int64_t shim_fd_read(int fd, void *buf, size_t n) {
     tokens--;
     *(uint64_t *)buf = 1;
     return 8;
+}
+
+// Run an opposing producer at the exact point a scripted tap is held.
+// The real polling thread is never started.
+static int tap_waits, tap_interference;
+static void simulated_delay(DWORD ms) {
+    CHECK(ms == 80);
+    tap_waits++;
+    if (!tap_interference) return;
+    input_touch(0, 11, 21);
+    input_touch(2, 23, 33);
+    if (tap_interference == 1) input_touch(1, 41, 51);
+    else input_touch(1, -1, -1);
+}
+
+static void check_tap_ownership(in_queue *q) {
+    // A rejected tap must not move or release a drag, even when its
+    // original press has already reached the reader.
+    in_event *e;
+    input_touch(0, 11, 21);
+    if (sh_AInputQueue_getEvent(q, &e) != 0) { CHECK(false); return; }
+    CHECK(e->action == 0 && e->ids[0] == 0);
+    sh_AInputQueue_finishEvent(q, e, 1);
+    input_script_add("0,101,201");
+    input_script_tick(0);
+    CHECK(!tokens && !tap_waits);
+    input_touch(2, 35, 45);
+    input_touch(1, 41, 51);
+    int n = 0;
+    while (sh_AInputQueue_getEvent(q, &e) == 0) {
+        CHECK(e->npointers == 1 && e->ids[0] == 0);
+        CHECK(e->action == (n ? 1 : 2));
+        CHECK(e->x[0] == (n ? 41 : 35) && e->y[0] == (n ? 51 : 45));
+        sh_AInputQueue_finishEvent(q, e, 1);
+        n++;
+    }
+    CHECK(n == 2 && !tokens && !g_nfingers && !reserved_ups);
+
+    // Normal tap, a rejected mouse drag, and simulated capture loss.
+    for (tap_interference = 0; tap_interference < 3; tap_interference++) {
+        tap_waits = 0;
+        input_script_add("1,101,201");
+        input_script_tick(1);
+        input_script_tick(1); // a completed step must not repeat
+        n = 0;
+        while (sh_AInputQueue_getEvent(q, &e) == 0) {
+            CHECK(e->npointers == 1 && e->ids[0] == 0 && e->action == n);
+            CHECK(e->x[0] == 101 && e->y[0] == 201);
+            sh_AInputQueue_finishEvent(q, e, 1);
+            n++;
+        }
+        CHECK(n == 2 && tap_waits == 1);
+        CHECK(!tokens && !g_nfingers && !reserved_ups);
+    }
+    tap_interference = 0;
 }
 
 static void drain(in_queue *q, int expected) {
@@ -550,6 +609,7 @@ int main(void) {
         check_movement_combo(q, drag, false);
         check_movement_combo(q, drag, true);
     }
+    check_tap_ownership(q);
     check_shared_capacity(q);
     check_touch_keys(q);
     check_mixed_releases(q);
