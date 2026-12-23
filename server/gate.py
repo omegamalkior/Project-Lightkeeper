@@ -284,20 +284,51 @@ class GateSession(prologue.Prologue, quests.Handlers):
         self.seed = None
         self.pending_acks = []
         self.last_seen = self.last_tx = time.monotonic()
+        self.handshake_done = False
+        self.closed = False
 
     def log(self, msg):
         LOGF(f"[gate {self.name}] {msg}")
 
-    def send_raw(self, payload):
-        self.last_tx = time.monotonic()
-        self.proto.transport.sendto(self.prefix + payload, self.addr)
+    def is_established(self):
+        return bool(
+            self.handshake_done or self.rcv_nxt or self.snd_nxt or self.rcv_buf
+            or self.snd_buf or self.inbuf or self.rx is not None or self.tx is not None
+            or self.zc is not None or self.zd is not None or self.seed is not None
+            or self.avatar_id is not None or getattr(self, "entity_id", None) is not None
+        )
 
-    def keepalive(self):
+    def close(self):
+        self.closed = True
+        self.pending_acks.clear()
+        self.snd_buf.clear()
+        self.rcv_buf.clear()
+        self.fec.clear()
+        self.frags = b""
+        self.inbuf = b""
+
+    def send_raw(self, payload):
+        if getattr(self, "closed", False):
+            return
+        transport = getattr(getattr(self, "proto", None), "transport", None)
+        if transport is None:
+            return
+        is_closing = getattr(transport, "is_closing", None)
+        if is_closing and is_closing():
+            return
+        self.last_tx = time.monotonic()
+        transport.sendto(self.prefix + payload, self.addr)
+
+    def keepalive(self, now=None):
         """The client drops a link that receives nothing for a few seconds (timer at
         libGame.so+0x3db4870: per-link last-receive time against a timeout, then a step-0000
         probe and the disconnect). The real server is never quiet that long; when we have nothing
         to send, repeat the ack of the last segment received."""
-        if self.rcv_nxt and time.monotonic() - self.last_tx > KEEPALIVE:
+        if getattr(self, "closed", False):
+            return
+        if now is None:
+            now = time.monotonic()
+        if self.rcv_nxt and now - self.last_tx > KEEPALIVE:
             self.send_raw(self.seg(ACK, 0, now_ms(), self.rcv_nxt - 1))
 
     # ---- datagrams from the client ----
@@ -338,6 +369,7 @@ class GateSession(prologue.Prologue, quests.Handlers):
         elif step == b"\x00\x03":
             # conv and data as the real server sent them (the client stores the 10 data bytes and
             # echoes them in its control datagrams)
+            self.handshake_done = True
             self.send_raw(STEP4_CONV + b"\x00\x04" + STEP4_DATA + bytes(14))
             self.log("handshake complete")
 
@@ -394,22 +426,30 @@ class GateSession(prologue.Prologue, quests.Handlers):
         return struct.pack("<I", CONV_C) + struct.pack("<BBHIIII", cmd, frg, 128, ts, sn, self.rcv_nxt, len(data)) + data
 
     def flush(self):
-        out = b""
-        for ts, sn in self.pending_acks:
-            out += self.seg(ACK, 0, ts, sn)
-        self.pending_acks = []
-        t = now_ms()
-        for sn in sorted(self.snd_buf):
-            ent = self.snd_buf[sn]
-            if ent[1] is None or (t - ent[1]) & 0xFFFFFFFF > 300:
-                if len(out) + len(ent[0]) > 1200 and out:
-                    self.send_raw(out)
-                    out = b""
-                out += ent[0]
-                ent[1] = t
-                ent[2] += 1
+        if getattr(self, "closed", False):
+            return
+        out = bytearray()
+        if self.pending_acks:
+            for ts, sn in self.pending_acks:
+                ack = self.seg(ACK, 0, ts, sn)
+                if len(out) + len(ack) > 1200 and out:
+                    self.send_raw(bytes(out))
+                    out.clear()
+                out += ack
+            self.pending_acks = []
+        if self.snd_buf:
+            t = now_ms()
+            for sn in sorted(self.snd_buf):
+                ent = self.snd_buf[sn]
+                if ent[1] is None or (t - ent[1]) & 0xFFFFFFFF > 300:
+                    if len(out) + len(ent[0]) > 1200 and out:
+                        self.send_raw(bytes(out))
+                        out.clear()
+                    out += ent[0]
+                    ent[1] = t
+                    ent[2] += 1
         if out:
-            self.send_raw(out)
+            self.send_raw(bytes(out))
 
     def send_message(self, msg):
         parts = [msg[i:i + MSS] for i in range(0, len(msg), MSS)] or [b""]
@@ -421,6 +461,8 @@ class GateSession(prologue.Prologue, quests.Handlers):
 
     # ---- RPC ----
     def call(self, method, body=b"", quiet=False):
+        if getattr(self, "closed", False):
+            return
         idx = CLIENT[method]
         frame = struct.pack("<IH", 2 + len(body), idx) + body
         if not quiet:
@@ -458,6 +500,9 @@ class GateSession(prologue.Prologue, quests.Handlers):
         i = 0
         while i + 6 <= len(data):
             n, m = struct.unpack_from("<IH", data, i)
+            if n < 2 or i + 4 + n > len(data):
+                self.log(f"bad game RPC frame header (len={n}, remaining={len(data) - i}): dropped")
+                return
             body = data[i + 6:i + 4 + n]
             i += 4 + n
             name = GAME_SERVICE[m] if m < len(GAME_SERVICE) else f"method {m}"
@@ -901,6 +946,9 @@ class GateSession(prologue.Prologue, quests.Handlers):
     def cs_System__ClientPing(self, eid, ts, *rest):
         """PlayerSystemComponent: without PlayerSystem.ClientPong(ts) the client counts the link as dead
         (IsTimeOut, DISCONNECT_CHECK_TIME) and shows "Network unstable" (error 11250)."""
+        if eid not in self.guids:
+            self.log(f"client ping for unknown entity {eid!r}: ignored")
+            return
         self.entity_call("PlayerSystem.ClientPong", ts, eid=eid)  # client-side component name
 
     def cs_System__ClientKeepAlive(self, eid, *rest):
@@ -956,6 +1004,9 @@ class GateSession(prologue.Prologue, quests.Handlers):
         self.call("seed_reply", pb_field(1, self.seed))
 
     def on_session_key(self, f):
+        if LOGIN_KEY is None:
+            self.log("session key: emulator login key is not initialized")
+            return
         blob = f.get(1, [b""])[0]
         mode, plain = LOGIN_KEY.decrypt(blob)
         if plain is None:
@@ -968,6 +1019,9 @@ class GateSession(prologue.Prologue, quests.Handlers):
             self.log(f"session key: RSA padding {mode} gave no SessionKey ({len(plain)} bytes): {plain.hex()}")
             return
         key = sk.get(2, [b""])[0]
+        if not key:
+            self.log(f"session key: padding {mode} gave empty RC4 key: ignored")
+            return
         seed = sk.get(3, [None])[0]
         crypto = sk.get(5, [0])[0]
         self.log(f"session key: padding {mode}, {len(key)}-byte key, seed {seed} "
@@ -1530,10 +1584,20 @@ def udp_socket(host, port):
 class GateUdp(asyncio.DatagramProtocol):
     def __init__(self):
         self.sessions = {}
+        self.transport = None
+        self._ticker = None
 
     def connection_made(self, transport):
         self.transport = transport
-        asyncio.get_running_loop().create_task(self.ticker())
+        self._ticker = asyncio.get_running_loop().create_task(self.ticker())
+
+    def connection_lost(self, exc):
+        if self._ticker is not None:
+            self._ticker.cancel()
+            self._ticker = None
+        for s in list(self.sessions.values()):
+            s.close()
+        self.sessions.clear()
 
     def error_received(self, exc):
         LOGF(f"gate UDP: {type(exc).__name__}: {exc}")
@@ -1544,10 +1608,15 @@ class GateUdp(asyncio.DatagramProtocol):
         prefix, payload = data[:6], data[6:]
         port = prefix[4] << 8 | prefix[5]
         if port == 9999:  # latency probe: "n+<ms>" plus padding, echoed back
-            self.transport.sendto(data, addr)
+            if self.transport is not None and not getattr(self.transport, "is_closing", lambda: False)():
+                self.transport.sendto(data, addr)
             return
         key = (addr, prefix)
         s = self.sessions.get(key)
+        if s is not None and len(payload) == 30 and payload[4:6] == b"\xff\x00" and s.is_established():
+            s.log(f"same-port reconnect from {addr}: resetting stale session")
+            s.close()
+            s = None
         if s is None:
             s = self.sessions[key] = GateSession(self, addr, prefix)
             s.log(f"new UDP session from {addr}")
@@ -1563,14 +1632,18 @@ class GateUdp(asyncio.DatagramProtocol):
             for key, s in list(self.sessions.items()):
                 if t - s.last_seen > 120:
                     s.log("session idle for 120 s: dropped")
+                    s.close()
                     del self.sessions[key]
                     continue
-                if s.snd_buf:
-                    s.flush()
-                s.keepalive()
+                try:
+                    if s.snd_buf:
+                        s.flush()
+                    s.keepalive(t)
+                except Exception as e:  # never let one bad session kill the ticker
+                    s.log(f"transport: error {type(e).__name__}: {e}")
                 try:
                     s.enemies.tick()
-                    s.combat.tick(time.monotonic())
-                    s.abilities.tick(time.monotonic())
+                    s.combat.tick(t)
+                    s.abilities.tick(t)
                 except Exception as e:  # keep the emulator running
                     s.log(f"enemies: error {type(e).__name__}: {e}")
