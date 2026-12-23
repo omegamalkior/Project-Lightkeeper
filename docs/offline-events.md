@@ -8,7 +8,7 @@ This change sends no speculative client messages and grants no items.
 
 ## Try it
 
-Use the normal project setup, Python 3.11 or later and a disposable runtime.
+Use the normal project setup, Python 3.14 and a disposable runtime.
 Run the following from the repository root in separate terminals.
 
 ```powershell
