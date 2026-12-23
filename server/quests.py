@@ -48,7 +48,7 @@ class Quests:
         self.session = session
         self.fresh = set()
         self.people = {}  # entity id -> its key in the level script
-        self.talks = set()  # the conversations in Dialog_dialogData
+        self.talks = {}  # opened dialogue -> (quest, node)
         self.told = set()  # quests whose current step the client has got since the login
 
     def active(self):
@@ -262,20 +262,21 @@ class Quests:
         (DialogComponent._OnDialogDictSet)."""
         for choice in self.choices(who):
             if choice["id"] == dialog and dialog not in self.talks:
-                self.talks.add(dialog)
                 self.session.set_attr(self.session.avatar_id, ["Dialog_dialogData", dialog],
                                       {"id": dialog, "fromType": FROM_TASK, "taskID": choice["taskID"],
                                        "taskNodeID": choice["taskNodeID"], "entityID": who.decode()})
+                self.talks[dialog] = (choice["taskID"], choice["taskNodeID"])
+                return
 
     def talked(self, dialog):
         """The conversation is over."""
         if dialog not in self.talks:  # deleting what is not there is an error for the client
             return
-        self.talks.remove(dialog)
         self.session.set_attr(self.session.avatar_id, ["Dialog_dialogData", dialog], None)
-        for quest in map(int, list(self.active())):
-            if script(quest) and self.node(quest)["Param"].get("dialogID") == dialog:
-                self.finish(quest, self.active()[str(quest)]["node"])
+        # Only the published choice may finish. finish checks the original node.
+        quest, node_id = self.talks.pop(dialog)
+        if script(quest):
+            self.finish(quest, node_id)
 
     # ---- the other steps ----
     def event(self, name, **facts):
