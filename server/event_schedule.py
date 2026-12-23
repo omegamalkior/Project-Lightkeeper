@@ -111,15 +111,19 @@ class Schedule:
     def __init__(self, events, path):
         self.events = {e.id: e for e in events}
         self.db = sqlite3.connect(path, timeout=1)
-        self.db.executescript("""
-            CREATE TABLE IF NOT EXISTS clock (id INTEGER PRIMARY KEY, last INTEGER NOT NULL);
-            INSERT OR IGNORE INTO clock VALUES (1, 0);
-            CREATE TABLE IF NOT EXISTS receipts (
-                event TEXT, opened INTEGER, owner TEXT, request TEXT,
-                PRIMARY KEY(event, owner, request)
-            );
-            CREATE INDEX IF NOT EXISTS per_window ON receipts(event, owner, opened);
-        """)
+        try:
+            self.db.executescript("""
+                CREATE TABLE IF NOT EXISTS clock (id INTEGER PRIMARY KEY, last INTEGER NOT NULL);
+                INSERT OR IGNORE INTO clock VALUES (1, 0);
+                CREATE TABLE IF NOT EXISTS receipts (
+                    event TEXT, opened INTEGER, owner TEXT, request TEXT,
+                    PRIMARY KEY(event, owner, request)
+                );
+                CREATE INDEX IF NOT EXISTS per_window ON receipts(event, owner, opened);
+            """)
+        except BaseException:
+            self.db.close()
+            raise
 
     def close(self):
         self.db.close()
@@ -132,8 +136,12 @@ class Schedule:
         return self.db.execute("SELECT last FROM clock WHERE id=1").fetchone()[0]
 
     def snapshot(self, now):
-        with self.db:
-            current = self._advance(now)
+        if type(now) is not int or not 0 <= now <= LAST_TIME:
+            raise ValueError("expected whole Unix seconds in range")
+        current = self.db.execute("SELECT last FROM clock WHERE id=1").fetchone()[0]
+        if now > current:
+            with self.db:
+                current = self._advance(now)
         return [event.at(current) for event in self.events.values()]
 
     def claim(self, event_id, opened, owner, request, now, *, map_id=None):
@@ -169,14 +177,18 @@ class EventBoard:
 
     def __init__(self, calendar, directory, log, rpc_index=None, *, log_arg=80):
         self.schedule = Schedule(read_calendar(calendar), directory / "event-schedule.sqlite")
-        # Only this display connection shares the server loop. Never wait
-        # here for a receipt writer. Independent Schedule writers keep their
-        # normal timeout and transaction semantics.
-        self.schedule.db.execute("PRAGMA busy_timeout=0")
-        self.output = directory / "offline-events.txt"
-        self.log = log
-        self.previous = {}
-        self.progress = MapProgress(rpc_index, log_arg=log_arg)
+        try:
+            # Only this display connection shares the server loop. Never wait
+            # here for a receipt writer. Independent Schedule writers keep their
+            # normal timeout and transaction semantics.
+            self.schedule.db.execute("PRAGMA busy_timeout=0")
+            self.output = directory / "offline-events.txt"
+            self.log = log
+            self.previous = {}
+            self.progress = MapProgress(rpc_index, log_arg=log_arg)
+        except BaseException:
+            self.schedule.close()
+            raise
         self.handle = None
         self.published = None
         self.renew_at = 0
@@ -288,8 +300,10 @@ class EventBoard:
         self.closed = True
         if self.handle:
             self.handle.cancel()
-        self.schedule.close()
         try:
-            self.output.unlink(missing_ok=True)
-        except OSError as exc:
-            self.log(f"events: caption will expire automatically: {exc}")
+            self.schedule.close()
+        finally:
+            try:
+                self.output.unlink(missing_ok=True)
+            except OSError as exc:
+                self.log(f"events: caption will expire automatically: {exc}")

@@ -50,12 +50,16 @@ class MapProgress:
     def observe(self, line):
         """Return true only when a visible state transition needs publishing."""
         changed = self.expire()
+        if not line.startswith("[gate "):
+            return changed
+        if self.stage == "in_map":
+            move = _MOVEMENT.match(line, 0, 144)
+            if move:
+                if move[1] == self.origin[0]:
+                    self.expires = time.monotonic() + self.TIMEOUT
+                return changed
         msg = _METHOD.match(line, 0, 240)
         if msg is None:
-            if self.stage == "in_map":
-                move = _MOVEMENT.match(line, 0, 144)
-                if move and move[1] == self.origin[0]:
-                    self.expires = time.monotonic() + self.TIMEOUT
             return changed
 
         peer, direction, actor, name = msg.groups()

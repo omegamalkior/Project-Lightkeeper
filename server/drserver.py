@@ -431,7 +431,7 @@ async def event_display(calendar, directory):
         board.display_hook = board.gate_log
         EVENTS = board
         gate.LOGF = board.display_hook
-    elif board.display_source != source:
+    elif getattr(board, "display_source", None) != source:
         raise RuntimeError("a different event display is already running")
     board.display_users += 1
     try:

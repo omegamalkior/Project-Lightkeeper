@@ -21,6 +21,7 @@ void window_set_event_root(const char *root) {
 }
 
 static bool event_label(wchar_t *label, int capacity) {
+    if (!event_root || !event_root[0]) return false;
     char path[1100], data[1024];
     int n = snprintf(path, sizeof path, "%s\\offline-events.txt", event_root);
     if (n < 0 || n >= (int)sizeof path) return false;
@@ -32,6 +33,7 @@ static bool event_label(wchar_t *label, int capacity) {
     CloseHandle(file);
     if (!ok || !size || size == sizeof data - 1) return false;
     data[size] = 0;
+    if (data[0] < '0' || data[0] > '9') return false;
     char *end;
     long long until = strtoll(data, &end, 10);
     time_t now = time(NULL);
@@ -56,7 +58,7 @@ static void update_events(HWND window) {
 
 // A dedicated callback keeps the window's message switch available to other panels.
 static void CALLBACK event_timer(HWND h, UINT msg, UINT_PTR id, DWORD tick) {
-    if (event_root && event_timer_accepts(&event_clock, h, id)) update_events(h);
+    if (event_root && event_root[0] && event_timer_accepts(&event_clock, h, id)) update_events(h);
 }
 
 static void event_stop(HWND h) {
@@ -344,7 +346,7 @@ static DWORD WINAPI window_thread(void *p) {
                              r.right - r.left, r.bottom - r.top, NULL, NULL, wc.hInstance, NULL);
     if (g_hwnd) {
         RECT c;
-        if (event_root && event_timer_start(&event_clock, g_hwnd, event_timer)) {
+        if (event_root && event_root[0] && event_timer_start(&event_clock, g_hwnd, event_timer)) {
             update_events(g_hwnd);
         }
         GetClientRect(g_hwnd, &c);

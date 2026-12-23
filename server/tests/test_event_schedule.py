@@ -145,6 +145,25 @@ class ReceiptTests(unittest.TestCase):
         with ThreadPoolExecutor(max_workers=4) as pool:
             self.assertEqual(sum(pool.map(consume, range(4))), 1)
 
+    def test_corrupt_database_closes_handle_on_init_failure(self):
+        bad = Path(self.temp.name) / "corrupt.sqlite"
+        bad.write_bytes(b"not a sqlite file" * 8)
+        with self.assertRaises(sqlite3.DatabaseError):
+            Schedule(self.events, bad)
+        bad.unlink()
+
+    def test_snapshot_same_second_and_rollback_skip_writes(self):
+        a = self.open()
+        b = self.open()
+        a.snapshot(T)
+        changes_before = a.db.total_changes
+        self.assertEqual(a.snapshot(T)[0]["opened"], T)
+        self.assertEqual(a.snapshot(T - 60)[0]["opened"], T)
+        self.assertEqual(a.db.total_changes, changes_before)
+        b.snapshot(T + DAY)
+        self.assertEqual(a.snapshot(T)[0]["opened"], T + DAY)
+        self.assertEqual(a.db.total_changes, changes_before)
+
 
 class BoardTests(unittest.IsolatedAsyncioTestCase):
     def setUp(self):
@@ -305,6 +324,25 @@ class BoardTests(unittest.IsolatedAsyncioTestCase):
                 self.assertIs(server.EVENTS, original)
                 self.assertEqual(original.output.read_bytes(), caption)
                 self.assertEqual(loop.return_value.call_later.call_count, 1)
+
+    async def test_external_events_board_rejected_cleanly(self):
+        server = self.load_server()
+        server.gate.LOGF = self.lines.append
+        server.gate.rpc_index = None
+        server.EVENTS = self.board
+        with self.assertRaisesRegex(RuntimeError, "different event display"):
+            async with server.event_display(self.folder / "calendar.json", self.folder):
+                self.fail("replaced an externally installed event board")
+        self.assertIs(server.EVENTS, self.board)
+
+    async def test_board_init_failure_closes_schedule_handle(self):
+        runtime = self.folder / "initfail"
+        runtime.mkdir()
+        def boom(_name):
+            raise RuntimeError("bad rpc_index")
+        with self.assertRaisesRegex(RuntimeError, "bad rpc_index"):
+            EventBoard(self.folder / "calendar.json", runtime, self.lines.append, rpc_index=boom)
+        (runtime / "event-schedule.sqlite").unlink()
 
     async def test_display_teardown_preserves_a_newer_logger(self):
         server = self.load_server()
