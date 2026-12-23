@@ -98,3 +98,38 @@ class SharedCompletion:
             return self.profile.transact(self.role, edit)
         committed = self.profile.apply_once(self.role, "completion", receipt, edit)
         return committed and changed
+
+    def claim_reward(self, path, *, receipt, amount, rewards, credit):
+        """Stage one eligible permanent flag inside a ProfileRewards award.
+
+        Pass the ProfileRewards class and a draft-only credit callback. The
+        caller must check eligibility first and reuse one stable event ID.
+        Existing partial records are never automatically paid or repaired.
+        """
+        if type(receipt) is not str or not receipt.strip():
+            raise ValueError("Expected a stable reward ID")
+        if type(path) is not tuple or len(path) < 2:
+            raise ValueError("Expected a section and a permanent claim flag")
+        field = self.shapes
+        for key in path:
+            if type(key) is not str or not key or type(field) is not dict or key not in field:
+                raise ValueError("Undeclared claim path")
+            field = field[key]
+        if type(field) is not bool:
+            raise ValueError("Expected a permanent claim flag")
+
+        section = path[0]
+        change = True
+        for key in reversed(path[1:]):
+            change = {key: change}
+
+        def grant(draft, value):
+            record = draft.system(section)
+            updated = advance(record, change, shape=self.shapes[section])
+            if updated == record or not draft.claim("completion", receipt):
+                return False
+            record.update(updated)
+            return credit(draft, value) is True
+
+        # The callback and the outer award share a single immutable event ID.
+        return rewards(self.profile, grant).award(self.role, receipt, amount)

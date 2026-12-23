@@ -20,6 +20,15 @@ An absent backend is an error. The script takes no existing profile as input.
 The quest check interleaves changes to synthetic fields with award writes.
 It does not execute quest handlers.
 
+For the joint claim test, also check out `review/loot` (tested at
+`792bd0326e69`) in a trusted sibling directory named `loot`.
+
+    python -IB server/tests/check_completion_loot.py ../saves/server ../loot/server
+
+This separate test uses the peer's `ProfileRewards` and an invented counter.
+It verifies that one claim and one credit share one stored revision, including
+rejection, rollback, duplicate, and pre-existing partial-record cases.
+
 ## Caller responsibilities
 
 - Use `SharedCompletion` with an already registered role and a trusted
@@ -38,6 +47,22 @@ It does not execute quest handlers.
   registering the role again. Legacy `CompletionProfile` and
   `update_completion` require a transactional avatar store and do not
   provide event deduplication. Keep each record on one interface.
+
+## A permanent flag with a reward
+
+For a **new, already qualified** claim, call `record.claim_reward` once with
+the tuple path to a declared boolean flag, one stable string receipt,
+a positive integer amount, `rewards=ProfileRewards` and a trusted
+`credit(draft, amount)` callback. The callback must update only the supplied
+draft and return exactly `True` on success. Keep it free of other transactions,
+external effects and notifications. The caller still owns eligibility.
+
+Separate calls to `apply` and `award` leave a failure window between writes.
+The joined call stages both receipts, the permanent flag and the credit in
+one transaction. A repeated ID, a previously set flag or a declined credit
+does not commit. A false result alone does not prove payment. If a previous
+version recorded only one side, preserve it for reconciliation. Keep the
+original ID and never generate a replacement ID to force a payment.
 
 Passing these checks establishes storage behavior for the supplied backend.
 It cannot establish that a live event was produced, a reward was delivered

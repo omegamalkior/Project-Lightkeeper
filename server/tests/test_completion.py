@@ -112,6 +112,39 @@ class CompletionTests(unittest.TestCase):
         with self.assertRaises(RuntimeError):
             update_completion(object(), "first", "collection", {"seen": True})
 
+    def test_reward_requires_a_declared_flag(self):
+        rewards = Mock()
+        for path in ((), ("triumph",), ("triumph", "other"),
+                     ("achievement", "badge", "count")):
+            with self.assertRaises(ValueError):
+                self.record.claim_reward(path, receipt="earn", amount=3,
+                                         rewards=rewards, credit=Mock())
+        rewards.assert_not_called()
+
+    def test_one_reward_callback_binds_the_role_and_receipt(self):
+        draft = Mock()
+        section = {"kept": 1}
+        draft.system.return_value = section
+        draft.claim.return_value = True
+        credit = Mock(return_value=True)
+
+        def rewards(profile, grant):
+            self.assertIs(profile, self.profile)
+
+            def award(role, key, amount):
+                self.assertEqual((role, key, amount), ("first", "earn", 3))
+                return grant(draft, amount)
+
+            return Mock(award=award)
+
+        result = self.record.claim_reward(("triumph", "claimed"), receipt="earn",
+                                          amount=3, rewards=rewards, credit=credit)
+        self.assertTrue(result)
+        draft.system.assert_called_once_with("triumph")
+        draft.claim.assert_called_once_with("completion", "earn")
+        self.assertEqual(section, {"kept": 1, "claimed": True})
+        credit.assert_called_once_with(draft, 3)
+
 
 if __name__ == "__main__":
     unittest.main()
