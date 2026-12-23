@@ -136,27 +136,41 @@ def parse_client_hello(data):
     if len(data) < 5 + rec_len:
         return None
     hs = data[5:5 + rec_len]
+    if len(hs) < 4:
+        return {"error": "truncated handshake"}
     if hs[0] != 1:
         return {"error": f"handshake type {hs[0]}"}
     p = 4 + 2 + 32  # header, version, random
+    if p >= len(hs):
+        return {"error": "truncated client hello"}
     p += 1 + hs[p]  # session id
+    if p + 2 > len(hs):
+        return {"error": "truncated cipher suites"}
     p += 2 + struct.unpack(">H", hs[p:p + 2])[0]  # cipher suites
+    if p >= len(hs):
+        return {"error": "truncated compression"}
     p += 1 + hs[p]  # compression
     info = {"version": hs[4:6].hex(), "sni": None, "alpn": []}
     if p + 2 > len(hs):
         return info
-    end = p + 2 + struct.unpack(">H", hs[p:p + 2])[0]
+    ext_len = struct.unpack(">H", hs[p:p + 2])[0]
     p += 2
+    end = min(p + ext_len, len(hs))
     while p + 4 <= end:
         et, el = struct.unpack(">HH", hs[p:p + 4])
+        if p + 4 + el > end:
+            break
         body = hs[p + 4:p + 4 + el]
         if et == 0 and len(body) > 5:  # server_name
             n = struct.unpack(">H", body[3:5])[0]
-            info["sni"] = body[5:5 + n].decode("ascii", "replace")
+            if 5 + n <= len(body):
+                info["sni"] = body[5:5 + n].decode("ascii", "replace")
         elif et == 16 and len(body) > 2:  # ALPN
             q = 2
             while q < len(body):
                 n = body[q]
+                if q + 1 + n > len(body):
+                    break
                 info["alpn"].append(body[q + 1:q + 1 + n].decode("ascii", "replace"))
                 q += 1 + n
         p += 4 + el
@@ -176,7 +190,13 @@ async def read_http(reader, first):
     for l in lines[1:]:
         k, _, v = l.partition(":")
         headers[k.strip().lower()] = v.strip()
-    want = int(headers.get("content-length", "0") or 0)
+    raw_len = headers.get("content-length", "0") or "0"
+    try:
+        want = int(raw_len)
+    except ValueError:
+        raise ValueError(f"invalid content-length: {raw_len!r}")
+    if want < 0 or want > (16 << 20):
+        raise ValueError(f"content-length out of range: {want}")
     while len(body) < want:
         chunk = await asyncio.wait_for(reader.read(65536), 10)
         if not chunk:
@@ -265,25 +285,37 @@ def route(host, method, path, headers, body):
     if p.endswith("/sdk/server_time"):
         stamp = time.time()
         if EVENTS is not None:
-            EVENTS.tick("client", stamp)
+            try:
+                EVENTS.tick("client", stamp)
+            except RuntimeError:
+                pass
         now = int(stamp)
-        return 200, "application/json", json.dumps({"code": 0, "time": now, "server_time": now, "timestamp": now,
-                                                    "data": {"time": now}}).encode()
-    if EVENTS is not None and host == "drloader.local" and method == "GET" and p == "/offline-events":
-        if not EVENTS.tick("query"):
+        return 200, "application/json", (
+            f'{{"code": 0, "time": {now}, "server_time": {now}, "timestamp": {now}, "data": {{"time": {now}}}}}'
+        ).encode("ascii")
+    host_l = host.lower() if isinstance(host, str) else ""
+    if EVENTS is not None and host_l == "drloader.local" and method == "GET" and p == "/offline-events":
+        try:
+            ok = EVENTS.tick("query")
+        except RuntimeError:
+            ok = False
+        if not ok:
             return 503, "application/json", b'{"error":"calendar unavailable"}'
         return 200, "application/json", json.dumps(list(EVENTS.previous.values())).encode()
-    if host == "drloader.local" and p == "/gate-login-key":
+    if host_l == "drloader.local" and p == "/gate-login-key":
         # drloader's own request (loader/src/gate_key.c): the public half of the emulator's gate
         # login key, which the client then uses instead of the official one.
+        if gate.LOGIN_KEY is None:
+            return 503, "text/plain", b"gate login key not initialized\n"
         return 200, "application/x-pem-file", gate.LOGIN_KEY.pem
     if "/login-server/auth" in p:
         # Login server ("xyq_service"). LoginManager.OnXyqServerLogined reads "sauth", "token" and
         # "pos" (position in the entry queue: 0 = go straight to the game server). The token is our
         # own; the game server emulator is the only one that will ever see it.
         token = hashlib.sha256(f"local-session-{time.time_ns()}".encode()).hexdigest()
-        return 200, "application/json", json.dumps({"code": 0, "pos": 0, "token": token,
-                                                    "sauth": "local"}).encode()
+        return 200, "application/json", (
+            f'{{"code": 0, "pos": 0, "token": "{token}", "sauth": "local"}}'
+        ).encode("ascii")
     return None
 
 
@@ -358,7 +390,10 @@ async def handle(reader, writer):
 # (asiocore / AsioGateClientMgr) and the server speaks first; for now the emulator records the
 # session.
 def is_gate(host, port):
-    return all(p.isdigit() for p in host.split(".")) and host.count(".") == 3
+    if not isinstance(host, str):
+        return False
+    parts = host.split(".")
+    return len(parts) == 4 and all(p.isascii() and p.isdigit() and 0 <= int(p) <= 255 for p in parts)
 
 
 async def gate_session(host, port, reader, writer):
@@ -433,10 +468,10 @@ async def main():
     os.makedirs(os.path.dirname(trust), exist_ok=True)
     shutil.copyfile(PKI.ca_crt, trust)
     log(f"=== drserver listening on 127.0.0.1:{a.port}; CA installed as {trust} ===")
-    srv = await asyncio.start_server(handle, "127.0.0.1", a.port)
-    loop = asyncio.get_running_loop()
     gate.LOGF = log
     gate.LOGIN_KEY = gate.LoginKey(PKI.dir, PKI.openssl)
+    srv = await asyncio.start_server(handle, "127.0.0.1", a.port)
+    loop = asyncio.get_running_loop()
     await loop.create_datagram_endpoint(gate.GateUdp, sock=gate.udp_socket("127.0.0.1", a.port))
     async with srv, event_display(a.events, directory):
         await srv.serve_forever()
