@@ -144,7 +144,8 @@ static void set_fullscreen(HWND h, bool fullscreen) {
     bool ok;
     if (fullscreen) {
         MONITORINFO mi = { sizeof mi };
-        if (!GetMonitorInfoW(MonitorFromWindow(h, MONITOR_DEFAULTTONEAREST), &mi)) {
+        if (!GetMonitorInfoW(MonitorFromWindow(h, MONITOR_DEFAULTTONEAREST), &mi) ||
+            mi.rcMonitor.right <= mi.rcMonitor.left || mi.rcMonitor.bottom <= mi.rcMonitor.top) {
             LOGW("window: cannot determine fullscreen monitor");
             return;
         }
@@ -229,7 +230,7 @@ static LRESULT CALLBACK wndproc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
         InterlockedExchange(&g_resize_pending, 1);
         return 0;
     case WM_DPICHANGED:
-        if (!g_fullscreen) {
+        if (!g_fullscreen && !g_rollback_pending) {
             RECT *suggested = (RECT *)lp;
             SetWindowPos(h, NULL, suggested->left, suggested->top,
                          suggested->right - suggested->left, suggested->bottom - suggested->top,
@@ -274,8 +275,8 @@ static LRESULT CALLBACK wndproc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
         return 0;
     }
     case WM_SYSKEYDOWN:
-        if (wp == VK_RETURN && !(lp & (1u << 30))) {
-            set_fullscreen(h, !g_fullscreen);
+        if (wp == VK_RETURN) {
+            if (!(lp & (1u << 30))) set_fullscreen(h, !g_fullscreen);
             return 0;
         }
         // fall through

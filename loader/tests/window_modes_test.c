@@ -29,8 +29,9 @@ enum fault_kind {
 
 static DWORD mock_style = WS_OVERLAPPEDWINDOW | WS_VISIBLE;
 static RECT mock_bounds = { 100, 80, 1380, 800 };
-static const RECT mock_monitor = { -2560, 0, 0, 1080 };
-static int mock_calls, mock_error_logs;
+static const RECT mock_monitor_default = { -2560, 0, 0, 1080 };
+static RECT mock_monitor = { -2560, 0, 0, 1080 };
+static int mock_calls, mock_error_logs, mock_key_events, mock_touch_events;
 static enum fault_kind fault_queue[8];
 static int fault_head, fault_tail;
 
@@ -118,10 +119,10 @@ void log_msg(int level, const char *tag, const char *fmt, ...) {
 bool text_input_active(void) { return false; }
 void text_input_key(unsigned key) {}
 void text_input_char(uint32_t c) {}
-void input_touch(int a, float x, float y) {}
+void input_touch(int a, float x, float y) { ++mock_touch_events; }
 void input_scroll(float x, float y, float z) {}
-void input_key(int k, bool down, int repeat) {}
-int input_keycode_from_vk(unsigned k) { return 0; }
+void input_key(int k, bool down, int repeat) { ++mock_key_events; }
+int input_keycode_from_vk(unsigned k) { return (int)k; }
 bool input_touch_key(unsigned k, bool down) { return false; }
 
 static bool rect_eq(RECT a, RECT b) {
@@ -132,6 +133,9 @@ static void reset_state(int ox, int oy, int w, int h, bool hidden) {
     faults_clear();
     mock_calls = 0;
     mock_error_logs = 0;
+    mock_key_events = 0;
+    mock_touch_events = 0;
+    mock_monitor = mock_monitor_default;
     mock_style = hidden ? WS_OVERLAPPEDWINDOW : (WS_OVERLAPPEDWINDOW | WS_VISIBLE);
     mock_bounds = (RECT){ ox, oy, ox + w, oy + h };
     g_fullscreen = false;
@@ -341,11 +345,79 @@ static void test_double_and_triple_failures(HWND h) {
     CHECK(cases == 1920);
 }
 
+static void test_interactions_and_bounds(HWND h) {
+    // 1. Degenerate/empty monitor rect must be rejected before touching window style or bounds.
+    const RECT bad_monitors[] = {
+        { 0, 0, 0, 1080 },
+        { 100, 0, 50, 1080 },
+        { 0, 100, 1920, 100 },
+        { 0, 200, 1920, 100 },
+    };
+    for (size_t i = 0; i < _countof(bad_monitors); ++i) {
+        reset_state(100, 80, 1280, 720, false);
+        RECT initial = mock_bounds;
+        DWORD normal = mock_style;
+        mock_monitor = bad_monitors[i];
+        set_fullscreen(h, true);
+        CHECK(!g_fullscreen && !g_rollback_pending);
+        CHECK(mock_style == normal && rect_eq(mock_bounds, initial));
+    }
+
+    // 2. WM_DPICHANGED applies only when windowed AND no rollback is pending.
+    reset_state(100, 80, 1280, 720, false);
+    RECT dpi_rect = { 50, 40, 1650, 940 };
+    wndproc(h, WM_DPICHANGED, MAKEWPARAM(144, 144), (LPARAM)&dpi_rect);
+    CHECK(rect_eq(mock_bounds, dpi_rect));
+
+    // Fullscreen ignores WM_DPICHANGED.
+    set_fullscreen(h, true);
+    CHECK(g_fullscreen && rect_eq(mock_bounds, mock_monitor));
+    RECT dpi_ignored = { 10, 10, 810, 610 };
+    int calls_before = mock_calls;
+    wndproc(h, WM_DPICHANGED, MAKEWPARAM(96, 96), (LPARAM)&dpi_ignored);
+    CHECK(mock_calls == calls_before && rect_eq(mock_bounds, mock_monitor));
+
+    // Exit cleanly, then trigger double failure so g_rollback_pending is true while !g_fullscreen.
+    set_fullscreen(h, false);
+    CHECK(!g_fullscreen && rect_eq(mock_bounds, dpi_rect));
+    faults_push(F_POS);
+    faults_push(F_WRITE);
+    set_fullscreen(h, true);
+    CHECK(faults_all_consumed() && !g_fullscreen && g_rollback_pending);
+    calls_before = mock_calls;
+    wndproc(h, WM_DPICHANGED, MAKEWPARAM(120, 120), (LPARAM)&dpi_ignored);
+    CHECK(mock_calls == calls_before && rect_eq(mock_bounds, dpi_rect));
+    // Next explicit request recovers the decorated frame cleanly.
+    set_fullscreen(h, false);
+    CHECK(!g_rollback_pending && !g_fullscreen);
+    CHECK(mock_style == (WS_OVERLAPPEDWINDOW | WS_VISIBLE) && rect_eq(mock_bounds, dpi_rect));
+
+    // 3. Alt+Enter (WM_SYSKEYDOWN VK_RETURN) toggles fullscreen and suppresses key-repeat
+    //    even when VK_RETURN is already held in game_down (#18 interaction).
+    reset_state(100, 80, 1280, 720, false);
+    wndproc(h, WM_KEYDOWN, VK_RETURN, (LPARAM)(1 | (0x1cu << 16)));
+    CHECK(mock_key_events == 1);
+    wndproc(h, WM_SYSKEYDOWN, VK_RETURN, (LPARAM)(1 | (0x1cu << 16)));
+    CHECK(g_fullscreen && mock_key_events == 1);
+    // Repeat WM_SYSKEYDOWN must NOT leak a repeat VK_RETURN into input_key or toggle again.
+    wndproc(h, WM_SYSKEYDOWN, VK_RETURN, (LPARAM)(1 | (0x1cu << 16) | (1u << 30)));
+    CHECK(g_fullscreen && mock_key_events == 1);
+    // Focus loss (#18) releases the held key and any active drag without altering fullscreen mode.
+    wndproc(h, WM_LBUTTONDOWN, 0, MAKELPARAM(40, 50));
+    wndproc(h, WM_KILLFOCUS, 0, 0);
+    CHECK(g_fullscreen && mock_key_events == 2 && mock_touch_events == 2);
+    // Fresh Alt+Enter restores windowed mode cleanly.
+    wndproc(h, WM_SYSKEYDOWN, VK_RETURN, (LPARAM)(1 | (0x1cu << 16)));
+    CHECK(!g_fullscreen && mock_style == (WS_OVERLAPPEDWINDOW | WS_VISIBLE));
+    CHECK(mock_key_events == 2);
+}
+
 int main(void) {
     HWND h = (HWND)(uintptr_t)1;
     test_resize_ratios(h);
     test_single_faults(h);
     test_double_and_triple_failures(h);
+    test_interactions_and_bounds(h);
     printf("window_modes_test: %d checks, %d failed\n", g_checks, g_failures);
     return g_failures != 0;
 }
