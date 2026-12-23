@@ -102,8 +102,7 @@ class Quests:
         if not script(quest):
             self.missing(quest)
             return False
-        self.active()[str(quest)] = {"node": script(quest)["StartNodeID"], "done": []}
-        self.pass_over(quest)
+        self._save_step(quest, start=script(quest)["StartNodeID"])
         self.fresh.add(quest)
         return True
 
@@ -120,11 +119,40 @@ class Quests:
             "taskID": quest, "taskAcceptStatus": ACCEPTED, "firstShow": True, "finishIdxs": [], "nodeMap": {}})
         self.call("Task.AcceptTask", quest)
 
-    def pass_over(self, quest):
-        """On to the next step that the player has to do something for."""
-        while self.node(quest)["Type"] in SILENT:
-            self.leave_node(quest)
-        gate.DB.save()
+    def _save_step(self, quest, *, start=None, finishing=False):
+        """Commit an admission, departure or finish before sending its events."""
+        avatar, key = self.session.avatar, str(quest)
+        fields = ("quests", "questsDone", "topTask")
+        before = {name: avatar[name] for name in fields if name in avatar}
+        active = dict(avatar.get("quests", {}))
+        if start is None:
+            # leave_node mutates the current record and its history.
+            saved = active[key]
+            active[key] = dict(saved, done=list(saved["done"]))
+        else:
+            active[key] = {"node": start, "done": []}
+
+        avatar["quests"] = active
+        try:
+            if start is None:
+                self.leave_node(quest)
+            while self.node(quest)["Type"] in SILENT:
+                self.leave_node(quest)
+            ended = finishing and self.node(quest)["Type"] == "TaskFinishNode"
+            if ended:
+                # A terminal node cannot accept another arrival after a restart.
+                active.pop(key)
+                avatar["questsDone"] = {**avatar.get("questsDone", {}), key: 1}
+                avatar.pop("topTask", None)
+            gate.DB.save()
+        except Exception:
+            for name in fields:
+                if name in before:
+                    avatar[name] = before[name]
+                else:
+                    avatar.pop(name, None)
+            raise
+        return ended
 
     def leave_node(self, quest):
         saved, node = self.active()[str(quest)], self.node(quest)
@@ -160,22 +188,17 @@ class Quests:
         if saved is None or saved["node"] != node_id:  # it tells us again until it has the next one
             return
         param = self.node(quest)["Param"]
-        self.leave_node(quest)
-        self.pass_over(quest)
+        ended = self._save_step(quest, finishing=True)
         self.call("Task.EndTaskNodeFromServer", quest, node_id, END_SUCCESS)
         if param.get("reward"):
             self.session.rewards.give(*param["reward"])
-        if self.node(quest)["Type"] == "TaskFinishNode":
-            self.complete(quest)
+        if ended:
+            self._announce_completion(quest)
         else:
             self.start(quest)
 
-    def complete(self, quest):
+    def _announce_completion(self, quest):
         session = self.session
-        del self.active()[str(quest)]
-        session.avatar.setdefault("questsDone", {})[str(quest)] = 1
-        session.avatar.pop("topTask", None)
-        gate.DB.save()
         session.set_attr(session.avatar_id, ["Task_finishedTaskRecord", quest], 1)
         session.set_attr(session.avatar_id, ["Task_taskData", quest], None)
         session.log(f"quest {quest}: finished")
@@ -274,8 +297,7 @@ class Quests:
             session.teleport(param["position"], param.get("direction", 0.0))
             self.finish(quest, node_id)
         else:  # the next step begins when he gets there
-            self.leave_node(quest)
-            self.pass_over(quest)
+            self._save_step(quest)
             session.enter_space(place_of(node), param["position"], param.get("direction", 0.0))
 
     def follow(self, quest):
