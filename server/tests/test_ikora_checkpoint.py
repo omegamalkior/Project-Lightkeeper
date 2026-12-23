@@ -23,11 +23,13 @@ class Store:
         self.data = data
         self.profile = self
         self.writes = 0
+        self.reads = 0
 
     def save(self):
         self.writes += 1
 
     def read(self, role):
+        self.reads += 1
         return Row(system=lambda section: self.data[section].get(role, {}),
                    claimed=lambda section, key: role in self.data["claimed"])
 
@@ -48,7 +50,7 @@ class Avatar:
         self.notes.append(line)
 
 
-def open_journal(data, steps=ROUTE, role=41):
+def open_journal(data, steps=ROUTE, role=41, **props):
     def validate(definition, record):
         if not isinstance(record, dict) or "step" not in record:
             raise ValueError("Missing checkpoint")
@@ -59,7 +61,7 @@ def open_journal(data, steps=ROUTE, role=41):
     reader = journal.checkpoint_reader(gate, definition, validate)
     journal.install(gate, checkpoint=reader)
     actor = gate.GateSession()
-    actor.area_create("PlayerAvatar", {"uid": role})
+    actor.area_create("PlayerAvatar", {"uid": role, **props})
     return actor, gate.DB
 
 
@@ -68,6 +70,40 @@ class CheckpointTests(unittest.TestCase):
         self.data = {"avatars": {"41": {"login_step": 30}, "42": {"login_step": 30}},
                      "missions": {"41": {"fixture": {"step": 0}}}, "claimed": []}
         self.record = self.data["missions"]["41"]["fixture"]
+
+    def test_existing_quest_handler_keeps_ownership(self):
+        class Native(Avatar):
+            def cs_Task__TryFinishTaskNode(self, eid, task, node, *rest):
+                self.events.append((eid, task, node))
+
+        gate = Row(GateSession=Native, DB=Store(self.data), RPC_NAMES={}, rpc_index=lambda n: n)
+        journal.install(gate)
+        actor = gate.GateSession()
+        props = {"uid": 41, "AvatarLogin_step": 30, "Task_finishedTaskRecord": {}}
+        actor.area_create("PlayerAvatar", props)
+        actor.cs_Task__TryFinishTaskNode("current", 501, "sample", {})
+        self.assertEqual(actor.events, [("current", 501, "sample")])
+        self.assertIs(gate.GateSession, Native)
+        self.assertIs(actor.props, props)
+        self.assertEqual(gate.RPC_NAMES, {})
+        self.assertEqual(gate.DB.writes, 0)
+
+    def test_pending_avatar_overrides_a_finished_save(self):
+        # A property override can disagree with the completed character on disk.
+        before = json.dumps(self.data, sort_keys=True)
+        for stage in (0, 10, 20, 29, True, 30.0, "30", None):
+            with self.subTest(stage=stage):
+                props = {"AvatarLogin_step": stage, "Guide_triggeredTutor": {9: True}}
+                actor, db = open_journal(json.loads(before), **props)
+                self.assertEqual(actor.props, {"uid": 41, **props})
+                self.assertEqual(actor.events, [])
+                self.assertEqual((db.reads, db.writes), (0, 0))
+                self.assertEqual(json.dumps(db.data, sort_keys=True), before)
+
+        actor, db = open_journal(self.data, AvatarLogin_step=30)
+        self.assertEqual(actor.events, ["Task.AcceptTask"])
+        self.assertEqual((db.reads, db.writes), (1, 1))
+        self.assertEqual(actor.props["Task_taskData"][10157]["currentNodeIdxs"], [1])
 
     def test_duplicate_and_late_arrival_cannot_change_the_checkpoint(self):
         actor, db = open_journal(self.data)

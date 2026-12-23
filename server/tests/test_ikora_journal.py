@@ -17,12 +17,17 @@ def trial(*, wire=False):
         root = Path(tmp).resolve()
         server = root / "server"
         server.mkdir()
+        source = Path(__file__).resolve().parents[1]
         names = ["ikora_journal"]
         if wire:
             names.extend(["gate", "mpack", "drserver"])
+            # Current releases split avatar creation across these modules.
+            # Never depend on a previous test adding its server to sys.path.
+            for name in ("abilities", "characters", "combat", "enemies", "prologue", "quests", "rewards"):
+                if (source / (name + ".py")).is_file():
+                    names.append(name)
         for name in names:
-            shutil.copyfile(Path(__file__).resolve().parents[1] / (name + ".py"),
-                            server / (name + ".py"))
+            shutil.copyfile(source / (name + ".py"), server / (name + ".py"))
         with patch.dict(os.environ), patch.dict(sys.modules), \
                 patch.object(sys, "path", [str(server), *sys.path]):
             for key in list(os.environ):
@@ -155,12 +160,15 @@ class JournalWire(unittest.TestCase):
             map_op, list_op = (38, 37) if typed else (45, 44)
             self.assertEqual(Path(gate.DB.path), path)
 
-            def login(uid):
+            def login(uid, *, stage=None):
                 avatar = gate.GateSession(None, ("127.0.0.1", 0), bytes(6))
                 sent = []
                 avatar.log = lambda msg: None
                 avatar.call = lambda name, body: sent.append((name, pb(body)))
-                avatar.avatar_login(uid)
+                if stage is None:
+                    avatar.avatar_login(uid)
+                else:
+                    avatar.area_create("PlayerAvatar", {"uid": uid, "AvatarLogin_step": stage})
                 self.assertEqual(sent[0][0], "area_create_entity")
                 entity = sent[0][1]
                 self.assertEqual(entity[1], [b"PlayerAvatar"])
@@ -171,11 +179,38 @@ class JournalWire(unittest.TestCase):
             def entries(item):
                 return [pb(b) for b in pb(item[4][0]).get(2, [])]
 
+            def check_calls(eid, calls, *prefix):
+                expected = list(prefix)
+                if hasattr(gate.GateSession, "open_shops"):
+                    expected.append("ShopVendor.ReceiveGoodsInfo")
+                expected.append("OnTeleportIn")
+                self.assertEqual(len(calls), len(expected))
+                for call, method in zip(calls, expected):
+                    self.assertEqual(call[1], eid)
+                    self.assertEqual(gate.unzigzag(pb(call[3][0])[2][0]), gate.rpc_index(method))
+
+            # Exercise the same outgoing override on servers that predate
+            # avatar_login's support for supplying it from configuration.
+            before = path.read_bytes()
+            _, props, calls = login(41, stage=29)
+            self.assertEqual(pb(props[b"AvatarLogin_step"][3][0])[1], [29])
+            self.assertNotIn(b"Task_taskData", props)
+            self.assertFalse(calls)
+            self.assertEqual(path.read_bytes(), before)
+
             for restart in (False, True):
                 if restart:
                     before = path.read_bytes()
                     gate.DB = gate.GateDb(str(path))
                 eid, props, calls = login(41)
+                if hasattr(gate, "quests"):
+                    # Native quests start after arrival. An empty journal at
+                    # avatar creation is not permission to seed the trial.
+                    self.assertIn(b"Task_finishedTaskRecord", props)
+                    self.assertNotIn(b"Task_taskData", props)
+                    check_calls(eid, calls)
+                    self.assertEqual(path.read_bytes(), before)
+                    continue
                 task_map = props[b"Task_taskData"]
                 # A duplicate operation here would override the map assignment.
                 self.assertEqual(task_map[1], [10])
@@ -206,21 +241,18 @@ class JournalWire(unittest.TestCase):
                 self.assertNotIn(b"childNodeList", detail)
                 self.assertEqual(fields[b"finishIdxs"][1], [list_op])
                 self.assertFalse(entries(fields[b"finishIdxs"]))
-                self.assertEqual(len(calls), 2)
-                for call, method in zip(calls, ("Task.AcceptTask", "OnTeleportIn")):
-                    self.assertEqual(call[1], eid)
-                    self.assertEqual(gate.unzigzag(pb(call[3][0])[2][0]), gate.rpc_index(method))
+                check_calls(eid, calls, "Task.AcceptTask")
                 self.assertEqual(gate.mpack.unpack(calls[0][11][0]), [10157])
                 self.assertEqual(json.loads(path.read_bytes())["ikora_journals"]["41"],
                                  {"completed": [10156], "active": 10157})
                 if restart:
                     self.assertEqual(path.read_bytes(), before)
-            _, props, calls = login(42)
+            eid, props, calls = login(42)
             self.assertNotIn(b"Task_taskData", props)
-            self.assertEqual(len(calls), 1)
-            _, props, calls = login(43)
+            check_calls(eid, calls)
+            eid, props, calls = login(43)
             self.assertNotIn(b"Task_taskData", props)
-            self.assertEqual(len(calls), 1)
+            check_calls(eid, calls)
             self.assertNotIn("43", gate.DB.data["ikora_journals"])
             self.assertFalse((root / "runtime" / "haven-dialogue").exists())
             self.assertNotIn("walk", sys.modules)
@@ -242,7 +274,7 @@ class JournalWire(unittest.TestCase):
                     self.assertNotIn(1, outer)
                 self.assertEqual(outer[4], nested[4])
 
-    def test_finish_request_is_evidence_only(self):
+    def test_finish_request_reaches_its_owner(self):
         with trial(wire=True) as (root, journal):
             self.seed(root)
             import drserver
@@ -267,6 +299,19 @@ class JournalWire(unittest.TestCase):
 
             def observed():
                 return sum(m.startswith("Ikora journal received") for m in messages)
+
+            if hasattr(gate, "quests"):
+                # Exercise the inherited dispatch with a synthetic active task.
+                with patch.object(player, "quests") as owner, \
+                        patch.object(gate.quests, "script", return_value={"fixture": True}):
+                    owner.active.return_value = {"501": {}}
+                    owner.node.return_value = {"Type": "TaskTargetPos"}
+                    request(current, 502, "other", {})
+                    request(current, 501, "sample", {})
+                    owner.finish.assert_called_once_with(501, "sample")
+                self.assertEqual(observed(), 0)
+                self.assertEqual(path.read_bytes(), saved)
+                return
 
             first = journal.FIRST_OBJECTIVE
             request(old, 10157, first, {})

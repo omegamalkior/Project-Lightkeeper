@@ -145,6 +145,10 @@ def _objective(checkpoint, role):
 
 def install(gate, *, checkpoint=None):
     """Optional server reader: checkpoint(role) -> (verified route, completed count)."""
+    # Native quests are announced after arrival. Even an empty login map can
+    # have an owner. Keep its inherited finish handler and registration intact.
+    if callable(getattr(gate.GateSession, "cs_Task__TryFinishTaskNode", None)):
+        return
     finish = "Task.TryFinishTaskNode"
     gate.RPC_NAMES.setdefault(gate.rpc_index(finish), finish)
 
@@ -158,6 +162,11 @@ def install(gate, *, checkpoint=None):
             self.journal_avatar = None
             self.journal_role = None
             if not props or type(props.get("uid")) is not int or "Task_taskData" in props:
+                return super().area_create(cls, props)
+            # The outgoing creation stage can override the saved one. Older
+            # servers omit it, so the saved character still has the final say.
+            stage = props.get("AvatarLogin_step", CREATION_DONE)
+            if type(stage) is not int or stage != CREATION_DONE:
                 return super().area_create(cls, props)
             role = str(props["uid"])
             if role not in gate.DB.data["avatars"]:

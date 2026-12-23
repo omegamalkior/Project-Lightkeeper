@@ -1,7 +1,13 @@
 # Ikora journal admission trial
 
-This opt-in server path sends an accepted mission with one active objective
-to the game's player avatar. It sends the acceptance event at the first
+**Native quest handling takes precedence.** When the server already handles
+`Task.TryFinishTaskNode`, installing this trial leaves the server class and
+method registration unchanged. Native quests can start after arrival, even
+when the initial avatar has no active task map. The flag still isolates the
+trial database. It does not add Ikora to a server with native quest handling.
+
+On older servers without that handler, the trial sends an accepted mission
+with one active objective to the avatar. It sends acceptance at the first
 objective and suppresses it when restoring a later checkpoint. It does
 not start the dialogue panel or read F8.
 Default servers and the older panel trial stay separate.
@@ -10,7 +16,7 @@ Default servers and the older panel trial stay separate.
 server selection before the journal could be opened. No journal entry,
 objective marker, dialogue, completion or reward has been verified in-game.
 
-## Offline test
+## Offline test on servers without native quest handling
 
 Use the normal local-only setup. In a fresh server terminal leave
 `LIGHTKEEPER_HAVEN_TRIAL` and `LIGHTKEEPER_HAVEN_PANEL` unset.
@@ -26,11 +32,15 @@ Each finished test character starts at a **synthetic checkpoint** after task 101
 The trial never imports existing campaign progress. A saved record
 missing that prerequisite or already past Ikora receives no assignment.
 An unfinished character reserved by the creation screen receives no quest.
+When the outgoing avatar includes `AvatarLogin_step`, it must also be the
+integer `30` (creation complete). A pending or malformed stage passes the
+original avatar through without reading a checkpoint or saving admission.
+Older servers that omit the field still use the saved character's stage.
 Leave the selected character's `uid` out of `DRGATE_PROPS`. Other avatar
 properties pass through, including an existing journal supplied by its owner.
 To return to normal, start the server in a fresh terminal without the flag.
 
-## What to check
+## What to check in the fallback trial
 
 1. Inspect the outgoing avatar creation and the following `Task.AcceptTask`
    event. The server assigns 10157, with no click on a separate window.
@@ -46,7 +56,7 @@ To return to normal, start the server in a fresh terminal without the flag.
    the current avatar, task and objective. It never awards progress or
    treats a request as proof of arrival or journal visibility.
 
-## Restoring a verified checkpoint
+## Restoring a verified checkpoint in the fallback trial
 
 The standalone trial has only the first objective. An integration that
 already has the checklist and save libraries can supply a read-only
@@ -113,3 +123,7 @@ before passing the node to a consumer that requires an actual Boolean.
 Run `python -I -B server/tests/test_ikora_journal.py` with Python 3.14
 to check the server in a temporary directory. Tests use synthetic characters
 and inspect outgoing messages in memory. They require no game or network.
+On a quest-enabled server, the tests check that the original handler
+receives a matching completion exactly once and that an avatar can reopen
+without a second journal assignment. On both paths they check the order
+of the server's shop and teleport events when present.
