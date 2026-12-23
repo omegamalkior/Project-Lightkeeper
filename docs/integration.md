@@ -1,12 +1,35 @@
 # Haven integration and developer index
 
+## Current offline comparison, 23 December 2026
+
+**The source checks pass. Client acceptance remains open.** The [official quest update](https://github.com/KIexster/Project-Lightkeeper/commit/e204c07f04abc6ee3e7a4fbe0425cce7f61b33b1) reached [fork main](https://github.com/omegamalkior/Project-Lightkeeper/commit/b04fd3783de8dc4d135204a15b6352c7ddd6a967). Its seven incoming file changes matched, as did all 32 changes in the [preceding merge](https://github.com/omegamalkior/Project-Lightkeeper/commit/d13fc40137863d531305f0d8764f2c849b60ad5c). The [fork workflow](https://github.com/omegamalkior/Project-Lightkeeper/actions/runs/51340449627) passed. At these revisions the only differences from official main are the workflow and two test files.
+
+This branch supplies optional adapters and regression tests. **Neither main uses them yet.** The combined fixture uses one detached character snapshot and one transaction per checkpoint. Give `character_view` the restored public fields after roles, saved weapons and equips have been resolved. A starter loadout cannot replace an existing roster. A selection or weapon conflict requires the caller to reconcile the writers before publishing the view. Never silently substitute a different copy.
+
+| Dependency | Verified boundary | Remaining work |
+| --- | --- | --- |
+| [Saves](https://github.com/omegamalkior/Project-Lightkeeper/tree/b8ab75c61fe7d9521ef7339d76be2691ca62e47f/server/progress) and [XP](https://github.com/omegamalkior/Project-Lightkeeper/blob/93150b6aaa2f8c1525c399d370e9e27a351809e0/server/team_xp.py) | A first completion from level 3 with 88 XP and a 27 XP credit at a cost of 100 persisted level 4 with 15 XP in both readers. A retry left the file unchanged. A failed replacement left the claim available. | Use `save_mission` as the single checkpoint writer for this path. Confirm any imported claim with the producer before paying it. Keep the ordinary reward writer from paying the same event again. |
+| [Equipment](https://github.com/omegamalkior/Project-Lightkeeper/blob/b584305568b27c26a20bee98232c084e95e876ee/server/equip_primary.py) and [roster](https://github.com/omegamalkior/Project-Lightkeeper/commit/6aee4180059b31b1805a4c1508dabba0640b9c70) | An inventory-only swap reproduced a disagreement. The adapter rejects it and keeps the original save. Matching selections preserve other characters, upgrades and perks. | Connect one authoritative selection to both writers. Verify the visible weapon after changing roles and returning. |
+| Current main and integration | Equal synthetic inputs to the selected character, reward and completed-quest readers preserved completed quest IDs across a cold reopen. | Check actual quest events, gameplay, the HUD and restart on one eligible build. No event dispatch, client launch, performance gain or release approval is implied. |
+
+Run from this branch with separate local checkouts at the two revisions linked above. Only the combined command requires those checkouts. It uses temporary synthetic data, starts an independent Python reader and checks a failed write.
+
+```sh
+python -IB server/tests/test_haven_state.py -v
+python -IB tools/verify_progress_handoff.py ../saves/server --xp ../xp/server
+```
+
+For a client result, first bind the supported platform, region and release to a complete measured installation, the matching hotfix and content, and the exact server, loader, launcher and changes under review. Historical observations below cannot establish that match.
+
+## Earlier branch comparisons
+
 **22 December 2026.** A fresh offline profile reached the title screen and the local subtitle panel connected. Dismissing the warning left the server field empty. No player creation or map-entry event followed. This is the first open step in the client journey. The same build and patch labels on another installation do not establish the same starting state.
 
 This review fixes three handoffs. The shared panel reuses the roster fix for the selected character. The alternative acceptance patch performs the matching lookup when equipment is installed. A single validator determines eligibility for both login and mission XP. A versioned prompt can either advance dialogue or change the character for the next login. Choose one panel transport per checkout.
 
 The default fork branch lacks the optional trial, equipment and XP implementations. The [shared code](../server/haven_state.py) and [unit tests](../server/tests/test_haven_state.py) live directly on this review branch. Small patches below connect the optional features on their own revisions. This review leaves the reserved gate and protocol files unchanged. Checking out this branch alone does not turn on those features.
 
-## Reproduce the fixes
+## Reproduce the earlier branch checks
 
 Run the standalone checks here with Python 3.14.
 

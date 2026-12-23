@@ -1,9 +1,11 @@
-"""Pure rules shared by the offline mission, XP and Haven panel adapters.
+"""Shared checks and adapters for the offline mission, XP and Haven panel.
 
 Each caller supplies a definition loaded by the local server. The save never
 defines its own completion threshold or reward. No client data is bundled.
 """
 import math
+import time
+from types import SimpleNamespace
 
 
 def checkpoint(mission, record):
@@ -53,6 +55,48 @@ def login_character(mission, record, starting):
     return mission.reward if state.get("equipped") else starting
 
 
+def _credit(data, role, event, amount, award):
+    """Translate the ordinary balance for the receipt writer, then publish both views."""
+    player = data["avatars"][role]
+    teams = data.get("team_progress", {})
+    team = teams.get(role, {})
+    if event in team.get("receipts", {}):
+        return data
+    current = data
+    if "teamLevel" in player or "teamExp" in player:
+        info = player.get("pub_info", {})
+        level = player.get("teamLevel", info.get("teamLevel", 1))
+        xp = player.get("teamExp", team.get("xp", 0))
+        # The initial roster may supply level one before any XP journal exists.
+        # A real journal is stronger evidence. Never reset a paid progression.
+        previous = info.get("teamLevel", level)
+        if (type(level) is not int or level < 1 or type(xp) is not int or xp < 0
+                or type(previous) is not int
+                or (previous != level and (team or previous != 1))
+                or type(team.get("xp", xp)) is not int or team.get("xp", xp) != xp):
+            raise ValueError("Conflicting saved team progression.")
+        if info.get("teamLevel") != level or team.get("xp") != xp:
+            prepared = dict(player, pub_info=dict(info, teamLevel=level))
+            current = dict(data, avatars={**data["avatars"], role: prepared},
+                           team_progress={**teams, role: dict(team, xp=xp)})
+    updated = award(current, role, event, amount)
+    if updated is current:
+        return data
+    avatar = updated["avatars"][role]
+    info = avatar["pub_info"]
+    if "name" not in info or "region" not in info or "lastOnline" not in info:
+        info = info.copy()
+        info.setdefault("name", avatar.get("name", ""))
+        info.setdefault("region", avatar.get("region", 0))
+        if "lastOnline" not in info:
+            info["lastOnline"] = avatar["lastOnline"] if "lastOnline" in avatar else int(time.time())
+    row = dict(avatar, pub_info=info)
+    balance = updated.get("team_progress", {}).get(role, {})
+    if "xp" in balance:
+        row.update(teamLevel=info["teamLevel"], teamExp=balance["xp"])
+    return dict(updated, avatars={**updated["avatars"], role: row})
+
+
 def settle(data, mission, award, amount, *, roleid=None):
     """Hand eligible records to the role's existing one-time receipt writer."""
     roles = data.get("local_missions", {})
@@ -67,8 +111,147 @@ def settle(data, mission, award, amount, *, roleid=None):
         except ValueError:
             continue
         if record.get("step") == len(mission.steps):
-            data = award(data, role, "mission:" + mission.key, amount)
+            data = _credit(data, role, "mission:" + mission.key, amount, award)
     return data
+
+
+def save_mission(profile, role, mission, record, *, imported_claim=None):
+    """Join a GameProfile checkpoint, XP and roster in one store transaction."""
+    from progress.checkpoint import save_checkpoint
+    import team_xp
+
+    def credit(draft):
+        # save_checkpoint already reserved the mission claim. Check the older
+        # XP receipt in this role's draft without counting the new reservation.
+        avatar, team = draft.system("avatar"), draft.system("team")
+        owner = avatar["roleid"]
+        if str(role) != owner:
+            raise ValueError("Mismatched credit owner.")
+        current = {"avatars": {owner: avatar}, "team_progress": {owner: team}}
+        updated = _credit(current, owner, "mission:" + mission.key,
+                          team_xp.MISSION_XP, team_xp.award)
+        if updated is not current:
+            paid = updated["avatars"][owner]
+            for key in ("pub_info", "teamLevel", "teamExp"):
+                avatar[key] = paid[key]
+            team.update(updated["team_progress"][owner])
+        return True
+
+    return save_checkpoint(profile, role, mission, checkpoint(mission, record), credit,
+                           imported_claim=imported_claim)
+
+
+def _selected(avatar, play, starting):
+    initial = play.get("character", starting)
+    if "role" in avatar:
+        name = avatar["role"]
+        if (not isinstance(name, str) or not name.startswith("h") or not name[1:].isascii()
+                or not name[1:].isdecimal() or name[1] == "0"):
+            raise ValueError("Invalid saved character.")
+        if "character" in play and name != f"h{initial}":
+            raise ValueError("Conflicting saved characters.")
+        initial = int(name[1:])
+    return initial
+
+
+def _roster(public, name):
+    """Keep the complete, already restored roster, including upgraded weapons."""
+    roles = public.get("Role_roleData")
+    weapons = public.get("Backpack_weaponData")
+    if not isinstance(roles, dict) or not isinstance(weapons, dict):
+        raise ValueError("Incomplete equipment tables.")
+    active = roles.get(name)
+    if not isinstance(active, dict) or active.get("roleId", name) != name:
+        raise ValueError("Missing selected character.")
+    equipped = active.get("equips")
+    shown = public.get("Equip_weaponUid", equipped)
+    if (not isinstance(equipped, dict) or not isinstance(shown, dict)
+            or any(shown.get(slot) != uid for slot, uid in equipped.items())
+            or any(slot not in equipped and slot != "superability" for slot in shown)
+            or any(not isinstance(uid, str) or uid not in weapons for uid in shown.values())):
+        raise ValueError("Mismatched equipped weapon.")
+    return dict(Role_roleData=roles, Backpack_weaponData=weapons, Equip_weaponUid=shown.copy())
+
+
+def character_view(snapshot, mission, starting, *, public_fields, saved_fields,
+                   loadout, primary_weapon, overrides=None):
+    """Build one ordinary character view from one detached Profile.read result.
+
+    Both field builders receive (snapshot, character). Pass the existing
+    loadout(role, character) builder or None for older rows without cards.
+    The separate inventory lookup uses only this revision's equipment.
+    """
+    avatar = snapshot.system("avatar")
+    role = avatar["roleid"]
+    record = snapshot.system("missions").get(mission.key, {})
+    initial = _selected(avatar, snapshot.system("play"), starting)
+    selected = login_character(mission, record, initial)
+    if type(selected) is not int or selected <= 0:
+        raise ValueError("Invalid selected character.")
+
+    public = public_fields(snapshot, selected)
+    saved = saved_fields(snapshot, selected)
+    character = "Reliquary_nowReliquaryID"
+    pairing = "Role_roleID"
+    cards = "Role_roleData" in public or "Backpack_weaponData" in public
+    base = avatar.get("prefabID", "")
+    for fields, paired in ((saved, True), (public, pairing in public)):
+        if type(fields.get("uid")) is not int or str(fields["uid"]) != role:
+            raise ValueError("Mismatched character owner.")
+        # A saved prefab describes the base character. The current reader
+        # resolves the selected character's own appearance and any fallback.
+        if fields.get("charid") != base and not (
+                cards and paired and fields.get("charid") == public.get("charid")
+                and public.get("charid") and (selected != starting or not base)):
+            raise ValueError("Mismatched character appearance.")
+        # Older public rows have only an unpaired default character.
+        if not paired:
+            continue
+        if (type(fields.get(character)) is not int or fields[character] != selected
+                or fields.get(pairing) != f"h{selected}"):
+            raise ValueError("Mismatched character selection.")
+
+    season, shown = "Season_seasonID", "Season_showedSeasonID"
+    result = {**public, **saved}
+    if cards:
+        if pairing not in public:
+            raise ValueError("Unpaired roster.")
+        result.update(_roster(public, f"h{selected}"))
+        for key in ("charid", "bodyType"):
+            if key in public:
+                result[key] = public[key]
+    elif loadout is not None:
+        result.update(loadout(role, selected))
+    for key in (season, shown):
+        if key in public:
+            result[key] = public[key]
+    for key, value in (overrides or {}).items():
+        if (key in result and key != season
+                and (type(value) is not type(result[key]) or value != result[key])):
+            raise ValueError("Conflicting character fields.")
+        result[key] = value
+    if (season in result or shown in result) and (
+            type(result.get(season)) is not int or result[season] <= 0):
+        raise ValueError("Invalid current season.")
+    if shown in result and (type(result[shown]) is not int or result[shown] < 0
+                            or result[shown] != avatar.get("showedSeasonID", 0)):
+        raise ValueError("Mismatched character season marker.")
+    inventory = SimpleNamespace(data={"equipment_v1": {role: snapshot.system("equipment")}})
+    primary = primary_weapon(inventory, role, selected)
+    if cards and primary is not None:
+        if not isinstance(primary, tuple) or len(primary) != 2:
+            raise ValueError("Invalid primary weapon.")
+        copy_id, definition = primary
+        if not isinstance(copy_id, str) or type(definition) is not int or definition < 1:
+            raise ValueError("Invalid primary weapon.")
+        record = result["Backpack_weaponData"].get(copy_id)
+        # An inventory-only swap can leave the current character's slot behind.
+        # Neither an unrelated copy nor another character's slot is a fallback.
+        active = result["Role_roleData"][f"h{selected}"]["equips"]
+        if (not isinstance(record, dict) or type(record.get("weaponID")) is not int
+                or record["weaponID"] != definition or copy_id not in active.values()):
+            raise ValueError("Conflicting saved and displayed weapon.")
+    return result, primary
 
 
 def confirm(session, mission, step):

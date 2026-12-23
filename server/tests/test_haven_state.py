@@ -28,6 +28,155 @@ class HavenChecks(unittest.TestCase):
         self.assertEqual(select(), "starter")
         self.assertEqual(state.login_character(self.trial, {}, 10), 10)
 
+    def view(self, *, old=False, changed=None, overrides=None, empty=False):
+        data = dict(avatar=dict(roleid="11", prefabID="p", showedSeasonID=3),
+                    play={"character": 17}, missions={"demo": self.done},
+                    equipment={"primary": {"17": "first", "20": "second"}})
+
+        def saved(snapshot, selected):
+            return dict(uid=11, charid="p", level=7, Reliquary_nowReliquaryID=selected,
+                        Role_roleID=f"h{selected}")
+
+        def public(snapshot, selected):
+            if old:
+                return dict(uid=11, charid="p", level=1, Reliquary_nowReliquaryID=10)
+            row = dict(saved(snapshot, selected), level=1, cards_for=selected,
+                       Season_seasonID=6, Season_showedSeasonID=3)
+            row.update(changed or {})
+            return row
+
+        def cards(role, selected):
+            self.assertEqual(role, "11")
+            return {"cards_for": selected}
+
+        def lookup(reader, role, selected):
+            return reader.data["equipment_v1"][role]["primary"].get(str(selected))
+
+        if empty:
+            del data["equipment"]["primary"]["20"]
+        return state.character_view(Obj(system=data.__getitem__), self.trial, 10,
+                                    public_fields=public, saved_fields=saved,
+                                    loadout=None if old else cards, primary_weapon=lookup,
+                                    overrides=overrides)
+
+    def test_stale_cards_and_no_primary_cannot_borrow_a_different_slot(self):
+        fields, weapon = self.view(changed={"cards_for": 17}, empty=True)
+        self.assertEqual((fields["Role_roleID"], fields["cards_for"]), ("h20", 20))
+        self.assertIsNone(weapon)
+
+    def test_selection_precedes_card_and_inventory_lookups(self):
+        for equipped, selected, slot in ((True, 20, "second"), (False, 17, "first")):
+            with self.subTest(equipped=equipped):
+                self.done["equipped"] = equipped
+                fields, weapon = self.view()
+                self.assertEqual((fields["Role_roleID"], fields["cards_for"], weapon),
+                                 (f"h{selected}", selected, slot))
+                self.assertEqual((fields["Season_seasonID"], fields["Season_showedSeasonID"],
+                                  fields["level"]), (6, 3, 7))
+                old, legacy_weapon = self.view(old=True)
+                self.assertEqual((old["Reliquary_nowReliquaryID"], legacy_weapon), (selected, slot))
+                self.assertNotIn("Season_seasonID", old)
+
+    def test_cross_role_or_stale_loadout_cannot_be_joined(self):
+        for change in ({"uid": 22}, {"charid": "q"}, {"Role_roleID": "h17"},
+                       {"Reliquary_nowReliquaryID": True}, {"Season_showedSeasonID": 0},
+                       {"Season_seasonID": False}):
+            with self.subTest(change=change), self.assertRaises(ValueError):
+                self.view(changed=change)
+        for change in ({"uid": True}, {"cards_for": 17}, {"Role_roleID": "h17"},
+                       {"Season_seasonID": None}):
+            with self.subTest(override=change), self.assertRaises(ValueError):
+                self.view(overrides=change)
+        fields, _ = self.view(overrides={"Season_seasonID": 8})
+        self.assertEqual(fields["Season_seasonID"], 8)
+
+    def test_legacy_credit_completes_only_the_paid_row_without_mutating_input(self):
+        player = {"name": "old", "region": 4, "lastOnline": 97,
+                  "pub_info": {"name": "kept", "extra": "custom"}}
+        self.data["avatars"]["11"] = player
+
+        def credit(data, role, event, amount):
+            if "paid" in data:
+                return data
+            self.assertEqual((role, event, amount), ("11", "mission:demo", 27))
+            new = dict(player, pub_info=dict(player["pub_info"], teamLevel=2))
+            return dict(data, avatars={**data["avatars"], role: new}, paid=True)
+
+        changed = state.settle(self.data, self.trial, credit, 27, roleid=11)
+        self.assertEqual(changed["avatars"]["11"]["pub_info"],
+                         dict(name="kept", region=4, teamLevel=2, extra="custom", lastOnline=97))
+        self.assertEqual(player["pub_info"], {"name": "kept", "extra": "custom"})
+        self.assertEqual(changed["avatars"]["22"], {})
+        self.assertIs(state.settle(changed, self.trial, credit, 999, roleid=11), changed)
+
+    def current_view(self, *, play=None, role="h17", bad=None, primary=None):
+        avatar = dict(roleid="11", prefabID="base", role=role)
+        snapshot = dict(avatar=avatar, play=play or {}, equipment={}, missions={})
+
+        def saved(snap, chosen):
+            return dict(uid=11, charid="base", bodyType=0, Role_roleID=f"h{chosen}",
+                        Reliquary_nowReliquaryID=chosen)
+
+        def public(snap, chosen):
+            roles = {name: dict(roleId=name, equips={"kinetic": slot})
+                     for name, slot in (("h10", "spare"), ("h17", "mine"))}
+            view = dict(saved(snap, chosen), charid="alternate" if chosen == 17 else "base",
+                        bodyType=1, Role_roleData=roles,
+                        Backpack_weaponData={"mine": {"weaponID": 33, "level": 8},
+                                             "spare": {"weaponID": 55}})
+            if bad:
+                bad(view)
+            return view
+
+        return state.character_view(Obj(system=snapshot.__getitem__), self.trial, 10,
+                                    public_fields=public, saved_fields=saved,
+                                    loadout=Mock(side_effect=AssertionError("replaced roster")),
+                                    primary_weapon=lambda db, owner, chosen: primary)
+
+    def test_current_selection_keeps_other_characters_and_weapon_upgrades(self):
+        row, weapon = self.current_view(primary=("mine", 33))
+        self.assertEqual((row["Role_roleID"], row["charid"], row["bodyType"]),
+                         ("h17", "alternate", 1))
+        self.assertEqual(set(row["Role_roleData"]), {"h10", "h17"})
+        self.assertEqual(row["Equip_weaponUid"], {"kinetic": "mine"})
+        self.assertEqual(row["Backpack_weaponData"]["mine"]["level"], 8)
+        self.assertEqual(weapon, ("mine", 33))
+
+    def test_inconsistent_saved_slots_or_owners_are_rejected(self):
+        for args in (dict(role="x17"), dict(role="h017"), dict(play={"character": 10}),
+                     dict(primary=("mine", 34)), dict(primary=("spare", 55)),
+                     dict(primary=("missing", 33)), dict(primary=("mine", True)),
+                     dict(bad=lambda view: view["Backpack_weaponData"].pop("mine")),
+                     dict(bad=lambda view: view["Role_roleData"]["h17"].update(roleId="h10")),
+                     dict(bad=lambda view: view.update(Equip_weaponUid={"kinetic": "spare"}))):
+            with self.subTest(fields=list(args)), self.assertRaises(ValueError):
+                self.current_view(**args)
+
+    def test_credit_starts_from_the_existing_balance_and_publishes_both_views(self):
+        def award(data, role, event, amount):
+            avatar, team = data["avatars"][role], data["team_progress"][role]
+            self.assertEqual((avatar["pub_info"]["teamLevel"], team["xp"]), (3, 88))
+            avatar = dict(avatar, pub_info=dict(avatar["pub_info"], teamLevel=4))
+            return dict(data, avatars={**data["avatars"], role: avatar},
+                        team_progress={role: dict(team, xp=15, receipts={event: amount})})
+
+        for info in ({}, {"teamLevel": 1}, {"teamLevel": 3}):
+            original = dict(teamLevel=3, teamExp=88, pub_info=info)
+            self.data["avatars"]["11"] = original
+            result = state.settle(self.data, self.trial, award, 27, roleid=11)
+            row = result["avatars"]["11"]
+            self.assertEqual((row["teamLevel"], row["teamExp"], row["pub_info"]["teamLevel"]),
+                             (4, 15, 4))
+            self.assertEqual(original, dict(teamLevel=3, teamExp=88, pub_info=info))
+            self.assertNotIn("team_progress", self.data)
+
+    def test_conflicting_progress_cannot_silently_reset_the_player(self):
+        self.data["avatars"]["11"] = dict(teamLevel=3, teamExp=88, pub_info={"teamLevel": 3})
+        self.data["team_progress"] = {"11": {"xp": 80, "xp_per_level": 100, "receipts": {}}}
+        with self.assertRaises(ValueError):
+            state.settle(self.data, self.trial, Mock(return_value={}), 27, roleid=11)
+        self.assertEqual(self.data["team_progress"]["11"]["xp"], 80)
+
     def test_checkpoint_copy_does_not_edit_the_save(self):
         saved = {"step": 0, "line": 1, "position": [1, 2, 3]}
         read = state.checkpoint(self.trial, saved)
