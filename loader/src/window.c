@@ -49,6 +49,16 @@ static void game_key(unsigned vk, bool down, bool repeat) {
     if (!input_touch_key(vk, down)) input_key(input_keycode_from_vk(vk), down, repeat);
 }
 
+// Capture can already be gone when focus changes. Track the press until its
+// first release and clear it before ReleaseCapture can reenter the window.
+static bool g_dragging;
+static void finish_drag(HWND owner, int x, int y) {
+    if (!g_dragging) return;
+    g_dragging = false;
+    input_touch(1, (float)x, (float)y);
+    if (owner && GetCapture() == owner) ReleaseCapture();
+}
+
 static LRESULT CALLBACK wndproc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
     // A key belongs to the game or to the text field from its press to its release. WM_CHAR only names the
     // key by its scan code (0 = unknown, for example a character sent by another program).
@@ -56,10 +66,14 @@ static LRESULT CALLBACK wndproc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
     static uint32_t high;
     switch (msg) {
     case WM_KILLFOCUS:
+        finish_drag(h, -1, -1);
         high = 0;
-        for (unsigned vk = 0; vk < 256; ++vk) {
-            if (game_down[vk]) game_key(vk, false, false);
-            game_down[vk] = false;
+        // Only visit pressed keys. Clear ownership before handing each release to the queue.
+        for (bool *p = game_down, *end = game_down + _countof(game_down); p < end; ++p) {
+            p = memchr(p, true, (size_t)(end - p) * sizeof *p);
+            if (!p) break;
+            *p = false;
+            game_key((unsigned)(p - game_down), false, false);
         }
         memset(game_scan, 0, sizeof game_scan);
         break;
@@ -110,17 +124,17 @@ static LRESULT CALLBACK wndproc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
     // ---- input (M4): the mouse is one finger on the touchscreen ----
     case WM_LBUTTONDOWN:
         SetCapture(h);
+        g_dragging = true;
         input_touch(0, (float)GET_X_LPARAM(lp), (float)GET_Y_LPARAM(lp));
         return 0;
     case WM_MOUSEMOVE:
-        if (wp & MK_LBUTTON) input_touch(2, (float)GET_X_LPARAM(lp), (float)GET_Y_LPARAM(lp));
+        if (g_dragging && (wp & MK_LBUTTON)) input_touch(2, (float)GET_X_LPARAM(lp), (float)GET_Y_LPARAM(lp));
         return 0;
     case WM_LBUTTONUP:
-        input_touch(1, (float)GET_X_LPARAM(lp), (float)GET_Y_LPARAM(lp));
-        ReleaseCapture();
+        finish_drag(h, GET_X_LPARAM(lp), GET_Y_LPARAM(lp));
         return 0;
     case WM_CAPTURECHANGED:
-        input_touch(1, -1, -1);  // ignored unless a touch is active: lifts the finger if capture is lost
+        finish_drag(NULL, -1, -1);
         return 0;
     case WM_MOUSEWHEEL: {
         POINT pt = { GET_X_LPARAM(lp), GET_Y_LPARAM(lp) };

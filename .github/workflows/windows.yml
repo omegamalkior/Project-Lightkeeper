@@ -40,8 +40,8 @@ jobs:
         shell: pwsh
         run: |
           $cc = 'C:/Program Files/LLVM/bin/clang.exe'
-          $tests = @('input_smoke')
-          foreach ($name in 'input_queue_test','audio_queue_test','audio_failure','orbit_list_test','text_input_test') {
+          $tests = @('input_smoke','input_queue_test','pc_controls_test')
+          foreach ($name in 'audio_queue_test','audio_failure','orbit_list_test','text_input_test') {
             if (Test-Path "loader/tests/$name.c") { $tests += $name }
           }
           foreach ($name in $tests) {
@@ -52,6 +52,13 @@ jobs:
             try {
               & "./$name.exe"
               if ($LASTEXITCODE) { exit $LASTEXITCODE }
+              if ($name -eq 'pc_controls_test') {
+                foreach ($mode in 'pressure','mixed') {
+                  Write-Host "Testing $name $mode"
+                  & "./$name.exe" $mode
+                  if ($LASTEXITCODE) { exit $LASTEXITCODE }
+                }
+              }
             } finally { Pop-Location }
           }
       - name: Run libc regression tests
