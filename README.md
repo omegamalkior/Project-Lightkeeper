@@ -30,7 +30,7 @@ engine, `drloader` is a native Windows program that:
 | M2 Engine init: fake JNI, APK assets, overlay file system, Python scripts run | done |
 | M3 Image: Vulkan on a Win32 window | done |
 | M4 Input (mouse as touch, keyboard) and audio (OpenSL ES) | done |
-| M5 Server emulator: launcher, patch check, SDK login, login server | **in progress**: title screen, login and the game server ("gate") connection (KCP, session key, RC4) work; the game layer after connecting is next |
+| M5 Server emulator: launcher, patch check, SDK login, login server, game server | **in progress**: you can log in, play the first mission (`docs/prologue.md`) and begin the first quest (`docs/quests.md`), walk through Haven and talk to its people, and travel to other places with chests, enemies and loot, as any of 22 characters with most of their abilities. Next: shops that sell, draws, more quests, strikes |
 
 Details, findings and decisions: [`docs/port.md`](docs/port.md) and [`docs/network.md`](docs/network.md).
 
@@ -40,7 +40,7 @@ Details, findings and decisions: [`docs/port.md`](docs/port.md) and [`docs/netwo
 |---|---|
 | `loader/` | `drloader` (C17, clang): ELF loader, bionic shims, JNI, Vulkan, input, audio, SDK |
 | `server/drserver.py` | Local server emulator (HTTP/HTTPS with its own CA, patch files, login, gate logging) |
-| `tools/` | Copying your game out of MuMu Player (`mumudump.py`), listing the packs it lacks (`packs.py`); analysis scripts: disassembly helpers, dex strings, read-only memory search, Python code object dump, ETW/pktmon packet extraction, KCP session decoder |
+| `tools/` | Copying your game out of MuMu Player (`mumudump.py`), listing the packs it lacks (`packs.py`), making the files that the emulator needs from it (`gamedata.py`); analysis scripts: disassembly helpers, dex strings, read-only memory search, Python code object dump, ETW/pktmon packet extraction, KCP session decoder |
 | `docs/` | Project notes |
 | `toolchain/env.ps1` | Puts the local toolchain on `PATH` |
 
@@ -65,6 +65,14 @@ With the server emulator (two terminals):
 python -I server\drserver.py --port 47000
 .\loader\run.ps1 --server 47000
 ```
+
+The emulator reads the game's own tables from your copy: who stands where, what things cost, what a hit does. Without them
+Haven is empty, and there are no enemies. `tools/gamedata.py` takes them from the running game, once (it only reads):
+
+1. Start both as above, log in, and when you stand in Haven: `python -I tools\gamedata.py`
+2. Close both. Start the emulator with `$env:DRGATE_LEVELS = "1"` set in its terminal, and the game. Stand in Haven for a
+   minute and run `python -I tools\gamedata.py` again: now it also gets the places of the enemies.
+3. Close both. From now on start them as always (`$env:DRGATE_LEVELS = ""` in that terminal).
 
 Useful options: `--touch-keys` (WASD, Space, E... press the touch buttons, see `docs/window.md`), `--run-seconds N`, `--capture-frame N`, `--tap SEC,X,Y`, `--log-level 3`, `--debug`.
 Do not press **"Repair Game"** in the launcher: it would delete the game's resources.

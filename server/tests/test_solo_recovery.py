@@ -11,7 +11,7 @@ from unittest.mock import Mock, patch
 
 
 SERVER = Path(__file__).resolve().parents[1]
-MODULES = ("gate", "prologue", "mpack", "abilities", "characters", "combat", "enemies", "quests", "rewards")
+MODULES = ("gate", "prologue", "mpack", "abilities", "characters", "combat", "enemies", "quests", "rewards", "shops")
 
 
 class SoloRecoveryTests(unittest.TestCase):

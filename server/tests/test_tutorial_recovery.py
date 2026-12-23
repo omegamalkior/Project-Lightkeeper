@@ -12,7 +12,7 @@ from unittest.mock import Mock, call, patch
 
 
 SERVER = Path(__file__).resolve().parents[1]
-MODULES = ("gate", "prologue", "mpack", "abilities", "characters", "combat", "enemies", "quests", "rewards")
+MODULES = ("gate", "prologue", "mpack", "abilities", "characters", "combat", "enemies", "quests", "rewards", "shops")
 STEPS = [{"quest": "first"}, {"quest": "second", "back": [0, 0, 0], "floor": 1}]
 
 

@@ -14,15 +14,14 @@ not have to be programmed: the server follows the script.
 
 ## Getting the scripts from your own copy
 
-They are game data: they stay below `runtime/` and are never committed. `tools/tables.py` cannot decode them, the running
-game has them as soon as the player gets the quest:
+They are game data: they stay below `runtime/` and are never committed. `tools/gamedata.py` makes them with everything else
+that the server needs. For the script of another quest: `tools/tables.py` cannot decode them, the running game has them as
+soon as the player gets the quest:
 
 1. Start the emulator with `DRGATE_CONSOLE` set to a file, use a save you do not need, and wait until you are in Haven.
 2. Append the line `["quest", 10001]` to that file. The client shows the quest's name.
 3. `python -I tools/livetable.py PID Universal.UData.TaskFlowData.taskData_10001 --out runtime/tables/taskData_10001.json`
-4. Restart the emulator. The other tables come from `tools/tables.py`: `TargetListenData`, `Ets2Data/NpcEtsExportData`,
-   `Ets2Data/PyNeedEtsData`, `BasePrefab/NpcPrefab`, and those for the rewards (docs/port.md). `TargetListenData` is one of
-   the big tables: older dumps cut it off.
+4. Restart the emulator.
 
 Without the script, the server says so in its log and there is no quest; nothing else changes.
 

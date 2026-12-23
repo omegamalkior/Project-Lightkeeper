@@ -29,7 +29,7 @@ class WorldTransitionTests(unittest.TestCase):
                 del os.environ[key]
         os.environ["DRGATE_DB"] = str(self.path)
         self.enterContext(patch.dict(sys.modules))
-        for name in ("gate", "abilities", "characters", "combat", "enemies", "prologue", "quests", "rewards"):
+        for name in ("gate", "abilities", "characters", "combat", "enemies", "prologue", "quests", "rewards", "shops"):
             sys.modules.pop(name, None)
         import gate
         self.gate = gate
@@ -37,7 +37,7 @@ class WorldTransitionTests(unittest.TestCase):
     def make_login_session(self):
         session = object.__new__(self.gate.GateSession)
         session.area_create = Mock(return_value=b"avatar1")
-        session.open_shops = Mock()
+        session.shops = SimpleNamespace(props=Mock(return_value={}), open=Mock())
         session.enter_space = Mock()
         session.enter_dungeon = Mock()
         session.log = Mock()

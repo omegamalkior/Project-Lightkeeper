@@ -20,6 +20,7 @@ import time
 
 import combat
 import gate
+import quests
 
 LEVELS = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "runtime", "levels")
 IDLE, MOVE_NORMAL = 5, 180  # StateCmdType
@@ -151,12 +152,14 @@ class Enemies:
         self.since, self.safe = time.monotonic(), self.session.position
         self.groups += level_groups(self.session.spaceno) if combat.table("BasePrefab/MonsterPrefab") else []
         if os.environ.get("DRGATE_LEVELS") == "1":
+            if quests_mgr := getattr(self.session, "quests", None):
+                quests_mgr.load(quests.FIRST)
             self.scripts = ARMED + sorted({script for spaceno, place in combat.table("SpaceData").items()
                                            if int(spaceno) // 100 in RACES for script in place.get("serverSpaceEvents", [])})
 
     def load_level(self):
         """DRGATE_LEVELS=1: the client loads the level scripts of all places and the skills of the enemies one by one,
-        so that the tools can save them. It loads a script for an entity that names it, and a skill for an enemy
+        so that tools/gamedata.py can save them. It loads a script for an entity that names it, and a skill for an enemy
         that has it: here far below the player."""
         name, (x, y, z) = self.scripts.pop(), self.session.position
         if name in ARMED:

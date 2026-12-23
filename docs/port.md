@@ -489,17 +489,8 @@ With `run.ps1 --run-seconds 90 --capture-frame 4500` the engine draws the full l
       (`kevarrh_stand_idle`): `idleAnim`, `idleAnim1`, `idleAnim2`, `stand_interaction`,
       `stand_interaction_idle`, `stand_interaction_exit`. The cameras are made for these: Radegast
       sits on the throne (`radegas_sit_idle`), Bazinet works on a rifle.
-      The emulator needs these tables in `runtime/tables`: `DestinationMapData SpaceData
-      BasePrefab/NpcPrefab Ets2Data/NpcEtsExportData VendorType VendorItem`, and for the chests, sounds
-      and areas `Ets2Data/OfflineTreasureBoxData Ets2Data/OfflineAudioPrefabData
-      Ets2Data/OfflineLandMineData`, for the enemies `BasePrefab/MonsterPrefab`, for the fights (see there)
-      `SkillLite/SkillInfo RoleData WeaponData FixPerkData BulletData MonsterDifficultyConfigData
-      MonsterLevelGrowthData CombatSceneData DungeonData BaseModel MonsterWeakSpotData`, for the rewards
-      `DestBoxRewardData RewardDetail RewardDrop RewardControlData ItemData ItemTypeData ItemClassData
-      RoleTeamLevelData ArtifactModuleLaunchData ArtifactAttrPoolLaunchData ArtifactAttrIntervalRandomData
-      WeaponModuleData WeaponModuleSkillData WeaponModuleAttrData PerkDropData WeaponLevelAttr
-      ArtifactLevelExpLaunchData ArtifactAttrLaunchData`, for the abilities `ReliquaryData SkillLiteParamData`. A dump
-      made in Haven has all of them. One more for the abilities comes from `tools/livetable.py` (see there).
+      The emulator reads all of this from tables in `runtime/tables`. `tools/gamedata.py` makes them, and everything else
+      that it needs from the game (the list is in there).
       When the client is still missing an entity a few seconds after a travel, it asks for it
       (`Space.RefreshAoiEntityListToClient([ids])`), and the emulator sends it once more.
     - **Talking to them** (issue #36): near a character the client calls
@@ -523,7 +514,25 @@ With `run.ps1 --run-seconds 90 --capture-frame 4500` the engine draws the full l
         (`Guide.ClientTriggerGuidance(guide)`), and until it is done one cannot talk to anybody. The
         client then calls `Guide.RecordGuidanceProgress(guide)`. It shows the guide again until it is
         in `Guide_triggeredTutor` ({guide: True}); the emulator keeps that with the character.
-      Buying, duels and matchmaking are not answered yet.
+      Duels and matchmaking are not answered yet.
+    - **Buying** (issue #55, `server/shops.py`) as in recordings of the live game (docs/recordings.md). The client calls
+      `ShopVendor.OnBuy(shop, goods, times)`. `VendorItem` has the price (`currencyNum` of `currency`), what one gets for it
+      (`count` of `itemId`; `weaponLevel` is the gear level of a weapon) and the limit: `purchaseLimit` times (-1: as often
+      as one likes) in the time of `refreshType` (`UConst.VendorRefreshTypeCls`). The server counts in
+      `ShopVendor_dailyRecord`, `_weekRecord`, `_monthRecord`, `_seasonRecord`, `_battlePassRecord` or `_lifeRecord`
+      ({goods: times}), and the shop shows what is left. It takes the price, adds the item and answers
+      `ShopVendor.BuyResult(shop, goods, times, True, 0)` and `Item.OnReceiveItems({showType: ...})` (`VendorType`).
+      Some bundles the server opens by itself (`ItemData.directUse`): the player gets what is in the reward
+      `clsParam.reward`, or `clsParam.itemDict`. Cosmetics are {item: since when} in properties of their own
+      (`rewards.WARDROBE`). Cards for duels are {card: {"cardID": card}} in `DestinyCard_cardData` (`clsParam.cardID`), and
+      other faces for them {face: {"new": 1}} in `DestinyCard_cardFaceData`.
+      Other bundles and chests the player opens in the inventory: `Item.UseItem(item, number, how)`. Where he has the choice,
+      `how` is {"index": {key in `RewardDetail`: how many}}. The server answers `Item.OnUseItem({item: number}, True)` and
+      gives him what was inside.
+      The shop of the battle pass needs `Seasonpass_seasonID` (12 in December 2026). Without it, it fails and leaves the
+      other shops empty.
+      Not there yet: the live server's choice of Wu Ming's cards (six at a time; here he sells all of them); a place for
+      engrams (bag 90), titles, plaques and chat frames, so nobody can buy these; and wearing the cosmetics.
     - **Rewards** (`server/rewards.py`). The client has the tables of all rewards, because it shows
       previews of them. For a chest or butterfly: `entityRewardIndex` -> `DestBoxRewardData.rewardID` -> the
       drops in `RewardDetail[rewardID]`. `dropID` is an item or the name of a list in `RewardDrop`, from which
@@ -565,9 +574,8 @@ With `run.ps1 --run-seconds 90 --capture-frame 4500` the engine draws the full l
       An entity leaves the place with `update_aoi_guid` (`AoiGuid`, remove = field 5) or `destroy_entity`
       (`EntityInfo`, id = field 3).
     - **Where the enemies stand** is in the level scripts of a place, which no table of the client has. They
-      belong in `runtime/levels`: start the game with `DRGATE_LEVELS=1` and stand in any place for half a
-      minute, so that the client loads the scripts of all places. Then `tools/livetable.py PID
-      RedSea_Human_Battle --levels runtime/levels` saves them. Single enemies (`Monster`) have a prefab
+      belong in `runtime/levels`. With `DRGATE_LEVELS=1` the emulator makes the client load the scripts of all places,
+      in half a minute, and `tools/gamedata.py` saves them. Single enemies (`Monster`) have a prefab
       there, groups (`BatchSpawn`) only a point. Who belongs to a group is our guess, except for what the
       names say (巡逻 patrol, 狙击 sniper, 2-4 the fourth group of wave 2). A video of a place can correct it.
     - **Fights** (`server/combat.py`). The client does most of it; the server says when an enemy shoots and
@@ -607,8 +615,7 @@ With `run.ps1 --run-seconds 90 --capture-frame 4500` the engine draws the full l
       back after 3 minutes when the player is 60 m away. Not there yet: blows (Wretches only have a spear),
       cover, grenades, enemies that come closer.
       The client loads the data of a skill with the first enemy that has it. `DRGATE_LEVELS=1` gets it to load
-      all of them, after the level scripts; then make a dump (`tools/pydump.py`) and
-      `tools/tables.py DUMP "SunshineData/MonsterSkillData/*" --out runtime/tables`.
+      all of them, after the level scripts.
     - **What the enemies leave behind** (`Rewards.leave`) is in `CombatSceneData[place].rewardDrop`, with a
       chance for each thing. For normal enemies, in both places: 3,000 Glimmer (5 %), a rare engram (0.8 %) and
       a legendary one (0.2 %). For elites (we take those with a `numericTier` above 1): a legendary engram
@@ -658,8 +665,7 @@ With `run.ps1 --run-seconds 90 --capture-frame 4500` the engine draws the full l
       The client finishes the blow and calls `SuperAbility.OnExitTransform(id)`, and the server takes everything back.
       The player then draws the weapon in `Weapon_usingSlot`, so the server sets that with every `Weapon.OnSetWeapon(slot)`.
       Ours: in a Super the player loses half as much as usual (the game says "high damage resistance").
-      `tools/tables.py` does not find this table. With the player in a place, `tools/livetable.py PID
-      Data.SkillLite.CustomLE.SkillLiteTransformData --out runtime/tables/SkillLiteTransformData.json` saves it.
+      `tools/tables.py` does not find this table, only `tools/livetable.py` (Data.SkillLite.CustomLE.SkillLiteTransformData).
       Not there yet: the finisher, the second forms of the abilities (Wolf's "Lupine Nature") and passive skills.
     - **The other characters** (issue #49, `server/characters.py`). The CHARACTERS screen shows the entries of
       `Role_roleData` {role: {"roleId", "level", "equips" {slot: uid}, ...}}. We give everybody the 22 that are `isFormal`

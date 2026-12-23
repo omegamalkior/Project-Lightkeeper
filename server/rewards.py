@@ -24,7 +24,7 @@ import time
 import combat
 import gate
 
-BAGS = {20: "bagCurrency", 40: "bagGrowMaterial", 50: "bagConsumeItem", 80: "bagPropTask", 120: "bagRoleFragment"}  # UConst.BackpackStruct
+BAGS = {20: "bagCurrency", 40: "bagGrowMaterial", 50: "bagConsumeItem", 80: "bagPropTask", 110: "bagSticker", 120: "bagRoleFragment"}  # UConst.BackpackStruct
 WALLET = "glimmer", "primaryCurrency", "secondaryCurrency"  # UConst.ItemClass.CURRENCY_ITEM: Glimmer, Lumia Leaf, Silver
 TEAM_XP = "teamLevelExp"
 WEAPON, ARTIFACT, MOD = 30, 70, 100  # bags with records: the name in the database, the property, UConst.SendItemType
@@ -32,6 +32,14 @@ RECORDS = {WEAPON: ("weapons", "weaponData", "bagWeapon", 2),
            ARTIFACT: ("artifacts", "artifactFragmentData", "bagArtifact", 3),
            MOD: ("mods", "weaponModuleData", "bagModule", 7)}
 BAG_OTHER = 1  # UConst.SendItemType of everything else
+# What the player has once: the class of the item, and the property that says since when (as in a recording)
+WARDROBE = {"dressGhost": "Dress_ghostBag", "dressVehicle": "Dress_vehicleBag", "dressRelic": "Dress_reliquarySkinBag",
+            "dressHelmet": "Dress_helmetBag", "dressWeapon": "Equip_acquiredWeaponSkins", "teleportEffect": "Dress_teleportEffectBag",
+            "facialExpression": "Emote_emoteBag", "emoteBubble": "Emote_bubbleBag"}
+ORNAMENT = "dressRole"  # how a character looks: the same, but with more to it (Dress_dressBag)
+# Cards for duels, other pictures for them, and their backs: the property, and the number in clsParam
+DUEL = {"destinyCard": ("DestinyCard_cardData", "cardID"), "destinyCardFace": ("DestinyCard_cardFaceData", "cardFaceID"),
+        "destinyCardBack": ("DestinyCard_cardBackData", "cardBackID")}
 COUNTS = {0: "lifeCounts", 1: "dailyCounts"}  # UConst.RewardRefreshType
 LATEST = 30  # places under LATEST ACQUISITIONS in the inventory
 # Bundles that the live server opened by itself ("Random Destination Weapon"). For the legendary one the game has a list
@@ -181,6 +189,23 @@ def roll(reward, level):
     return +found
 
 
+def unpacked(things, level):
+    """The same things, but with what is in the bundles that the live server opens by itself (directUse)."""
+    found = collections.Counter()
+    for (item, gear), number in things.items():
+        if number <= 0:
+            continue
+        inside = (entry("ItemData", item).get("directUse") and entry("ItemData", item).get("clsParam")) or {}
+        if "reward" in inside:
+            for _ in range(number):
+                found += unpacked(roll(inside["reward"], level), level)
+        elif "itemDict" in inside:
+            found += collections.Counter({(int(i), None): n * number for i, n in inside["itemDict"].items()})
+        else:
+            found[item, gear] += number
+    return found
+
+
 def new_artifact(item, gear):
     """An artifact with as many attributes as its quality allows (ArtifactTools.GetAttrNumByQuality), from the ones
     of its slot. Their size depends on the gear level."""
@@ -257,6 +282,12 @@ def dust(exp):
     for size, item in _dust_kinds():
         found[item, None], exp = divmod(exp, size)
     return +found
+
+
+def fits(item):
+    """Whether there is a place for this item (Rewards.give)."""
+    cls, bag, _ = items().get(item, (None, None, 0))
+    return bool(cls in (*WALLET, *WARDROBE, *DUEL, ORNAMENT, TEAM_XP) or bag in BAGS or bag in RECORDS or entry("ItemData", item).get("weaponItemID"))
 
 
 def numbers(d):
@@ -352,6 +383,11 @@ class Rewards:
                                          for uid, record in records.items()}
             bags[bag] = dict.fromkeys(records, 1)
         props.update({"Backpack_" + bag: bag_property(grids) for bag, grids in bags.items()})
+        props.update({name: {} for name in WARDROBE.values()}, Dress_dressBag={}, DestinyCard_cardData={}, DestinyCard_cardFaceData={},
+                     DestinyCard_cardBackData={0: {"new": 0}})
+        for item, since in numbers(avatar.get("wardrobe", {})).items():
+            name, key, value = self.place(item, since)
+            props[name][key] = value
         self.bags = bags
         self.new_day(tell=False)
         props.update({"Reward_" + kind: {int(control): times for control, (times, _) in self.counts(kind).items()}
@@ -383,7 +419,7 @@ class Rewards:
                 found[reward] += rolled
         for reward, things in found.items():
             shown = got[reward] = collections.defaultdict(list, {BAG_OTHER: collections.Counter()})
-            for (item, gear), number in things.items():
+            for (item, gear), number in unpacked(things, avatar.get("teamLevel", 1)).items():
                 if number <= 0:
                     continue
                 cls, bag, most = items().get(item, (None, None, 0))
@@ -401,6 +437,15 @@ class Rewards:
                         shown[BAG_OTHER][item] += number
                 elif cls in WALLET or bag in BAGS:
                     shown[BAG_OTHER][item] += self.add(cls, bag, item, number, most)
+                elif cls in WARDROBE or cls in DUEL or cls == ORNAMENT:
+                    wardrobe = avatar.setdefault("wardrobe", {})
+                    if str(item) not in wardrobe:
+                        self._remember(wardrobe, str(item))
+                        wardrobe[str(item)] = int(time.time())
+                    since = wardrobe[str(item)]
+                    name, key, value = self.place(item, since)
+                    session.set_attr(session.avatar_id, [name, key], value)
+                    shown[BAG_OTHER][item] += number
                 else:
                     session.log(f"reward {reward}: {number} x item {item} ({cls}) left out")
         return got
@@ -430,6 +475,15 @@ class Rewards:
             self.session.set_attr(self.session.avatar_id, ["Reward_" + kind, control], times)
         return True
 
+    def place(self, item, since):
+        """Where something of the wardrobe is kept: the property, the key and the value."""
+        cls = items()[item][0]
+        if cls in DUEL:
+            name, number = DUEL[cls]
+            key = entry("ItemData", item)["clsParam"][number]
+            return name, key, {"cardID": key} if number == "cardID" else {"new": 1}
+        return ("Dress_dressBag", item, {"time": since}) if cls == ORNAMENT else (WARDROBE[cls], item, since)
+
     def add(self, cls, bag, item, number, most):
         """More of something that is only a number. Returns how many fit."""
         owned = self.session.avatar.setdefault("items", {})
@@ -444,6 +498,50 @@ class Rewards:
                 self.put(bag, BAGS[bag], item, owned[str(item)])
             self.latest(item)
         return owned.get(str(item), 0) - had
+
+    def pay(self, item, number):
+        """The player gives so many of something away. False if he does not have them."""
+        if number < 0:
+            return False
+        cls, bag, _ = items().get(item, (None, None, 0))
+        owned = self.session.avatar.setdefault("items", {})
+        left = owned.get(str(item), 0) - number
+        if left < 0:
+            return False
+        if number:
+            self._remember(owned, str(item))
+            owned[str(item)] = left
+            if cls in WALLET:
+                self.session.set_attr(self.session.avatar_id, ["Currency_currencyData", item], left)
+            elif bag in BAGS:
+                self.put(bag, BAGS[bag], item, left or None)
+        if not left:
+            self._remember(owned, str(item))
+            owned.pop(str(item), None)
+        return True
+
+    def use(self, item, number, how):
+        """The player opens chests or bundles in the inventory. how: what he takes, where he has the choice ({"index":
+        {key in RewardDetail: how many}})."""
+        reward, chosen = (entry("ItemData", item).get("clsParam") or {}).get("reward"), how.get("index", {})
+        drops, found = entry("RewardDetail", reward), collections.Counter()
+        if number < 1 or not drops or chosen and not (sum(chosen.values()) == number and {str(i) for i in chosen} <= {*drops}):
+            self.session.log(f"cannot open {number} x item {item}: {how}")
+            return
+        if not self.pay(item, number):
+            return
+        for index, times in chosen.items():
+            drop = drops[str(index)]
+            found[int(drop["dropID"]), drop.get("LV")] += int(drop["dropWeight"]) * times
+        for _ in range(0 if chosen else number):
+            found += roll(reward, self.session.avatar.get("teamLevel", 1))
+        self.session.entity_call("Item.OnUseItem", {item: number}, True, eid=self.session.avatar_id)
+        self.give(OpenChooseBoxItem=found)
+
+    def gear(self):
+        """The gear level of something new: the highest one that fits the team level."""
+        levels = [int(level) for level in combat.table("WeaponLevelAttr").get("3", {"1": {}})] or [1]
+        return max((n for n in levels if n <= max(1, self.session.avatar.get("teamLevel", 1))), default=min(levels))
 
     def add_record(self, bag, item, gear, perks=None):
         saved, name, grids, _ = RECORDS[bag]
@@ -555,11 +653,10 @@ class Rewards:
         self._publish_claim(updates, draft.moved, got)
 
     def random_weapon(self, bundle):
-        """Which weapon it is, and its gear level: the highest one that fits the team level."""
+        """Which weapon it is, and its gear level."""
         picks = (_rare_weapons() if bundle == RARE_WEAPON
                  else list(entry("RewardDrop", LEGENDARY.get(self.session.spaceno // 100, "Weapon_Legend")).values()))
-        levels = [int(level) for level in combat.table("WeaponLevelAttr").get("3", {"1": {}})]
-        return weighted(picks)["itemID"], max(n for n in levels if n <= max(1, self.session.avatar.get("teamLevel", 1)))
+        return weighted(picks)["itemID"], self.gear()
 
     # ---- what the enemies leave behind ----
     def leave(self, prefab_id, position):
