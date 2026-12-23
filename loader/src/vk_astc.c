@@ -338,7 +338,7 @@ static SYSV void h_CmdExecuteCommands(VkCommandBuffer cb, uint32_t n, const VkCo
 }
 
 // ---- uploads ----
-static uint32_t mip(uint32_t v, uint32_t level) { return v >> level ? v >> level : 1; }
+static uint32_t mip(uint32_t v, uint32_t level) { return level < 32 && (v >> level) ? v >> level : 1; }
 static uint32_t up(uint32_t v, uint32_t by) { return (v + by - 1) / by; }
 static size_t slice_bytes(const job *j) { return (size_t)j->w * j->h * 4; }
 
@@ -469,7 +469,28 @@ static SYSV VkResult h_QueueSubmit(VkQueue q, uint32_t n, const VkSubmitInfo *si
 }
 
 // ---- called by vulkan.c ----
+static void clear_table(table *t, bool free_vals) {
+    if (free_vals) for (size_t i = 0; i < t->cap; i++) free(t->s[i].val);
+    free(t->s);
+    *t = (table){ 0 };
+}
 void vk_astc_device(VkPhysicalDevice pd, VkDevice dev, VkInstance inst, PFN_vkGetInstanceProcAddr gipa, PFN_vkGetDeviceProcAddr gdpa) {
+    if (g_dev && g_dev != dev) {
+        AcquireSRWLockExclusive(&g_lock);
+        while (g_free) { staging *s = g_free; g_free = s->next; free(s); }
+        g_nfree = 0;
+        clear_table(&g_images, true);
+        clear_table(&g_buffers, true);
+        clear_table(&g_maps, false);
+        for (size_t i = 0; i < g_cmds.cap; i++) {
+            command *c = g_cmds.s[i].val;
+            if (!c) continue;
+            while (c->blocks) { staging *s = c->blocks; c->blocks = s->next; free(s); }
+            free(c->jobs); free(c->sub); free(c);
+        }
+        clear_table(&g_cmds, false);
+        ReleaseSRWLockExclusive(&g_lock);
+    }
 #define LOAD(n) real.n = (PFN_vk##n)gdpa(dev, "vk" #n);
     FUNCS(LOAD)
     g_pd = pd;

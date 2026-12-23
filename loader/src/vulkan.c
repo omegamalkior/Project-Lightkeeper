@@ -177,6 +177,7 @@ static SYSV VkResult vk_CreateInstance(const VkInstanceCreateInfo *ci, const VkA
     return r;
 }
 
+static void reset_device_state(void);
 static SYSV VkResult vk_CreateDevice(VkPhysicalDevice pd, const VkDeviceCreateInfo *ci, const VkAllocationCallbacks *alloc, VkDevice *out) {
     VkInstance inst = g_vk_last_instance;
     PFN_vkCreateDevice real = (void *)p_gipa(inst, "vkCreateDevice");
@@ -203,7 +204,11 @@ static SYSV VkResult vk_CreateDevice(VkPhysicalDevice pd, const VkDeviceCreateIn
     c.enabledExtensionCount = ne; c.ppEnabledExtensionNames = exts;
     c.enabledLayerCount = 0; c.ppEnabledLayerNames = NULL;
     VkResult r = real(pd, &c, NULL, out);
-    if (r == VK_SUCCESS) { g_pd = pd; g_dev = *out; vk_astc_device(pd, *out, inst, p_gipa, p_gdpa); }
+    if (r == VK_SUCCESS) {
+        g_pd = pd; g_dev = *out;
+        reset_device_state();
+        vk_astc_device(pd, *out, inst, p_gipa, p_gdpa);
+    }
     // Drivers and implicit layers may install their own first-chance exception handlers; put ours
     // back in front so crashes in game code are still reported.
     void crash_install(void);
@@ -258,6 +263,7 @@ static struct { VkQueue q; uint32_t family; } g_queues[16];
 static int g_nqueues;
 static struct { VkSwapchainKHR sc; VkFormat fmt; VkExtent2D ext; uint32_t n; VkImage img[16]; } g_sc;
 static volatile long g_presents;
+static void reset_device_state(void) { g_nqueues = 0; memset(&g_sc, 0, sizeof g_sc); }
 
 static bool swapchain_size_changed(VkSwapchainKHR sc) {
     if (!sc || sc != g_sc.sc) return false;
@@ -291,12 +297,18 @@ static SYSV VkResult vk_CreateSwapchainKHR(VkDevice dev, const VkSwapchainCreate
          c.imageFormat, c.minImageCount, c.presentMode, r);
     if (r == VK_SUCCESS) {
         g_dev = dev;
+        memset(&g_sc, 0, sizeof g_sc);
         g_sc.sc = *out; g_sc.fmt = c.imageFormat; g_sc.ext = c.imageExtent;
         PFN_vkGetSwapchainImagesKHR gi = (PFN_vkGetSwapchainImagesKHR)p_gdpa(dev, "vkGetSwapchainImagesKHR");
-        g_sc.n = 16;
-        gi(dev, *out, &g_sc.n, g_sc.img);
+        uint32_t count = 16;
+        if (gi && gi(dev, *out, &count, g_sc.img) >= 0) g_sc.n = count <= 16 ? count : 16;
     }
     return r;
+}
+static SYSV void vk_DestroySwapchainKHR(VkDevice dev, VkSwapchainKHR sc, const VkAllocationCallbacks *a) {
+    if (sc && sc == g_sc.sc) memset(&g_sc, 0, sizeof g_sc);
+    PFN_vkDestroySwapchainKHR real = (PFN_vkDestroySwapchainKHR)p_gdpa(dev, "vkDestroySwapchainKHR");
+    if (real) real(dev, sc, NULL);
 }
 static SYSV VkResult vk_AcquireNextImageKHR(VkDevice dev, VkSwapchainKHR sc, uint64_t timeout,
                                             VkSemaphore semaphore, VkFence fence, uint32_t *index) {
@@ -306,45 +318,49 @@ static SYSV VkResult vk_AcquireNextImageKHR(VkDevice dev, VkSwapchainKHR sc, uin
 }
 static uint32_t find_mem(VkPhysicalDevice pd, uint32_t bits, VkMemoryPropertyFlags want) {
     PFN_vkGetPhysicalDeviceMemoryProperties gm = (void *)p_gipa(g_vk_last_instance, "vkGetPhysicalDeviceMemoryProperties");
+    if (!gm) return UINT32_MAX;
     VkPhysicalDeviceMemoryProperties mp;
     gm(pd, &mp);
     for (uint32_t i = 0; i < mp.memoryTypeCount; i++)
         if ((bits & (1u << i)) && (mp.memoryTypes[i].propertyFlags & want) == want) return i;
-    return 0;
+    return UINT32_MAX;
 }
 static void capture(VkQueue q, uint32_t image_index, int frame) {
-    if (!g_dev || image_index >= g_sc.n) return;
+    uint32_t w = g_sc.ext.width, h = g_sc.ext.height;
+    if (!g_dev || image_index >= g_sc.n || !w || !h) return;
     uint32_t family = 0;
     for (int i = 0; i < g_nqueues; i++) if (g_queues[i].q == q) family = g_queues[i].family;
     DEV_FN(vkQueueWaitIdle); DEV_FN(vkCreateBuffer); DEV_FN(vkGetBufferMemoryRequirements); DEV_FN(vkAllocateMemory);
     DEV_FN(vkBindBufferMemory); DEV_FN(vkCreateCommandPool); DEV_FN(vkAllocateCommandBuffers); DEV_FN(vkBeginCommandBuffer);
     DEV_FN(vkCmdPipelineBarrier); DEV_FN(vkCmdCopyImageToBuffer); DEV_FN(vkEndCommandBuffer); DEV_FN(vkQueueSubmit);
-    DEV_FN(vkMapMemory); DEV_FN(vkDestroyCommandPool); DEV_FN(vkDestroyBuffer); DEV_FN(vkFreeMemory);
-    uint32_t w = g_sc.ext.width, h = g_sc.ext.height;
+    DEV_FN(vkMapMemory); DEV_FN(vkUnmapMemory); DEV_FN(vkDestroyCommandPool); DEV_FN(vkDestroyBuffer); DEV_FN(vkFreeMemory);
+    VkBuffer buf = VK_NULL_HANDLE;
+    VkDeviceMemory mem = VK_NULL_HANDLE;
+    VkCommandPool pool = VK_NULL_HANDLE;
+    uint8_t *px = NULL;
     VkBufferCreateInfo bi = { VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO };
     bi.size = (VkDeviceSize)w * h * 4;
     bi.usage = VK_BUFFER_USAGE_TRANSFER_DST_BIT;
-    VkBuffer buf;
-    if (vkCreateBuffer(g_dev, &bi, NULL, &buf)) return;
+    if (vkCreateBuffer(g_dev, &bi, NULL, &buf) != VK_SUCCESS) return;
     VkMemoryRequirements mr;
     vkGetBufferMemoryRequirements(g_dev, buf, &mr);
+    uint32_t mem_type = find_mem(g_pd, mr.memoryTypeBits, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
+    if (mem_type == UINT32_MAX) goto cleanup;
     VkMemoryAllocateInfo ai = { VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO };
     ai.allocationSize = mr.size;
-    ai.memoryTypeIndex = find_mem(g_pd, mr.memoryTypeBits, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
-    VkDeviceMemory mem;
-    vkAllocateMemory(g_dev, &ai, NULL, &mem);
-    vkBindBufferMemory(g_dev, buf, mem, 0);
+    ai.memoryTypeIndex = mem_type;
+    if (vkAllocateMemory(g_dev, &ai, NULL, &mem) != VK_SUCCESS) goto cleanup;
+    if (vkBindBufferMemory(g_dev, buf, mem, 0) != VK_SUCCESS) goto cleanup;
     VkCommandPoolCreateInfo pci = { VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO };
     pci.queueFamilyIndex = family;
-    VkCommandPool pool;
-    vkCreateCommandPool(g_dev, &pci, NULL, &pool);
+    if (vkCreateCommandPool(g_dev, &pci, NULL, &pool) != VK_SUCCESS) goto cleanup;
     VkCommandBufferAllocateInfo cai = { VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO };
     cai.commandPool = pool; cai.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY; cai.commandBufferCount = 1;
-    VkCommandBuffer cb;
-    vkAllocateCommandBuffers(g_dev, &cai, &cb);
+    VkCommandBuffer cb = VK_NULL_HANDLE;
+    if (vkAllocateCommandBuffers(g_dev, &cai, &cb) != VK_SUCCESS) goto cleanup;
     VkCommandBufferBeginInfo cbi = { VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO };
     cbi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
-    vkBeginCommandBuffer(cb, &cbi);
+    if (vkBeginCommandBuffer(cb, &cbi) != VK_SUCCESS) goto cleanup;
     VkImageMemoryBarrier b = { VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER };
     b.srcAccessMask = VK_ACCESS_MEMORY_WRITE_BIT; b.dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
     b.oldLayout = VK_IMAGE_LAYOUT_PRESENT_SRC_KHR; b.newLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
@@ -359,14 +375,13 @@ static void capture(VkQueue q, uint32_t image_index, int frame) {
     b.srcAccessMask = VK_ACCESS_TRANSFER_READ_BIT; b.dstAccessMask = 0;
     b.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL; b.newLayout = VK_IMAGE_LAYOUT_PRESENT_SRC_KHR;
     vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, 0, 0, NULL, 0, NULL, 1, &b);
-    vkEndCommandBuffer(cb);
+    if (vkEndCommandBuffer(cb) != VK_SUCCESS) goto cleanup;
     vkQueueWaitIdle(q);
     VkSubmitInfo si = { VK_STRUCTURE_TYPE_SUBMIT_INFO };
     si.commandBufferCount = 1; si.pCommandBuffers = &cb;
-    vkQueueSubmit(q, 1, &si, VK_NULL_HANDLE);
+    if (vkQueueSubmit(q, 1, &si, VK_NULL_HANDLE) != VK_SUCCESS) goto cleanup;
     vkQueueWaitIdle(q);
-    uint8_t *px = NULL;
-    vkMapMemory(g_dev, mem, 0, bi.size, 0, (void **)&px);
+    if (vkMapMemory(g_dev, mem, 0, bi.size, 0, (void **)&px) != VK_SUCCESS) { px = NULL; goto cleanup; }
     if (px) {
         bool rgba = g_sc.fmt == VK_FORMAT_R8G8B8A8_UNORM || g_sc.fmt == VK_FORMAT_R8G8B8A8_SRGB;
         char path[1200];
@@ -374,38 +389,47 @@ static void capture(VkQueue q, uint32_t image_index, int frame) {
         FILE *f = fopen(path, "wb");
         if (f) {
             uint32_t row = w * 3, pad = (4 - row % 4) % 4, size = (row + pad) * h;
-            uint8_t hdr[54] = { 'B', 'M' };
-            uint32_t v;
-            v = 54 + size; memcpy(hdr + 2, &v, 4);
-            v = 54; memcpy(hdr + 10, &v, 4);
-            v = 40; memcpy(hdr + 14, &v, 4);
-            memcpy(hdr + 18, &w, 4);
-            int32_t nh = -(int32_t)h; memcpy(hdr + 22, &nh, 4);  // top-down
-            hdr[26] = 1; hdr[28] = 24;
-            memcpy(hdr + 34, &size, 4);
-            fwrite(hdr, 1, 54, f);
             uint8_t *line = malloc(row + pad + 4);
-            for (uint32_t y = 0; y < h; y++) {
-                const uint8_t *s = px + (size_t)y * w * 4;
-                for (uint32_t x = 0; x < w; x++) {
-                    uint8_t r = s[x * 4 + (rgba ? 0 : 2)], g = s[x * 4 + 1], bl = s[x * 4 + (rgba ? 2 : 0)];
-                    line[x * 3] = bl; line[x * 3 + 1] = g; line[x * 3 + 2] = r;
+            if (line) {
+                uint8_t hdr[54] = { 'B', 'M' };
+                uint32_t v;
+                v = 54 + size; memcpy(hdr + 2, &v, 4);
+                v = 54; memcpy(hdr + 10, &v, 4);
+                v = 40; memcpy(hdr + 14, &v, 4);
+                memcpy(hdr + 18, &w, 4);
+                int32_t nh = -(int32_t)h; memcpy(hdr + 22, &nh, 4);  // top-down
+                hdr[26] = 1; hdr[28] = 24;
+                memcpy(hdr + 34, &size, 4);
+                fwrite(hdr, 1, 54, f);
+                for (uint32_t y = 0; y < h; y++) {
+                    const uint8_t *s = px + (size_t)y * w * 4;
+                    for (uint32_t x = 0; x < w; x++) {
+                        uint8_t r = s[x * 4 + (rgba ? 0 : 2)], g = s[x * 4 + 1], bl = s[x * 4 + (rgba ? 2 : 0)];
+                        line[x * 3] = bl; line[x * 3 + 1] = g; line[x * 3 + 2] = r;
+                    }
+                    memset(line + row, 0, pad);
+                    fwrite(line, 1, row + pad, f);
                 }
-                memset(line + row, 0, pad);
-                fwrite(line, 1, row + pad, f);
+                free(line);
+                LOGI("vulkan: frame %d captured to %s (%ux%u, format %d)", frame, path, w, h, g_sc.fmt);
             }
-            free(line);
             fclose(f);
-            LOGI("vulkan: frame %d captured to %s (%ux%u, format %d)", frame, path, w, h, g_sc.fmt);
         }
     }
-    vkDestroyCommandPool(g_dev, pool, NULL);
-    vkDestroyBuffer(g_dev, buf, NULL);
-    vkFreeMemory(g_dev, mem, NULL);
+cleanup:
+    if (px && vkUnmapMemory) vkUnmapMemory(g_dev, mem);
+    if (pool) vkDestroyCommandPool(g_dev, pool, NULL);
+    if (buf) vkDestroyBuffer(g_dev, buf, NULL);
+    if (mem) vkFreeMemory(g_dev, mem, NULL);
 }
 static SYSV VkResult vk_QueuePresentKHR(VkQueue q, const VkPresentInfoKHR *pi) {
     static PFN_vkQueuePresentKHR real;
-    if (!real) real = (PFN_vkQueuePresentKHR)p_gdpa(g_dev, "vkQueuePresentKHR");
+    static uintptr_t real_dev;
+    if (!real || real_dev != (uintptr_t)g_dev) {
+        real = (PFN_vkQueuePresentKHR)p_gdpa(g_dev, "vkQueuePresentKHR");
+        real_dev = (uintptr_t)g_dev;
+    }
+    if (!real) return VK_ERROR_DEVICE_LOST;
     // A swapchain of the old window size is still presented and reported out of date afterwards:
     // the present has to run so that its wait semaphores are consumed (the engine reuses them).
     bool stale = false;
@@ -447,6 +471,7 @@ static const struct { const char *name; void *fn; } g_custom[] = {
     { "vkCreateDebugReportCallbackEXT", (void *)vk_CreateDebugReportCallbackEXT },
     { "vkGetDeviceQueue", (void *)vk_GetDeviceQueue },
     { "vkCreateSwapchainKHR", (void *)vk_CreateSwapchainKHR },
+    { "vkDestroySwapchainKHR", (void *)vk_DestroySwapchainKHR },
     { "vkAcquireNextImageKHR", (void *)vk_AcquireNextImageKHR },
     { "vkQueuePresentKHR", (void *)vk_QueuePresentKHR },
 };
