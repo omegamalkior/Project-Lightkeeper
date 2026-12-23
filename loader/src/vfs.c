@@ -137,6 +137,42 @@ static void normalize(const char *in, char *out, size_t n) {
     for (int i = 0; i < np && o < n - 1; i++) o += snprintf(out + o, n - o, "/%s", parts[i]);
 }
 
+static const vfs_map *map_for(const char *norm) {
+    const vfs_map *best = NULL;
+    for (int i = 0; i < g_nmap; i++) {
+        const vfs_map *m = &g_map[i];
+        if (!strncmp(norm, m->prefix, m->plen) && (norm[m->plen] == 0 || norm[m->plen] == '/') && (!best || m->plen > best->plen))
+            best = m;
+    }
+    return best;
+}
+
+// Keep the saved spelling. Two Android storage spellings share a whiteout only
+// when both resolve to the same upper and lower layers and the same relative path
+// (including user-defined vfs.ini mappings). Under an override they stay independent.
+static bool storage_alias(const char *norm, char *other, size_t n) {
+    static const struct { const char *a, *b; } pairs[] = {
+        { "/sdcard", "/storage/emulated/0" },
+        { "/data/data", "/data/user/0" },
+    };
+    for (size_t i = 0; i < sizeof pairs / sizeof *pairs; i++) {
+        const char *from = pairs[i].a, *to = pairs[i].b;
+        size_t len = strlen(from);
+        if (strncmp(norm, from, len) || norm[len] != '/') {
+            from = pairs[i].b; to = pairs[i].a; len = strlen(from);
+            if (strncmp(norm, from, len) || norm[len] != '/') continue;
+        }
+        const vfs_map *a = map_for(norm);
+        if (!a || !a->lower[0]) return false;
+        int written = snprintf(other, n, "%s%s", to, norm + len);
+        if (written < 0 || (size_t)written >= n) return false;
+        const vfs_map *b = map_for(other);
+        return b && !wcscmp(a->target, b->target) && !wcscmp(a->lower, b->lower) &&
+               !strcmp(norm + a->plen, other + b->plen);
+    }
+    return false;
+}
+
 // ---- whiteouts: dump files the game deleted. Kept in <data_root>\whiteouts.txt; the dump is never touched.
 static char **g_wo;
 static int g_nwo, g_capwo;
@@ -166,14 +202,19 @@ static void wo_save(void) {
     for (int i = 0; i < g_nwo; i++) fprintf(f, "%s\n", g_wo[i]);
     fclose(f);
 }
+static bool marked_path(const char *path, const char *marker, size_t len) {
+    return !strncmp(path, marker, len) && (path[len] == 0 || path[len] == '/');
+}
 // True if norm or one of its parent directories was deleted.
 static bool wo_hidden(const char *norm) {
     AcquireSRWLockExclusive(&g_wo_lock);
     wo_load();
+    char other[2048];
+    bool alias = g_nwo && storage_alias(norm, other, sizeof other);
     bool hit = false;
     for (int i = 0; i < g_nwo && !hit; i++) {
         size_t l = strlen(g_wo[i]);
-        hit = !strncmp(norm, g_wo[i], l) && (norm[l] == 0 || norm[l] == '/');
+        hit = marked_path(norm, g_wo[i], l) || (alias && marked_path(other, g_wo[i], l));
     }
     ReleaseSRWLockExclusive(&g_wo_lock);
     return hit;
@@ -181,16 +222,21 @@ static bool wo_hidden(const char *norm) {
 static void wo_set(const char *norm, bool on) {
     AcquireSRWLockExclusive(&g_wo_lock);
     wo_load();
-    int i = 0;
-    for (; i < g_nwo; i++) if (!strcmp(g_wo[i], norm)) break;
-    bool changed = false;
-    if (on && i == g_nwo) {
-        if (g_nwo == g_capwo) { g_capwo = g_capwo ? g_capwo * 2 : 64; g_wo = realloc(g_wo, g_capwo * sizeof *g_wo); }
-        g_wo[g_nwo++] = _strdup(norm);
-        changed = true;
-    } else if (!on && i < g_nwo) {
+    char other[2048];
+    bool alias = g_nwo && storage_alias(norm, other, sizeof other);
+    bool changed = false, found = false;
+    for (int i = 0; i < g_nwo;) {
+        if (strcmp(g_wo[i], norm) && (!alias || strcmp(g_wo[i], other))) { i++; continue; }
+        found = true;
+        if (on) break;
+        // Older lists can contain both spellings. Clear both on recreation.
         free(g_wo[i]);
         g_wo[i] = g_wo[--g_nwo];
+        changed = true;
+    }
+    if (on && !found) {
+        if (g_nwo == g_capwo) { g_capwo = g_capwo ? g_capwo * 2 : 64; g_wo = realloc(g_wo, g_capwo * sizeof *g_wo); }
+        g_wo[g_nwo++] = _strdup(norm);
         changed = true;
     }
     if (changed) wo_save();
@@ -215,12 +261,7 @@ static bool map_paths(const char *path, wchar_t *upper, wchar_t *lower, size_t n
     if (!path || !*path) return false;
     char norm[2048];
     normalize(path, norm, sizeof norm);
-    const vfs_map *best = NULL;
-    for (int i = 0; i < g_nmap; i++) {
-        const vfs_map *m = &g_map[i];
-        if (!strncmp(norm, m->prefix, m->plen) && (norm[m->plen] == 0 || norm[m->plen] == '/') && (!best || m->plen > best->plen))
-            best = m;
-    }
+    const vfs_map *best = map_for(norm);
     wchar_t rest[2048];
     lower[0] = 0;
     if (best) {
