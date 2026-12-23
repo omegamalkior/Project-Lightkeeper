@@ -9,6 +9,10 @@ from collections import Counter, defaultdict
 from pathlib import Path
 
 
+CHUNK_SIZE = 1024 * 1024
+HEX32_FULLMATCH = re.compile(r"[a-fA-F0-9]{32}").fullmatch
+
+
 def unique_keys(pairs):
     result = dict(pairs)
     if len(result) != len(pairs):
@@ -42,6 +46,8 @@ def read_index(folder, snapshots):
         raise ValueError("expected a mapping")
 
     packs = defaultdict(list)
+    fullmatch = HEX32_FULLMATCH
+    fromhex = bytes.fromhex
     for row in entries.values():
         if not isinstance(row, list) or len(row) != 6:
             raise ValueError("unexpected record")
@@ -53,23 +59,34 @@ def read_index(folder, snapshots):
         if (type(number) is not int or not 0 <= number <= 65535
                 or type(offset) is not int or offset < 0 or offset + size >= 2**63
                 or not isinstance(checksum, str)
-                or not re.fullmatch(r"[a-fA-F0-9]{32}", checksum)):
+                or not fullmatch(checksum)):
             raise ValueError("invalid range or checksum")
-        packs[number].append((offset, size, bytes.fromhex(checksum)))
+        packs[number].append((offset, size, fromhex(checksum)))
     if not packs:
         raise ValueError("no content records")
     return packs
 
 
-def check_range(stream, offset, size, expected):
-    stream.seek(offset)
-    digest = hashlib.md5(usedforsecurity=False)
-    while size:
-        part = stream.read(min(size, 1024 * 1024))
+def check_range(stream, offset, size, expected, current_pos=None):
+    if current_pos != offset:
+        stream.seek(offset)
+    if size <= CHUNK_SIZE:
+        part = stream.read(size)
+        if len(part) == size:
+            return "verified" if hashlib.md5(part, usedforsecurity=False).digest() == expected else "mismatch"
+        if not part:
+            return "short"
+        digest = hashlib.md5(part, usedforsecurity=False)
+        remaining = size - len(part)
+    else:
+        digest = hashlib.md5(usedforsecurity=False)
+        remaining = size
+    while remaining:
+        part = stream.read(min(remaining, CHUNK_SIZE))
         if not part:
             return "short"
         digest.update(part)
-        size -= len(part)
+        remaining -= len(part)
     return "verified" if digest.digest() == expected else "mismatch"
 
 
@@ -84,17 +101,23 @@ def audit(folder, required, verified, snapshots):
         if state is None:
             counts["unavailable"] += len(records)
             continue
+        buffering = CHUNK_SIZE if state[2] >= CHUNK_SIZE else -1
         try:
-            stream = pack.open("rb")
+            stream = pack.open("rb", buffering=buffering)
         except OSError:
             counts["unavailable"] += len(records)
             continue
         with stream:
-            for offset, size, digest in sorted(records):
+            records.sort()
+            pos = 0
+            for offset, size, digest in records:
                 try:
-                    status = check_range(stream, offset, size, digest)
+                    status = check_range(stream, offset, size, digest, pos)
                 except OSError:
                     status = "unavailable"
+                    pos = None
+                else:
+                    pos = None if status == "short" else offset + size
                 counts[status] += 1
                 if status == "verified":
                     verified.add((size, digest))

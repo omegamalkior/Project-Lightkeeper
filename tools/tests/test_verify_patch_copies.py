@@ -124,6 +124,116 @@ class ArchiveTests(unittest.TestCase):
                 self.assertNotIn("Combined coverage", self.check(2, folder))
         self.check(2, self.base / "missing")
 
+    def run_inprocess(self, mod, *folders):
+        output = io.StringIO()
+        with redirect_stdout(output), patch.object(sys, "argv", ["check", *map(str, folders)]):
+            return mod["main"](), output.getvalue()
+
+    def test_overlapping_aliased_and_fault_recovery(self):
+        mod = runpy.run_path(str(CHECK))
+        upper = row(b"ABCDEF", 0, 10)
+        upper[2] = upper[2].upper()
+        layout = self.make_copy("layout", {
+            "z_tail": row(b"tail", 0, 20),
+            "a_first": row(b"012345", 0, 0),
+            "b_overlap": row(b"3456789A", 0, 3),
+            "c_alias_upper": upper,
+            "d_alias_lower": row(b"ABCDEF", 0, 10),
+            "e_short": row(b"tailXXXX", 0, 20),
+            "f_after_short": row(b"tail", 0, 20),
+        }, {"Patch.mpk": b"0123456789ABCDEF____tail"})
+        rc, out = self.run_inprocess(mod, layout)
+        self.assertEqual(rc, 1, out)
+        self.assertIn("verified 6/7 nonempty records. Unavailable 0, short 1, checksum mismatch 0.", out)
+        self.assertIn("Combined coverage 4/5 distinct contents.", out)
+
+        fault = self.make_copy("fault", {
+            "a": row(b"abc", 0, 0), "b": row(b"def", 0, 3), "c": row(b"ghi", 0, 6),
+        }, {"Patch.mpk": b"abcdefghi"})
+        real_check = mod["check_range"]
+        calls = [0]
+
+        def fail_second(stream, *args):
+            calls[0] += 1
+            if calls[0] == 2:
+                raise OSError("transient read fault")
+            return real_check(stream, *args)
+
+        with patch.dict(mod["main"].__globals__, {"check_range": fail_second}):
+            rc, out = self.run_inprocess(mod, fault)
+        self.assertEqual(rc, 1, out)
+        self.assertIn("verified 2/3 nonempty records. Unavailable 1, short 0, checksum mismatch 0.", out)
+
+    def test_partial_reads_and_midrun_pack_changes(self):
+        mod = runpy.run_path(str(CHECK))
+
+        class OneByteStream:
+            def __init__(self, data):
+                self.data = data
+                self.pos = 0
+                self.seeks = 0
+
+            def seek(self, offset):
+                self.seeks += 1
+                self.pos = offset
+                return offset
+
+            def read(self, n=-1):
+                if self.pos >= len(self.data) or n == 0:
+                    return b""
+                chunk = self.data[self.pos:self.pos + 1]
+                self.pos += len(chunk)
+                return chunk
+
+        expected = hashlib.md5(b"abc", usedforsecurity=False).digest()
+        self.assertEqual(mod["check_range"](OneByteStream(b"xabc"), 1, 3, expected), "verified")
+        self.assertEqual(mod["check_range"](OneByteStream(b"xab"), 1, 3, expected), "short")
+        self.assertEqual(mod["check_range"](OneByteStream(b"xabz"), 1, 3, expected), "mismatch")
+        seq = OneByteStream(b"abcdef")
+        self.assertEqual(mod["check_range"](seq, 0, 3, expected, 0), "verified")
+        self.assertEqual(mod["check_range"](seq, 3, 3, hashlib.md5(b"def", usedforsecurity=False).digest(), 3), "verified")
+        self.assertEqual(seq.seeks, 0)
+
+        for label, raw in (("bad_utf8", b"\xff\xfe\x00\x01"), ("bom_only", b"\xef\xbb\xbf")):
+            folder = self.base / label
+            folder.mkdir()
+            (folder / "loadJson.txt").write_bytes(raw)
+            rc, out = self.run_inprocess(mod, folder)
+            self.assertEqual(rc, 2, out)
+            self.assertNotIn("Combined coverage", out)
+
+        single = self.make_copy("single_mut", {"a": row(b"abc", 0, 0), "b": row(b"def", 0, 3)}, {"Patch.mpk": b"abcdef"})
+        real_check = mod["check_range"]
+        mutated = [False]
+
+        def mutate_once(stream, *args):
+            res = real_check(stream, *args)
+            if not mutated[0]:
+                mutated[0] = True
+                (single / "Patch.mpk").write_bytes(b"abcdefXXXX")
+            return res
+
+        with patch.dict(mod["main"].__globals__, {"check_range": mutate_once}):
+            rc, out = self.run_inprocess(mod, single)
+        self.assertEqual(rc, 2, out)
+        self.assertIn("Input changed", out)
+        self.assertNotIn("Combined coverage", out)
+
+        missing_first = self.make_copy("appear_1", {"a": row(b"abc")}, {})
+        second = self.make_copy("appear_2", {"b": row(b"def")}, {"Patch.mpk": b"def"})
+        original_open = Path.open
+
+        def appear_during_second(path, *args, **kwargs):
+            if path == second / "loadJson.txt":
+                (missing_first / "Patch.mpk").write_bytes(b"abc")
+            return original_open(path, *args, **kwargs)
+
+        with patch.object(Path, "open", appear_during_second):
+            rc, out = self.run_inprocess(mod, missing_first, second)
+        self.assertEqual(rc, 2, out)
+        self.assertIn("Input changed", out)
+        self.assertNotIn("Combined coverage", out)
+
 
 if __name__ == "__main__":
     unittest.main()
