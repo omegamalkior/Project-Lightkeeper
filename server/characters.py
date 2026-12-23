@@ -51,7 +51,17 @@ class Characters:
 
     def ready(self, props):
         """The login goes on: which weapon is whose is settled now (Rewards.props), so he can take those of his character."""
-        self.equips = {role: data["equips"] for role, data in props["Role_roleData"].items()}
+        # Rewards may have removed a starting weapon. Keep each card and the
+        # active slots consistent with the remaining backpack records.
+        self.equips = {}
+        for role, data in props["Role_roleData"].items():
+            slots = data["equips"]
+            for uid in slots.values():
+                if uid not in self.session.weapons:
+                    slots = {slot: item for slot, item in slots.items() if item in self.session.weapons}
+                    data["equips"] = slots
+                    break
+            self.equips[role] = slots
         weapons = self.wear()
         props["Equip_weaponUid"] = dict(self.equips[self.role])
         props.update(self.session.abilities.first(self.role, next(iter(weapons.values()), None)))
@@ -70,29 +80,71 @@ class Characters:
         uid = f"{self.session.avatar['roleid']}{self.role}relic"
         return uid, gate.weapon_record(uid, relic(self.role), int(time.time()))
 
+    def _save_selection(self, role):
+        """Persist the choice before leaving the current character."""
+        avatar = self.session.avatar
+        profile = getattr(gate.DB, "profile", None)
+        if hasattr(profile, "transact"):
+            # The shared profile exposes both representations of this choice.
+            def choose(draft):
+                draft.system("avatar")["role"] = role
+                draft.system("play")["character"] = int(role[1:])
+                return True
+
+            return profile.transact(avatar["roleid"], choose)
+
+        present, previous = "role" in avatar, avatar.get("role")
+        avatar["role"] = role
+        try:
+            gate.DB.save()
+        except Exception:
+            if present:
+                avatar["role"] = previous
+            else:
+                avatar.pop("role", None)
+            raise
+        return True
+
     def take(self, role):
         """The player is somebody else from now on."""
         session, me = self.session, self.session.avatar_id
         if role == self.role or role not in self.equips:
             return
+        if not self._save_selection(role):
+            return
+        previous, worn = self.role, session.equipped
         session.abilities.leave()
         session.set_props(me, {"Role_preSwitchRoleID": role})
-        self.role = session.avatar["role"] = role
-        gate.DB.save()
+        self.role = role
         weapons = self.wear()
-        for slot, uid in self.equips[role].items():
+        for slot in worn:
+            if slot not in session.equipped:
+                session.set_attr(me, ["Equip_weaponUid", slot], None)
+        for slot, (uid, _) in session.equipped.items():
             session.set_attr(me, ["Equip_weaponUid", slot], uid)
         if relic(role):
             uid, record = self.relic()
             session.set_attr(me, ["Backpack_weaponData", uid], record)
             session.set_attr(me, ["Equip_weaponUid", "superability"], uid)
+        elif relic(previous):
+            session.set_attr(me, ["Equip_weaponUid", "superability"], None)
         session.abilities.become(role, next(iter(weapons.values()), None))
         session.combat.recover(role)
-        session.set_props(me, self.looks())
+        appearance = self.looks()
+        if session.slot and session.slot not in session.equipped:
+            appearance["Weapon_usingSlot"] = session.slot = ""
+        session.set_props(me, appearance)
         session.entity_call("Reliquary.ReliquarySwitchFinish", int(role[1:]), eid=me)
         session.set_props(me, {"Role_preSwitchRoleID": ""})
-        if session.ammo:  # not in Haven
-            session.ammo.clear()
+        armed = bool(session.ammo)
+        session.ammo.clear()
+        if not session.equipped or not session.arrived:
+            return
+        # Empty hands also mean empty ammo in a combat area. Use the same
+        # area rule as arrival when we switch back to an armed character.
+        if not worn and getattr(session, "spaceno", None):
+            armed = not combat.table("SpaceData").get(str(session.spaceno), {}).get("NonCombatArea")
+        if armed:
             session.arm()
             session.draw(next(iter(session.equipped)))
 
