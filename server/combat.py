@@ -48,7 +48,7 @@ def frames(data):
 
 def rules(prefab, scene):
     """How well an enemy fights: a place says it for each rank (numericTier: 1 is a common soldier, 6 a boss)."""
-    levels = table("CombatSceneData").get(scene, {}).get("monsterDifficulty", ["1"])
+    levels = table("CombatSceneData").get(scene, {}).get("monsterDifficulty") or ["1"]
     level = levels[min(prefab.get("numericTier", 1), len(levels)) - 1]
     return table("MonsterDifficultyConfigData").get(prefab.get("DifficultyTemplate"), {}).get(level, {})
 
@@ -67,7 +67,7 @@ def health(prefab_id, scene, level):
     made of his weapons by then."""
     prefab = table("BasePrefab/MonsterPrefab").get(prefab_id, {})
     ratio = rules(prefab, scene).get("Property", {}).get("initMaxHpRatio", 1.0)
-    return ratio * by_rank(prefab, growth(level).get("baseHp", [100.0]))
+    return ratio * by_rank(prefab, growth(level).get("baseHp") or [100.0])
 
 
 class Gun:
@@ -81,9 +81,9 @@ class Gun:
         self.interval = [seconds + wait for wait in conf.get("emitInterval", [0.0, 0.0])]
         self.reach = table("WeaponData").get(prefab["weaponIDList"][0], {}).get("absoluteDistance", [0.0, 50.0])[1]
         self.damage = (table("BulletData").get(str(frame.get("bulletID")), {}).get("maxHitDamage", 0.0) *
-                       (1 + by_rank(prefab, growth(level).get("baseSkillAttack", [0.0]))) *
+                       (1 + by_rank(prefab, growth(level).get("baseSkillAttack") or [0.0])) *
                        conf.get("Property", {}).get("initSkillAttackRatio", 1.0) *
-                       by_rank(prefab, table("CombatSceneData").get(scene, {}).get("attackMulti1", [1.0])))
+                       by_rank(prefab, table("CombatSceneData").get(scene, {}).get("attackMulti1") or [1.0]))
 
 
 @functools.lru_cache(maxsize=None)

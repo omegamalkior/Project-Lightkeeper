@@ -305,8 +305,10 @@ class Prologue:
 
     def enter(self, enemies):
         """The enemies of a fight, with the health of the tables."""
-        return [self.enemies.add(prefab, place, yaw, *(hp or [combat.health(prefab, self.combat.scene, self.combat.level)]), door=door(place))
-                for prefab, place, yaw, *hp in enemies]
+        staged = [(prefab, place, yaw, hp or [combat.health(prefab, self.combat.scene, self.combat.level)])
+                  for prefab, place, yaw, *hp in enemies]
+        return [self.enemies.add(prefab, place, yaw, *hp, door=door(place))
+                for prefab, place, yaw, hp in staged]
 
     def _step_open(self):
         return 0 <= self.step < len(STORY) and self._step_owner is self.avatar
@@ -608,7 +610,8 @@ class Prologue:
                 KEY_ELEMENT_TYPE: 0, KEY_IS_KILLED: hp <= 0}
         self.entity_call("Behavior.ShowDamageHintList", [[monster.decode(), info, amount]], eid=self.avatar_id)
         if monster in self.fight[:1] and self.to_come and hp < self.to_come[0][0] * self.full[monster]:
-            self.helpers += self.enter(self.to_come.pop(0)[1])
+            self.helpers += self.enter(self.to_come[0][1])
+            self.to_come.pop(0)
         if hp <= 0:
             if self.step < 0 and (enemy := self.enemies.find(monster)):
                 self.more_ammo(1)

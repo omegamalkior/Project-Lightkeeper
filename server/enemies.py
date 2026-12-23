@@ -164,6 +164,8 @@ class Enemies:
         return group.members[0].eid
 
     def enemy(self, prefab_id, position, yaw, *hp):
+        # Validate weapon lookup before allocating an entity in the scene.
+        combat.gun(prefab_id, self.session.combat.scene, self.session.combat.level)
         eid = self.session.create_monster(prefab_id, position, math.degrees(yaw), *hp)
         return Enemy(eid, prefab_id, list(position), yaw, self.session.combat)
 
