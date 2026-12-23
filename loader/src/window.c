@@ -22,23 +22,66 @@ static int g_req_w = 1280, g_req_h = 720;
 static bool g_fullscreen;
 static WINDOWPLACEMENT g_windowed_placement = { sizeof g_windowed_placement };
 static DWORD g_windowed_style;
+static bool g_rollback_pending;
+static DWORD g_rollback_style;
+static WINDOWPLACEMENT g_rollback_placement = { sizeof g_rollback_placement };
+
+static bool apply_style(HWND h, DWORD style) {
+    SetLastError(ERROR_SUCCESS);
+    return SetWindowLongPtrW(h, GWL_STYLE, style) != 0 || GetLastError() == ERROR_SUCCESS;
+}
+
+static bool restore_frame(HWND h, const WINDOWPLACEMENT *placement) {
+    return SetWindowPlacement(h, placement) &&
+           SetWindowPos(h, NULL, 0, 0, 0, 0,
+                        SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOOWNERZORDER | SWP_FRAMECHANGED);
+}
+
+static bool retry_rollback(HWND h) {
+    if (!apply_style(h, g_rollback_style) || !restore_frame(h, &g_rollback_placement)) {
+        LOGE("window: rollback failed (%lu)", GetLastError());
+        return false;
+    }
+    g_rollback_pending = false;
+    return true;
+}
 
 static void set_fullscreen(HWND h, bool fullscreen) {
+    // A failed rollback leaves the frame unreliable, even on a same-mode request.
+    if (g_rollback_pending && !retry_rollback(h)) return;
     if (fullscreen == g_fullscreen) return;
+    WINDOWPLACEMENT previous = { sizeof previous };
+    SetLastError(ERROR_SUCCESS);
+    DWORD style = (DWORD)GetWindowLongPtrW(h, GWL_STYLE);
+    if ((!style && GetLastError() != ERROR_SUCCESS) || !GetWindowPlacement(h, &previous)) {
+        LOGW("window: cannot save frame before mode change");
+        return;
+    }
+    bool ok;
     if (fullscreen) {
         MONITORINFO mi = { sizeof mi };
-        g_windowed_style = (DWORD)GetWindowLongPtrW(h, GWL_STYLE);
-        GetWindowPlacement(h, &g_windowed_placement);
-        GetMonitorInfoW(MonitorFromWindow(h, MONITOR_DEFAULTTONEAREST), &mi);
-        SetWindowLongPtrW(h, GWL_STYLE, g_windowed_style & ~WS_OVERLAPPEDWINDOW);
-        SetWindowPos(h, HWND_TOP, mi.rcMonitor.left, mi.rcMonitor.top,
+        if (!GetMonitorInfoW(MonitorFromWindow(h, MONITOR_DEFAULTTONEAREST), &mi)) {
+            LOGW("window: cannot determine fullscreen monitor");
+            return;
+        }
+        ok = apply_style(h, style & ~WS_OVERLAPPEDWINDOW) &&
+             SetWindowPos(h, HWND_TOP, mi.rcMonitor.left, mi.rcMonitor.top,
                      mi.rcMonitor.right - mi.rcMonitor.left, mi.rcMonitor.bottom - mi.rcMonitor.top,
                      SWP_NOOWNERZORDER | SWP_FRAMECHANGED);
     } else {
-        SetWindowLongPtrW(h, GWL_STYLE, g_windowed_style);
-        SetWindowPlacement(h, &g_windowed_placement);
-        SetWindowPos(h, NULL, 0, 0, 0, 0,
-                     SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOOWNERZORDER | SWP_FRAMECHANGED);
+        ok = apply_style(h, g_windowed_style) && restore_frame(h, &g_windowed_placement);
+    }
+    if (!ok) {
+        LOGW("window: mode change failed (%lu)", GetLastError());
+        g_rollback_placement = previous;
+        g_rollback_style = style;
+        g_rollback_pending = true;
+        retry_rollback(h);
+        return;
+    }
+    if (fullscreen) {
+        g_windowed_placement = previous;
+        g_windowed_style = style;
     }
     g_fullscreen = fullscreen;
     LOGI("window: %s", fullscreen ? "borderless fullscreen" : "windowed");
@@ -183,6 +226,8 @@ typedef struct { int w, h; bool fullscreen; } win_args;
 
 static DWORD WINAPI window_thread(void *p) {
     win_args *a = p;
+    g_rollback_pending = false;
+    g_fullscreen = false;
     WNDCLASSEXW wc = { sizeof wc };
     wc.style = CS_HREDRAW | CS_VREDRAW;
     wc.lpfnWndProc = wndproc;
