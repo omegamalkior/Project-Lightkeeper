@@ -137,7 +137,7 @@ class Quests:
             "taskID": quest, "taskAcceptStatus": ACCEPTED, "firstShow": True, "finishIdxs": [], "nodeMap": {}})
         self.call("Task.AcceptTask", quest)
 
-    def _save_step(self, quest, *, start=None, finishing=False):
+    def _save_step(self, quest, *, start=None, finishing=False, reward=()):
         """Commit an admission, departure or finish before sending its events."""
         avatar, key = self.session.avatar, str(quest)
         fields = ("quests", "questsDone", "topTask")
@@ -162,7 +162,12 @@ class Quests:
                 active.pop(key)
                 avatar["questsDone"] = {**avatar.get("questsDone", {}), key: 1}
                 self.clear_inactive_selection()
-            gate.DB.save()
+            if reward:
+                # The award and the new node must survive the same save.
+                notify = self.session.rewards.save_quest_award(*reward)
+            else:
+                gate.DB.save()
+                notify = None
         except Exception:
             for name in fields:
                 if name in before:
@@ -170,7 +175,7 @@ class Quests:
                 else:
                     avatar.pop(name, None)
             raise
-        return ended
+        return ended, notify
 
     def leave_node(self, quest):
         saved, node = self.active()[str(quest)], self.node(quest)
@@ -208,10 +213,15 @@ class Quests:
         if saved is None or saved["node"] != node_id:  # it tells us again until it has the next one
             return
         param = self.node(quest)["Param"]
-        ended = self._save_step(quest, finishing=True)
-        self.call("Task.EndTaskNodeFromServer", quest, node_id, END_SUCCESS)
-        if param.get("reward"):
-            self.session.rewards.give(*param["reward"])
+        ended, notify = self._save_step(quest, finishing=True, reward=param.get("reward"))
+
+        def end_step():
+            self.call("Task.EndTaskNodeFromServer", quest, node_id, END_SUCCESS)
+
+        if notify is None:
+            end_step()
+        else:
+            notify(end_step)
         if ended:
             self._announce_completion(quest)
         else:

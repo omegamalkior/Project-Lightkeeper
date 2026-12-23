@@ -211,6 +211,9 @@ class _ClaimUpdates:
     def set_props(self, *args):
         self.changes.append((self.player.set_props, args))
 
+    def refresh_level(self):
+        self.player.set_props(self.avatar_id, self.player.combat.props())
+
 
 class Rewards:
     """The belongings of a session's player."""
@@ -462,6 +465,14 @@ class Rewards:
         self._claim(reward, uid)
 
     def _claim(self, reward, uid=_MISSING):
+        self._publish_claim(*self._commit_claim((reward,)), uid=uid)
+
+    def save_quest_award(self, *rewards):
+        """Persist a staged quest step and its awards, then let the caller order the notices."""
+        claim = self._commit_claim(rewards, save_step=True)
+        return lambda end_step: self._publish_claim(*claim, end_step=end_step)
+
+    def _commit_claim(self, rewards, *, save_step=False):
         updates = _ClaimUpdates(self.session)
         draft = Rewards(updates)
         draft.bags = self.bags
@@ -473,9 +484,9 @@ class Rewards:
         maps = [avatar] + [avatar[key] for key in ("rewardCounts", "pub_info") if key in avatar]
         undo = [(mapping, mapping.copy()) for mapping in maps]
         try:
-            got = draft._collect((reward,), {})
+            got = draft._collect(rewards, {})
             # An exhausted limit can still expire old daily counters.
-            if got or updates.changes:
+            if save_step or got or updates.changes:
                 gate.DB.save()
         except Exception:
             for mapping, key, previous in reversed(draft._undo):
@@ -488,11 +499,16 @@ class Rewards:
                 mapping.update(previous)
             raise
 
+        return updates, draft.moved, got
+
+    def _publish_claim(self, updates, moved, got, *, uid=_MISSING, end_step=None):
         # A failed cache update or notification cannot undo an on-disk grant.
         try:
             if updates.weapons:
                 self.session.weapons.update(updates.weapons)
-            for bag, things in draft.moved.items():
+            if end_step is not None:
+                end_step()
+            for bag, things in moved.items():
                 self.moved[bag].extend(things)
         finally:
             if uid is not _MISSING:
@@ -533,4 +549,8 @@ class Rewards:
         self.session.set_props(self.session.avatar_id, {"TeamLevel_level": level, "TeamLevel_exp": xp,
                                                         "Reward_rewardLevel": reward_level(level)})
         if more:
-            self.session.set_props(self.session.avatar_id, self.session.combat.props())
+            # Computing these properties also resets health. Wait for the save.
+            if self._undo is not None:
+                self.session.changes.append((self.session.refresh_level, ()))
+            else:
+                self.session.set_props(self.session.avatar_id, self.session.combat.props())

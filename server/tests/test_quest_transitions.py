@@ -30,8 +30,15 @@ class QuestTransitionTests(unittest.TestCase):
     def open(self, saved):
         self.actor = Row(avatar=deepcopy(saved), avatar_id="fixture", dungeon=False, spaceno=1,
                          log=Mock(), entity_call=Mock(), set_attr=Mock(), set_props=Mock(),
-                         rewards=Row(give=Mock()))
+                         rewards=Row(give=Mock(), save_quest_award=self.save_quest_award))
         self.q = self.actor.quests = self.code["Quests"](self.actor)
+
+    def save_quest_award(self, *rewards):
+        self.store.save()
+        def notify(end_step):
+            end_step()
+            self.actor.rewards.give(*rewards)
+        return notify
 
     def save(self):
         self.commits.append(deepcopy(self.actor.avatar))
