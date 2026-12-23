@@ -81,6 +81,71 @@ def limit(reward):
             return int(control), rewards[reward]["limit"], rewards[reward]["refreshType"]
 
 
+@functools.lru_cache(None)
+def _weapons_by_item():
+    found = {}
+    for weapon, data in combat.table("WeaponData").items():
+        if "itemID" in data:
+            found.setdefault(data["itemID"], (weapon, data))
+    return found
+
+
+@functools.lru_cache(None)
+def _artifacts_by_item():
+    found = {}
+    for data in gate.game_table("ArtifactModuleLaunchData").values():
+        if "itemID" in data:
+            found.setdefault(data["itemID"], data)
+    return found
+
+
+@functools.lru_cache(None)
+def _artifacts_by_id():
+    found = {}
+    for data in gate.game_table("ArtifactModuleLaunchData").values():
+        if "id" in data:
+            found.setdefault(data["id"], data)
+    return found
+
+
+@functools.lru_cache(None)
+def _mods_by_item():
+    found = {}
+    for data in gate.game_table("WeaponModuleData").values():
+        if "itemID" in data:
+            found.setdefault(data["itemID"], data)
+    return found
+
+
+@functools.lru_cache(None)
+def _mods_by_id():
+    found = {}
+    for data in gate.game_table("WeaponModuleData").values():
+        if "id" in data:
+            found.setdefault(data["id"], data)
+    return found
+
+
+@functools.lru_cache(None)
+def _mod_attrs_by_pool():
+    pools = collections.defaultdict(list)
+    for attr in gate.game_table("WeaponModuleAttrData").values():
+        pools[attr["attrPoolID"]].append(attr)
+    return dict(pools)
+
+
+@functools.lru_cache(None)
+def _dust_kinds():
+    return sorted(((data["clsParam"]["exp"], int(item))
+                   for item, data in gate.game_table("ItemData").items() if data.get("itemType") == DUST), reverse=True)
+
+
+@functools.lru_cache(None)
+def _rare_weapons():
+    return [{"itemID": int(item)} for item, data in gate.game_table("ItemData").items()
+            if data.get("itemType") in (300, 310) and data.get("quality") == 3 and int(item) not in BROKEN]
+
+
 def today():
     """The number of the day. A day begins at 4:00 (SystemScheduleControlData: refreshTime 240, in minutes)."""
     return int(time.time() - 4 * 3600) // 86400
@@ -112,19 +177,24 @@ def roll(reward, level):
         elif picks := list(entry("RewardDrop", drop["dropID"]).values()):
             for pick in (weighted(picks) for _ in range(number)):
                 found[pick["itemID"], gear] += pick["item_count"]
-    return found
+    return +found
 
 
 def new_artifact(item, gear):
     """An artifact with as many attributes as its quality allows (ArtifactTools.GetAttrNumByQuality), from the ones
     of its slot. Their size depends on the gear level."""
-    data = next((a for a in gate.game_table("ArtifactModuleLaunchData").values() if a["itemID"] == item), None)
+    data = _artifacts_by_item().get(item)
     if data is None:  # such as an artifact of the player's choice
         return None
+    gear = gear or 1
+    sizes = [s for s in gate.game_table("ArtifactAttrIntervalRandomData").values() if s["level"] <= gear]
+    if not sizes:
+        return None
     pool = list(entry("ArtifactAttrPoolLaunchData", data["attrPoolID"]).values())
-    size = max((s for s in gate.game_table("ArtifactAttrIntervalRandomData").values() if s["level"] <= gear), key=lambda s: s["level"])
+    size = max(sizes, key=lambda s: s["level"])
     attrs = {}
-    while len(attrs) < data["quality"] - 2:
+    target = min(max(0, data["quality"] - 2), len({p["attributeID"] for p in pool}))
+    while len(attrs) < target:
         value = round(random.gauss(size["mid"], size["std"]))
         attrs.setdefault(weighted(pool)["attributeID"], min(max(value, size["low"]), size["high"]))
     return {"id": data["id"], "exp": 0, "level": gear, "enExp": 0, "enLevel": 0, "isNew": True, "lockFlag": False,
@@ -134,18 +204,22 @@ def new_artifact(item, gear):
 def new_mod(item):
     """A weapon mod: a perk, whose values are indexes into the ones of WeaponModuleSkillData, and an attribute from
     each of its pools."""
-    data = next(m for m in gate.game_table("WeaponModuleData").values() if m["itemID"] == item)
+    data = _mods_by_item().get(item)
+    if data is None:
+        return None
     perk = next(iter(entry("WeaponModuleSkillData", data["skillID"]).values()), {})
-    values = [int(random.choices(*zip(*perk["dropWeight"].items()))[0]) for key in ("value1", "value2") if key in perk]
-    attrs = [a for a in gate.game_table("WeaponModuleAttrData").values() if a["attrPoolID"] in data["attrPool"]]
+    drop_weight = perk.get("dropWeight")
+    values = ([int(random.choices(*zip(*drop_weight.items()))[0]) for key in ("value1", "value2") if key in perk]
+              if drop_weight else [])
+    pools = _mod_attrs_by_pool()
     return {"id": data["id"], "skillNum": 1, "skillValues": values, "refining": 1,
-            "attr": {weighted([a for a in attrs if a["attrPoolID"] == pool])["id"]: 1 for pool in data["attrPool"]},
+            "attr": {weighted(pools[pool])["id"]: 1 for pool in data["attrPool"] if pools.get(pool)},
             "traitLevel": 0, "traitPerk": "", "getTime": int(time.time()), "usingWeapon": []}
 
 
 def new_weapon(item, gear):
     """A weapon with random perks, one from each group of its AccPerk (PerkDropData)."""
-    weapon, data = next(((w, d) for w, d in combat.table("WeaponData").items() if d.get("itemID") == item), (None, {}))
+    weapon, data = _weapons_by_item().get(item, (None, {}))
     if weapon is None:
         return None
     groups = [entry("PerkDropData", key).get("PerkDropGroup") for key, _ in data.get("AccPerk", [])]
@@ -157,14 +231,14 @@ def item_of(saved, record):
     """The number in ItemData of a weapon, an artifact or a mod."""
     if saved == "weapons":
         return combat.table("WeaponData").get(record["weaponID"], {}).get("itemID")
-    table = "ArtifactModuleLaunchData" if saved == "artifacts" else "WeaponModuleData"
-    return next((data["itemID"] for data in gate.game_table(table).values() if data["id"] == record["id"]), None)
+    index = _artifacts_by_id() if saved == "artifacts" else _mods_by_id()
+    return index.get(record["id"], {}).get("itemID")
 
 
 def worth(artifact):
     """What the level and the attributes of an artifact are worth in dust (EquipUtils.GetArtifactBreakDownExp), and its
     quality."""
-    quality = next((a["quality"] for a in gate.game_table("ArtifactModuleLaunchData").values() if a["id"] == artifact["id"]), 0)
+    quality = _artifacts_by_id().get(artifact["id"], {}).get("quality", 0)
     level = gate.game_table("ArtifactLevelExpLaunchData").get(str(quality), {}).get(str(artifact["level"]), {})
     attrs = [int(points * entry("ArtifactAttrLaunchData", a).get("power", 1)) for a, points in artifact["randAttr"].items()]
     return math.ceil((level.get("power", 0) + sum(attrs)) / 10) * 10, quality
@@ -172,9 +246,8 @@ def worth(artifact):
 
 def dust(exp):
     """So much of it in the three kinds that there are: {(item, None): how many}."""
-    kinds = [(data["clsParam"]["exp"], int(item)) for item, data in gate.game_table("ItemData").items() if data.get("itemType") == DUST]
     found = collections.Counter()
-    for size, item in sorted(kinds, reverse=True):
+    for size, item in _dust_kinds():
         found[item, None], exp = divmod(exp, size)
     return +found
 
@@ -293,18 +366,19 @@ class Rewards:
 
     def give(self, *rewards, **more):
         """Roll these rewards, keep what they hold and show it. more: {reward: what it holds as well}."""
-        got = self._collect(rewards, more)
-        gate.DB.save()
-        self._announce(got)
+        self._publish_claim(*self._commit_claim(rewards, more=more))
 
     def _collect(self, rewards, more):
         session, avatar, got = self.session, self.session.avatar, {}
         found = collections.defaultdict(collections.Counter, more)
         for reward in filter(self.allowed, rewards):
-            found[reward] += roll(reward, avatar.get("teamLevel", 1))
+            if rolled := roll(reward, avatar.get("teamLevel", 1)):
+                found[reward] += rolled
         for reward, things in found.items():
             shown = got[reward] = collections.defaultdict(list, {BAG_OTHER: collections.Counter()})
             for (item, gear), number in things.items():
+                if number <= 0:
+                    continue
                 cls, bag, most = items().get(item, (None, None, 0))
                 if item in (RARE_WEAPON, LEGENDARY_WEAPON):
                     picks = [(WEAPON, *self.random_weapon(item)) for _ in range(number)]
@@ -324,6 +398,8 @@ class Rewards:
         return got
 
     def _announce(self, got):
+        if not got and not self.moved:
+            return
         session, avatar = self.session, self.session.avatar
         session.set_props(session.avatar_id, {"Backpack_latestItems": avatar.get("latestItems", [])})
         self.tell()
@@ -368,7 +444,7 @@ class Rewards:
             self.session.log(f"item {item}: nothing about it in runtime/tables (WeaponData, ArtifactModuleLaunchData)")
             return None
         if perks:
-            record["perkList"] = perks
+            record["perkList"] = list(perks)
         record["uid"] = uid = gate.object_id().hex()
         records = self.session.avatar.setdefault(saved, {})
         self._remember(records, uid)
@@ -456,10 +532,8 @@ class Rewards:
 
     def random_weapon(self, bundle):
         """Which weapon it is, and its gear level: the highest one that fits the team level."""
-        picks = list(entry("RewardDrop", LEGENDARY.get(self.session.spaceno // 100, "Weapon_Legend")).values())
-        if bundle == RARE_WEAPON:
-            picks = [{"itemID": int(item)} for item, data in gate.game_table("ItemData").items()
-                     if data.get("itemType") in (300, 310) and data.get("quality") == 3 and int(item) not in BROKEN]
+        picks = (_rare_weapons() if bundle == RARE_WEAPON
+                 else list(entry("RewardDrop", LEGENDARY.get(self.session.spaceno // 100, "Weapon_Legend")).values()))
         levels = [int(level) for level in combat.table("WeaponLevelAttr").get("3", {"1": {}})]
         return weighted(picks)["itemID"], max(n for n in levels if n <= max(1, self.session.avatar.get("teamLevel", 1)))
 
@@ -517,7 +591,7 @@ class Rewards:
         claim = self._commit_claim(rewards, save_step=True)
         return lambda end_step: self._publish_claim(*claim, end_step=end_step)
 
-    def _commit_claim(self, rewards, *, save_step=False):
+    def _commit_claim(self, rewards, *, more=None, save_step=False):
         updates = _ClaimUpdates(self.session)
         draft = Rewards(updates)
         draft.bags = self.bags
@@ -529,7 +603,7 @@ class Rewards:
         maps = [avatar] + [avatar[key] for key in ("rewardCounts", "pub_info") if key in avatar]
         undo = [(mapping, mapping.copy()) for mapping in maps]
         try:
-            got = draft._collect(rewards, {})
+            got = draft._collect(rewards, more or {})
             # An exhausted limit can still expire old daily counters.
             if save_step or got or updates.changes:
                 gate.DB.save()
