@@ -29,6 +29,11 @@ Pass `review(expected, reads, attempt, events)` the following inputs.
 - `events` contains ordered `(attempt, label)` pairs. These labels are for
   the reviewer. They are not a client log format.
 
+Missing samples and an empty sequence both leave the picker unverified.
+Use the explicit `empty` label only for a reviewed screen. Do not supply
+a mapping or set in place of an ordered sequence. After a restart, give
+the new review its own attempt label, index observations and events.
+
 | Label | Required evidence |
 | --- | --- |
 | `begin` | First record of this attempt |

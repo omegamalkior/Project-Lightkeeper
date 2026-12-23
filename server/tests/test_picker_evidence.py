@@ -133,6 +133,41 @@ class PickerEvidenceTests(unittest.TestCase):
                 self.assertFalse(result.complete)
                 self.assertEqual(result.picker, "unverified")
 
+    def test_container_cannot_supply_a_screen_or_code(self):
+        ordered = [("A", e) for e in ("begin", "updated", "retained", "end")]
+        for bad in (10050, False, "10050", dict.fromkeys(ordered, False), frozenset(ordered)):
+            with self.subTest(container=type(bad).__name__):
+                r = review(self.expected, self.reads, "A", bad)
+                self.assertEqual((r.picker, r.complete, r.codes), ("unverified", False, ()))
+        self.assertEqual(review(self.expected, self.reads, "A", iter(ordered)), self.retained())
+
+    def test_restart_keeps_selection_and_errors_local_to_each_attempt(self):
+        def sample(attempt, labels, reads):
+            rows = None if labels is None else [(attempt, event) for event in labels]
+            return review(self.expected, reads, attempt, rows)
+
+        first = sample("A", ["begin", "updated", "10050", "end"], self.reads)
+        self.assertEqual((first.picker, first.codes), ("10050", (10050,)))
+        fresh = {k: replace(v, attempt="B") for k, v in self.reads.items()}
+        # Reopening the diagnostic must not borrow a code or a choice from A.
+        for labels, picker in (
+            (None, "unverified"),
+            ([], "unverified"),
+            (["begin", "updated", "empty"], "unverified"),
+            (["begin", "updated", "empty", "end"], "empty"),
+            (["begin", "updated", None, "end"], "unverified"),
+            (["begin", "updated", "warning", "end"], "unverified"),
+        ):
+            with self.subTest(labels=labels):
+                r = sample("B", labels, fresh)
+                self.assertEqual((r.picker, r.codes), (picker, ()))
+        complete = ["begin", "updated", "retained", "end"]
+        self.assertEqual(sample("B", complete, self.reads).picker, "unverified")
+        recovered = sample("B", complete, fresh)
+        self.assertEqual((recovered.picker, recovered.codes), ("retained", ()))
+        restarted = {k: replace(v, attempt="C") for k, v in fresh.items()}
+        self.assertEqual(sample("C", None, restarted).picker, "unverified")
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -1,4 +1,5 @@
 """Review a single sanitized post-update observation. No file or network access. -A"""
+from collections.abc import Set
 from dataclasses import dataclass
 from typing import Iterable, Mapping, Optional, Tuple
 
@@ -95,11 +96,15 @@ def review(expected: Optional[Mapping[str, ExpectedIndex]], reads: Optional[Mapp
     if not _identified(attempt):
         raise ValueError("An attempt identifier is required")
     issues = _inventory(expected, reads, attempt)
+    # Mapping keys can look exactly like event pairs. Sets lose ordering and
+    # repetition. Neither can establish a sequence of reviewed observations.
+    if isinstance(events, (Mapping, Set, str, bytes)) or not isinstance(events, Iterable):
+        return Review(issues, False, (), "unverified")
     codes = []
     valid = True
     started = ended = updated = conflict = False
     outcomes = set()
-    for row in () if events is None else events:
+    for row in events:
         if not isinstance(row, (tuple, list)) or len(row) != 2 or row[0] != attempt:
             valid = False
             continue
