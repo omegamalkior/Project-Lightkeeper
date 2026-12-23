@@ -29,3 +29,8 @@ __pycache__/
 *.obb
 *.dex
 *.log
+
+# Local event state if the server log is moved outside runtime/
+event-schedule.sqlite
+event-schedule.sqlite-*
+offline-events.txt

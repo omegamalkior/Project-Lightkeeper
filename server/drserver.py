@@ -12,8 +12,10 @@ Run: tools\\venv\\Scripts\\python.exe -I server\\drserver.py [--port 47000] [--l
 """
 import argparse
 import asyncio
+from contextlib import asynccontextmanager
 import datetime
 import os
+from pathlib import Path
 import shutil
 import ssl
 import struct
@@ -24,6 +26,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))  # -I leaves the 
 import gate  # noqa: E402
 
 LOG = None
+EVENTS = None  # optional local calendar, owned by event_display()
 PKI = None  # set in main()
 
 
@@ -227,9 +230,16 @@ def route(host, method, path, headers, body):
             b"America 1 1 NA 6001 publish_gb 192.0.2.1:4502:1:1:11 America"
         )
     if p.endswith("/sdk/server_time"):
-        now = int(time.time())
+        stamp = time.time()
+        if EVENTS is not None:
+            EVENTS.tick("client", stamp)
+        now = int(stamp)
         return 200, "application/json", json.dumps({"code": 0, "time": now, "server_time": now, "timestamp": now,
                                                     "data": {"time": now}}).encode()
+    if EVENTS is not None and host == "drloader.local" and method == "GET" and p == "/offline-events":
+        if not EVENTS.tick("query"):
+            return 503, "application/json", b'{"error":"calendar unavailable"}'
+        return 200, "application/json", json.dumps(list(EVENTS.previous.values())).encode()
     if host == "drloader.local" and p == "/gate-login-key":
         # drloader's own request (loader/src/gate_key.c): the public half of the emulator's gate
         # login key, which the client then uses instead of the official one.
@@ -299,7 +309,7 @@ async def handle(reader, writer):
         else:
             log(f"    -> {r[0]} {r[2][:300]!r}")
         status, ctype, payload = r
-        reason = {200: "OK", 404: "Not Found"}.get(status, "OK")
+        reason = {200: "OK", 404: "Not Found", 503: "Service Unavailable"}.get(status, "OK")
         resp = (f"HTTP/1.1 {status} {reason}\r\nContent-Type: {ctype}\r\nContent-Length: {len(payload)}\r\n"
                 f"Connection: close\r\n\r\n").encode() + payload
         stream.write(resp) if scheme == "http" else await stream.write(resp)
@@ -333,13 +343,55 @@ async def gate_session(host, port, reader, writer):
         log(f"[{host}:{port}] GATE: client silent for 60 s after {total} bytes (it waits for the server)")
 
 
+@asynccontextmanager
+async def event_display(calendar, directory):
+    """Keep the optional display independent of other server tasks."""
+    global EVENTS
+    if calendar is None:
+        yield
+        return
+    from event_schedule import EventBoard
+    # All users on this loop share the same clock, caption and log hook.
+    # Acquire and release without awaiting so either scope can finish first.
+    source = (Path(calendar).resolve(), Path(directory).resolve())
+    board = EVENTS
+    if board is None:
+        board = EventBoard(*source, gate.LOGF, gate.rpc_index,
+                           log_arg=getattr(gate, "LOG_ARG", 80))
+        board.display_source = source
+        board.display_users = 0
+        board.display_hook = board.gate_log
+        EVENTS = board
+        gate.LOGF = board.display_hook
+    elif board.display_source != source:
+        raise RuntimeError("a different event display is already running")
+    board.display_users += 1
+    try:
+        if board.display_users == 1:
+            board.tick("startup")
+        yield
+    finally:
+        board.display_users -= 1
+        if not board.display_users:
+            if gate.LOGF is board.display_hook:
+                gate.LOGF = board.log
+            board.display_hook = None
+            EVENTS = None
+            board.close()
+
+
 async def main():
     global LOG
     ap = argparse.ArgumentParser()
+    ap.add_argument("--events", type=Path, help="opt in to a local JSON calendar")
     ap.add_argument("--port", type=int, default=47000)
     ap.add_argument("--log", default="runtime/server.log")
     a = ap.parse_args()
     global PKI
+    directory = None
+    if a.events is not None:
+        directory = Path(a.log).resolve().parent
+        directory.mkdir(parents=True, exist_ok=True)
     LOG = open(a.log, "a", encoding="utf-8")
     PKI = Pki(os.path.join(os.path.dirname(os.path.abspath(a.log)), "server_pki"))
     # The game's OpenSSL reads the default CA file /usr/local/ssl/cert.pem, which drloader maps to
@@ -353,7 +405,7 @@ async def main():
     gate.LOGF = log
     gate.LOGIN_KEY = gate.LoginKey(PKI.dir, PKI.openssl)
     await loop.create_datagram_endpoint(gate.GateUdp, sock=gate.udp_socket("127.0.0.1", a.port))
-    async with srv:
+    async with srv, event_display(a.events, directory):
         await srv.serve_forever()
 
 
