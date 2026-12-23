@@ -83,7 +83,9 @@ def _validate_game(game):
 
 def _native_rate(team, level, rows):
     """Use the current handler's pricing only after it actually changed the balance."""
-    rate = rows.get(level, {}).get("exp") if level + 1 in rows else None
+    check(isinstance(rows, dict), "Invalid team level table")
+    row = rows.get(level)
+    rate = row.get("exp") if level + 1 in rows and isinstance(row, dict) else None
     check(level + 1 not in rows or _positive(rate), "Invalid active team cost")
     costs = team.get("xp_costs")
     if costs and level <= len(costs) + 1:
@@ -96,7 +98,8 @@ def _native_rate(team, level, rows):
     # Migrate an incompatible schedule only if a native award used it.
     # Never extrapolate missing rows or silently reset accumulated XP.
     team.pop("xp_costs", None)
-    if 1 < len(rows) and level <= len(rows) and all(i in rows for i in range(1, len(rows) + 1)):
+    if (1 < len(rows) and level <= len(rows)
+            and all(isinstance(rows.get(i), dict) for i in range(1, len(rows) + 1))):
         costs = [rows[i].get("exp") for i in range(1, len(rows))]
         if all(map(_positive, costs)):
             team["xp_costs"] = costs

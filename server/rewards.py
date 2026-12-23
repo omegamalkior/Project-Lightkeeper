@@ -70,7 +70,8 @@ def team_levels():
 
 
 def reward_level(level):
-    return team_levels().get(level, {}).get("rewardLevel", 1)
+    row = team_levels().get(level)
+    return row.get("rewardLevel", 1) if isinstance(row, dict) else 1
 
 
 @functools.lru_cache(None)
@@ -227,19 +228,25 @@ def new_weapon(item, gear):
     return dict(gate.weapon_record("", weapon, int(time.time())), level=gear, perkList=perks, isNew=1)
 
 
-def item_of(saved, record):
+def item_of(saved, record, *, lookup=None):
     """The number in ItemData of a weapon, an artifact or a mod."""
     if saved == "weapons":
         return combat.table("WeaponData").get(record["weaponID"], {}).get("itemID")
+    if lookup is not None:
+        return lookup.get(record["id"], {}).get("itemID")
     index = _artifacts_by_id() if saved == "artifacts" else _mods_by_id()
     return index.get(record["id"], {}).get("itemID")
 
 
-def worth(artifact):
+def worth(artifact, *, modules=None, levels=None):
     """What the level and the attributes of an artifact are worth in dust (EquipUtils.GetArtifactBreakDownExp), and its
     quality."""
-    quality = _artifacts_by_id().get(artifact["id"], {}).get("quality", 0)
-    level = gate.game_table("ArtifactLevelExpLaunchData").get(str(quality), {}).get(str(artifact["level"]), {})
+    if modules is not None:
+        quality = modules.get(artifact["id"], {}).get("quality", 0)
+    else:
+        quality = _artifacts_by_id().get(artifact["id"], {}).get("quality", 0)
+    level_table = gate.game_table("ArtifactLevelExpLaunchData") if levels is None else levels
+    level = level_table.get(str(quality), {}).get(str(artifact["level"]), {})
     attrs = [int(points * entry("ArtifactAttrLaunchData", a).get("power", 1)) for a, points in artifact["randAttr"].items()]
     return math.ceil((level.get("power", 0) + sum(attrs)) / 10) * 10, quality
 
@@ -389,8 +396,9 @@ class Rewards:
                 elif bag in RECORDS:
                     shown[RECORDS[bag][3]] += filter(None, [self.add_record(bag, item, gear) for _ in range(number)])
                 elif cls == TEAM_XP:
-                    self.team_xp(number)
-                    shown[BAG_OTHER][item] += number
+                    if type(number) is int and number > 0:
+                        self.team_xp(number)
+                        shown[BAG_OTHER][item] += number
                 elif cls in WALLET or bag in BAGS:
                     shown[BAG_OTHER][item] += self.add(cls, bag, item, number, most)
                 else:
@@ -476,13 +484,15 @@ class Rewards:
 
     def break_down(self, uids):
         """The player dismantles weapons and mods for what ItemData says (rewardID), and artifacts for dust."""
+        if not uids:
+            return
         session, avatar = self.session, self.session.avatar
         worn = {uid for equips in session.characters.equips.values() for uid in equips.values()}
         unique = list(dict.fromkeys(uids))
         targets = [(bag, saved, name, grids, uid)
                    for bag, (saved, name, grids, _) in RECORDS.items()
                    for uid in unique
-                   if uid in self.bags[grids] and uid not in worn
+                   if uid in self.bags.get(grids, ()) and uid not in worn
                    and (uid in session.weapons if bag == WEAPON else uid in avatar.get(saved, {}))]
         if not targets:
             return
@@ -494,6 +504,18 @@ class Rewards:
         undo = [(mapping, mapping.copy()) for mapping in maps]
         removed_weapons = []
         try:
+            artifact_modules = artifact_levels = mod_table = None
+            if any(bag == ARTIFACT for bag, *_ in targets):
+                artifact_modules = {}
+                for row in gate.game_table("ArtifactModuleLaunchData").values():
+                    if "id" in row:
+                        artifact_modules.setdefault(row["id"], row)
+                artifact_levels = gate.game_table("ArtifactLevelExpLaunchData")
+            if any(bag == MOD for bag, *_ in targets):
+                mod_table = {}
+                for row in gate.game_table("WeaponModuleData").values():
+                    if "id" in row:
+                        mod_table.setdefault(row["id"], row)
             dismantle_rewards, exp = [], 0
             for bag, saved, name, grids, uid in targets:
                 owned = avatar.setdefault(saved, {})
@@ -505,10 +527,12 @@ class Rewards:
                     if record is None:  # one that a character began with
                         record = weapon
                         avatar["gone"] = [*avatar.get("gone", []), uid]
-                more, quality = worth(record) if bag == ARTIFACT else (0, GOLDEN)
+                more, quality = (worth(record, modules=artifact_modules, levels=artifact_levels)
+                                 if bag == ARTIFACT else (0, GOLDEN))
                 exp += more
                 if quality == GOLDEN:
-                    dismantle_rewards.append(entry("ItemData", item_of(saved, record)).get("rewardID"))
+                    lookup = artifact_modules if bag == ARTIFACT else (mod_table if bag == MOD else None)
+                    dismantle_rewards.append(entry("ItemData", item_of(saved, record, lookup=lookup)).get("rewardID"))
                 draft.put(bag, grids, uid, None)
                 updates.set_attr(session.avatar_id, ["Backpack_" + name, uid], None)
             removed = {uid for *_, uid in targets}
@@ -625,10 +649,10 @@ class Rewards:
         try:
             if updates.weapons:
                 self.session.weapons.update(updates.weapons)
-            if end_step is not None:
-                end_step()
             for bag, things in moved.items():
                 self.moved[bag].extend(things)
+            if end_step is not None:
+                end_step()
         finally:
             if uid is not _MISSING:
                 self.remove(uid)
@@ -665,11 +689,19 @@ class Rewards:
         self.session.avatar["latestItems"] = old[1 - LATEST:] + [thing]
 
     def team_xp(self, number):
+        if type(number) is not int or number <= 0:
+            return
         avatar = self.session.avatar
-        level, xp = avatar.get("teamLevel", 1), avatar.get("teamExp", 0) + number
-        while level + 1 in team_levels() and xp >= team_levels()[level]["exp"]:
-            level, xp = level + 1, xp - team_levels()[level]["exp"]
-        more = level > avatar.get("teamLevel", 1)
+        levels = team_levels()
+        start = avatar.get("teamLevel", 1)
+        level, xp = start, avatar.get("teamExp", 0) + number
+        while level + 1 in levels:
+            row = levels.get(level)
+            cost = row.get("exp") if isinstance(row, dict) else None
+            if type(cost) is not int or cost <= 0 or xp < cost:
+                break
+            level, xp = level + 1, xp - cost
+        more = level > start
         avatar.update(teamLevel=level, teamExp=xp)
         avatar.setdefault("pub_info", {})["teamLevel"] = level  # for the character list
         self.session.set_props(self.session.avatar_id, {"TeamLevel_level": level, "TeamLevel_exp": xp,

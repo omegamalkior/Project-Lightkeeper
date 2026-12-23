@@ -311,6 +311,44 @@ class InventoryEquipmentTest(unittest.TestCase):
         self.assertEqual(self.path.read_bytes(), after_bytes)
         self.assertEqual(self.notices, [])
 
+    def test_break_down_batch_reads_tables_once_and_handles_empty_or_partial_bags(self):
+        # Empty list and partial bags are safe no-ops.
+        before = self.path.read_bytes()
+        self.rewards.break_down([])
+        saved_bags = self.rewards.bags
+        self.rewards.bags = {"bagWeapon": {}}
+        self.rewards.break_down(["art1", "mod1"])
+        self.rewards.bags = saved_bags
+        self.assertEqual(self.path.read_bytes(), before)
+
+        # Add several artifacts and mods and count live game_table reads across a batch dismantle.
+        avatar = self.session.avatar
+        for i in range(2, 6):
+            avatar["artifacts"][f"art{i}"] = {"id": 101, "level": 1, "randAttr": {"7": 10}, "isNew": False}
+            self.rewards.bags["bagArtifact"][f"art{i}"] = 1
+            avatar["mods"][f"mod{i}"] = {"id": 201, "attr": {"1": 1}}
+            self.rewards.bags["bagModule"][f"mod{i}"] = 1
+        self.db.save()
+
+        counts = {}
+        orig_table = self.gate.game_table
+
+        def counted_table(name):
+            counts[name] = counts.get(name, 0) + 1
+            return orig_table(name)
+
+        self.gate.game_table = counted_table
+        try:
+            self.rewards.break_down([*(f"art{i}" for i in range(1, 6)), *(f"mod{i}" for i in range(1, 6))])
+        finally:
+            self.gate.game_table = orig_table
+        self.assertEqual(counts.get("ArtifactModuleLaunchData"), 1)
+        self.assertEqual(counts.get("ArtifactLevelExpLaunchData"), 1)
+        self.assertEqual(counts.get("WeaponModuleData"), 1)
+        self.assertEqual(self.session.avatar["items"], {"13": 20, "21": 15})
+        self.assertEqual(self.session.avatar["artifacts"], {})
+        self.assertEqual(self.session.avatar["mods"], {})
+
 
 if __name__ == "__main__":
     unittest.main()

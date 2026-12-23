@@ -138,3 +138,49 @@ class InventoryRecoveryTest(unittest.TestCase):
                 reopened = self.cmd.open_inventory(path)
                 self.assertEqual(reopened.avatars()["22"]["showedSeasonID"], 55)
                 self.assertEqual(previous.read_bytes(), active)
+
+    def test_two_file_isolation_malformed_types_and_sidecar_coexistence(self):
+        first = self.seed("first.json")
+        second = self.seed("second.json")
+        original_path = list(sys.path)
+        self.cmd.open_inventory(first).equip_primary("11", 42, "b")
+        before_first = first.read_bytes()
+        self.cmd.open_inventory(second).equip_primary("11", 42, "a")
+        self.assertEqual(first.read_bytes(), before_first)
+        self.assertEqual(self.cmd.open_inventory(first).primary_weapon("11", 42), ("b", 101))
+        self.assertEqual(self.cmd.open_inventory(second).primary_weapon("11", 42), ("a", 101))
+        self.assertEqual(sys.path, original_path)
+
+        # Reject bool, float, negative, overflow, and blank copy IDs without altering either generation.
+        invalid_path = self.root / "invalid_types.json"
+        invalid_prev = self.root / "invalid_types.json.previous"
+        invalid_prev.write_bytes(before_first)
+        base = json.loads(before_first)
+        for key, stored, req in (("bad", True, "1"), ("bad", 101.0, "101"), ("bad", -1, "-1"),
+                                 ("bad", 2**31, str(2**31)), (" ", 101, "101")):
+            base["equipment_v1"]["11"]["weapons"] = {"b": 101, key: stored}
+            for flags in ((), ("--equip-owned",)):
+                with self.subTest(key=key, stored=stored, flags=flags):
+                    invalid_path.write_text(json.dumps(base), encoding="utf-8")
+                    snap = (invalid_path.read_bytes(), invalid_prev.read_bytes())
+                    with contextlib.redirect_stderr(io.StringIO()):
+                        with self.assertRaises(SystemExit) as exited:
+                            self.run_command(invalid_path, "11", "42", key, req, *flags)
+                        self.assertEqual(exited.exception.code, 2)
+                    self.assertEqual((invalid_path.read_bytes(), invalid_prev.read_bytes()), snap)
+
+        # File-mode sidecar isolation (#37 c538965): lightkeeper-progress.json vs lightkeeper-progress.
+        from progress import store
+        from progress.game import GameProfile
+        f_json = self.seed(store.FILENAME)
+        f_noext = self.seed(Path(store.FILENAME).stem)
+        gen_json, gen_noext = f_json.read_bytes(), f_noext.read_bytes()
+        self.run_command(f_json, "11", "42", "b", "101", "--equip-owned")
+        self.run_command(f_noext, "11", "42", "c", "105")
+        out_json, out_noext = self.root / "rec_json.json", self.root / "rec_noext.json"
+        GameProfile.recover_to(f_json, out_json)
+        GameProfile.recover_to(f_noext, out_noext)
+        self.assertEqual(out_json.read_bytes(), gen_json)
+        self.assertEqual(out_noext.read_bytes(), gen_noext)
+        self.assertEqual(self.cmd.open_inventory(f_json).primary_weapon("11", 42), ("b", 101))
+        self.assertEqual(self.cmd.open_inventory(f_noext).primary_weapon("11", 42), ("c", 105))
