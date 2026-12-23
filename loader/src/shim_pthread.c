@@ -131,12 +131,12 @@ static DWORD worker_tid(pthread_s *t) {
 }
 static SYSV int sh_pthread_gettid_np(pthread_s *t) { return (int)worker_tid(t); }
 static SYSV int sh_pthread_setname_np(pthread_s *t, const char *name) {
+    // A detached worker can finish during conversion or the Windows calls.
+    DWORD tid = worker_tid(t);
     wchar_t w[64];
     utf8_to_w(name, w, 64);
-    DWORD tid = worker_tid(t);
     HANDLE h = OpenThread(THREAD_SET_LIMITED_INFORMATION, FALSE, tid);
     if (h) { SetThreadDescription(h, w); CloseHandle(h); }
-    snprintf(t->name, sizeof t->name, "%s", name);
     LOGD("thread %lu named \"%s\"", tid, name);
     return 0;
 }

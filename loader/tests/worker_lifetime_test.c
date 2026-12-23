@@ -2,11 +2,16 @@
 #include <windows.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
+#include <wchar.h>
 
 #define CHECK(x) do { if (!(x)) { fprintf(stderr, "line %d: %s\n", __LINE__, #x); ExitProcess(1); } } while (0)
 static volatile LONG records, handles, destructors;
 static int fail_alloc, fail_start, fail_wait, finish_before_publish;
 static HANDLE observer, gate;
+static void *held_record;
+static DWORD name_tid;
+static int exit_in_utf8, descriptions, name_closes;
 
 static void *record_alloc(size_t count, size_t size) {
     if (fail_alloc) return NULL;
@@ -16,7 +21,8 @@ static void *record_alloc(size_t count, size_t size) {
 }
 static void record_free(void *p) {
     if (p) CHECK(InterlockedDecrement(&records) >= 0);
-    free(p);
+    // In naming tests keep the storage allocated after logical retirement.
+    if (p != held_record) free(p);
 }
 
 static HANDLE start_worker(LPSECURITY_ATTRIBUTES sa, SIZE_T size, LPTHREAD_START_ROUTINE fn,
@@ -37,6 +43,7 @@ static HANDLE start_worker(LPSECURITY_ATTRIBUTES sa, SIZE_T size, LPTHREAD_START
     return h;
 }
 static BOOL close_worker(HANDLE h) {
+    if (h == &descriptions) { ++name_closes; return TRUE; }
     CHECK(CloseHandle(h));
     CHECK(InterlockedDecrement(&handles) >= 0);
     return TRUE;
@@ -45,6 +52,16 @@ static DWORD wait_worker(HANDLE h, DWORD ms) {
     return fail_wait ? WAIT_FAILED : WaitForSingleObject(h, ms);
 }
 
+// Naming uses a synthetic handle. No operating system thread is renamed.
+static HANDLE open_name(DWORD access, BOOL inherit, DWORD tid) {
+    CHECK(access == THREAD_SET_LIMITED_INFORMATION && !inherit);
+    name_tid = tid;
+    return &descriptions;
+}
+static HRESULT describe(HANDLE h, PCWSTR text);
+
+#define OpenThread open_name
+#define SetThreadDescription describe
 #define CreateThread start_worker
 #define CloseHandle close_worker
 #define WaitForSingleObject wait_worker
@@ -56,10 +73,28 @@ static DWORD wait_worker(HANDLE h, DWORD ms) {
 #undef WaitForSingleObject
 #undef CloseHandle
 #undef CreateThread
+#undef SetThreadDescription
+#undef OpenThread
 
 int g_log_level;
 void log_msg(int level, const char *tag, const char *fmt, ...) {}
-int utf8_to_w(const char *s, wchar_t *out, int n) { ExitProcess(2); }
+static void finish_named_worker(void) {
+    CHECK(SetEvent(gate));
+    CHECK(WaitForSingleObject(observer, 10000) == WAIT_OBJECT_0);
+    CHECK(held_record && !handles && !records);
+    // Zero the retired storage to expose a delayed ID read or cache write.
+    memset(held_record, 0, sizeof(pthread_s));
+}
+int utf8_to_w(const char *s, wchar_t *out, int n) {
+    if (exit_in_utf8) finish_named_worker();
+    return MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, s, -1, out, n);
+}
+static HRESULT describe(HANDLE h, PCWSTR text) {
+    CHECK(h == &descriptions && !wcscmp(text, L"worker"));
+    ++descriptions;
+    if (!exit_in_utf8) finish_named_worker();
+    return S_OK;
+}
 int64_t shim_clock_ns(int clk) { ExitProcess(2); }
 
 enum mode { JOIN, BORN_DETACHED, DETACH_RUNNING, DETACH_FINISHED, SELF_DETACH, RACE };
@@ -116,6 +151,33 @@ static void run(enum mode mode, int explicit_exit, int early) {
     CHECK(handles == 0 && records == 0);
 }
 
+static int naming(bool during_conversion) {
+    LONG before = destructors;
+    CHECK(ResetEvent(gate));
+    finish_before_publish = 0;
+    exit_in_utf8 = during_conversion;
+    descriptions = name_closes = 0;
+    name_tid = 0;
+    pthread_s *t;
+    void *arg = (void *)(uintptr_t)(2 * DETACH_RUNNING);
+    CHECK(sh_pthread_create(&t, NULL, worker, arg) == 0);
+    CHECK(sh_pthread_detach(t) == 0);
+    // The gate keeps this detached worker live until the selected callback.
+    DWORD expected = t->tid;
+    CHECK(expected != 0);
+    held_record = t;
+    CHECK(sh_pthread_setname_np(t, "worker") == 0);
+    CHECK(descriptions == 1 && name_closes == 1 && destructors == before + 1);
+    CHECK(CloseHandle(observer));
+    const unsigned char zero[sizeof(pthread_s)] = {0};
+    int unchanged = memcmp(held_record, zero, sizeof zero) == 0;
+    free(held_record);
+    held_record = NULL;
+    printf("exit during %s: original ID=%d retired record unchanged=%d\n",
+           during_conversion ? "conversion" : "description", name_tid == expected, unchanged);
+    return name_tid == expected && unchanged;
+}
+
 static void concurrent_workers(void) {
     HANDLE batch[16];
     l_attr attr;
@@ -147,6 +209,10 @@ int main(void) {
     pthread_s *foreign = sh_pthread_self();
     CHECK(foreign == sh_pthread_self() && foreign->tid == GetCurrentThreadId());
     CHECK(sh_pthread_detach(foreign) == L_EINVAL);
+    int conversion = naming(true);
+    int description = naming(false);
+    fflush(stdout);
+    CHECK(conversion && description);
     for (int mode = JOIN; mode <= RACE; ++mode) {
         for (int i = 0; i < 1000; ++i) {
             int early = (mode == JOIN || mode == BORN_DETACHED || mode == SELF_DETACH) && (i & 2);
@@ -163,7 +229,7 @@ int main(void) {
     CHECK(!handles && !records);
     CHECK(GetProcessHandleCount(GetCurrentProcess(), &after) && after == before);
     CHECK(sh_pthread_key_delete(key) == 0 && CloseHandle(gate));
-    printf("6000 worker cases and 16 concurrent workers passed, %ld destructors including warmup, handles %lu -> %lu\n",
+    printf("6000 worker cases, 2 naming cases and 16 concurrent workers passed, %ld destructors including warmup, handles %lu -> %lu\n",
            destructors, before, after);
     return 0;
 }
