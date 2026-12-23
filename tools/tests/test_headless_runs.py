@@ -12,7 +12,7 @@ check = checker["check"]
 
 def sample(name, start):
     return dict(
-        source="local-client", build="sample", hidden=True, silent=True,
+        source="local-client", platform="windows", build="sample", hidden=True, silent=True,
         offline=True, disposable=True, clean_exit=True,
         frame=start, updated=start + 1, selection=start + 2, haven=start + 3,
         movement=start + 6, mission=start + 10, closed=start + 11,
@@ -39,6 +39,7 @@ class TestHeadlessReports(unittest.TestCase):
     def test_absent_or_false_evidence(self):
         for key, value in (
             ("build", "other"), ("source", "fixture"), ("source", "upstream"),
+            ("platform", "android"), ("platform", None),
             ("hidden", 1), ("silent", False), ("disposable", False), ("offline", False),
             ("frame", True), ("updated", None), ("selection", 20), ("movement", None),
             ("mission", None), ("clean_exit", False), ("observed", []), ("observed", ["b", "a"]),
@@ -58,6 +59,35 @@ class TestHeadlessReports(unittest.TestCase):
     def test_duplicate_evidence_never_overwrites_a_failure(self):
         with self.assertRaisesRegex(ValueError, "duplicate"):
             json.loads('{"silent": false, "silent": true}', object_pairs_hook=checker["unique_fields"])
+
+    def test_fresh_and_returning_haven_are_separate_checks(self):
+        data = self.report["baseline"]
+        data["last_haven"] = data.pop("mission")
+        data["creation"] = data.pop("selection")
+        self.assertEqual(check(dict(route="fresh", baseline=data), "sample"), 1)
+        del data["creation"]
+        self.assertEqual(check(dict(route="returning", baseline=data), "sample"), 1)
+        with self.assertRaisesRegex(ValueError, "creation"):
+            check(dict(route="fresh", baseline=data), "sample")
+        with self.assertRaisesRegex(ValueError, "mission"):
+            check(dict(route="prologue", baseline=data), "sample")
+
+    def test_prologue_objective_precedes_creation_and_haven(self):
+        self.report["route"] = "prologue"
+        for data in (self.report["baseline"], self.a, self.b):
+            data["last_haven"] = data.pop("mission")
+            data["mission"] = data.pop("selection")
+            data["creation"] = data["mission"] + 1
+            data["haven"] += 1
+        self.assertEqual(check(self.report, "sample"), 2)
+        self.b["mission"] = self.b["movement"] + 1
+        with self.assertRaisesRegex(ValueError, "creation"):
+            check(self.report, "sample")
+
+    def test_unrecognized_routes(self):
+        for route in ("Android", "unknown", None, []):
+            with self.subTest(route=route), self.assertRaisesRegex(ValueError, "unknown route"):
+                check(dict(self.report, route=route), "sample")
 
     def test_no_simultaneous_movement(self):
         for when in (10, 23, 31, 50):

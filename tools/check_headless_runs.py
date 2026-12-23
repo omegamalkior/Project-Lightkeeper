@@ -5,7 +5,13 @@ import json
 import sys
 
 
-STEPS = ("frame", "updated", "selection", "haven", "movement", "mission", "closed")
+# Entering Haven can precede a campaign mission or follow the optional prologue.
+ROUTES = {
+    "campaign": ("selection", "haven", "movement", "mission"),
+    "fresh": ("creation", "haven", "movement", "last_haven"),
+    "returning": ("haven", "movement", "last_haven"),
+    "prologue": ("mission", "creation", "haven", "movement", "last_haven"),
+}
 RESOURCES = ("profile", "overlay", "state", "log", "endpoint", "marker")
 
 
@@ -24,6 +30,10 @@ def check(report, expected):
     """Return the concurrent client count, or raise ValueError at the first gap."""
     if not label(expected) or not isinstance(report, dict):
         raise ValueError("expected a build label and report object")
+    route = report.get("route", "campaign")
+    if not label(route) or route not in ROUTES:
+        raise ValueError("unknown route")
+    path = ROUTES[route]
     group = report.get("parallel", [])
     if not isinstance(group, list) or len(group) == 1:
         raise ValueError("parallel needs at least two clients or an empty list")
@@ -33,13 +43,15 @@ def check(report, expected):
         name = f"client {i}" if i else "baseline"
         if not isinstance(run, dict) or run.get("source") != "local-client":
             raise ValueError(f"{name}: missing local client evidence")
+        if run.get("platform") != "windows":
+            raise ValueError(f"{name}: expected a Windows client")
         if run.get("build") != expected:
             raise ValueError(f"{name}: unexpected build")
         for key in ("offline", "hidden", "silent", "disposable"):
             if run.get(key) is not True:
                 raise ValueError(f"{name}: unconfirmed {key}")
         last = -1
-        for step in STEPS:
+        for step in ("frame", "updated", *path, "closed"):
             stamp = run.get(step)
             if type(stamp) is not int or stamp <= last:
                 raise ValueError(f"{name}: missing or unordered {step}")
@@ -66,7 +78,7 @@ def check(report, expected):
         if report.get("headroom") is not True:
             raise ValueError("unconfirmed capacity for the additional clients")
         start = max(run["haven"] for run in group)
-        end = min(run["mission"] for run in group)
+        end = min(run[path[-1]] for run in group)
         if not all(start < run["movement"] < end for run in group):
             raise ValueError("movement outside the shared time in Haven")
     return len(group) or 1
@@ -77,11 +89,13 @@ def main():
     parser.add_argument("expected", help="independently verified build label")
     args = parser.parse_args()
     try:
-        count = check(json.load(sys.stdin, object_pairs_hook=unique_fields), args.expected)
+        report = json.load(sys.stdin, object_pairs_hook=unique_fields)
+        count = check(report, args.expected)
     except ValueError as error:
         print(f"Incomplete report: {error}", file=sys.stderr)
         return 1
-    print(f"Consistent report for {count} client(s). Review the original evidence separately.")
+    print(f"Consistent report for {count} client(s) on the {report.get('route', 'campaign')} route."
+          " Review the original evidence separately.")
     return 0
 
 
