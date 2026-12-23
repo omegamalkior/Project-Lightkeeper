@@ -207,16 +207,16 @@ class GateStorageTest(unittest.TestCase):
                                 quests={"42": {"node": "sample", "count": 2, "done": [1]}}))
         receiver = SimpleNamespace(avatar=gate.DB.avatars()[FIRST], avatar_id=1, set_attr=Mock(),
                                    set_props=Mock(), log=Mock())
-        gate.GateSession.cs_Task__SetTopTask(receiver, None, 42)
-        saved = self.path.read_bytes()
-        quests = gate.quests.Quests(receiver)
-        with patch.object(os, "replace", side_effect=OSError("interrupted")), self.assertRaises(OSError):
-            quests.complete(42)
-        receiver.set_attr.assert_not_called()
-        self.assertEqual(self.path.read_bytes(), saved)
-        self.assertEqual(quests.active()["42"]["count"], 2)
-        self.assertEqual(receiver.avatar["topTask"], 42)
-        with patch.object(gate.quests, "script", return_value={"TaskData": {}}):
+        quests = receiver.quests = gate.quests.Quests(receiver)
+        with patch.object(gate.quests, "script", return_value={"TaskData": {}, "NodeData": {"sample": {}}}):
+            gate.GateSession.cs_Task__SetTopTask(receiver, None, 42)
+            saved = self.path.read_bytes()
+            with patch.object(os, "replace", side_effect=OSError("interrupted")), self.assertRaises(OSError):
+                quests.complete(42)
+            receiver.set_attr.assert_not_called()
+            self.assertEqual(self.path.read_bytes(), saved)
+            self.assertEqual(quests.active()["42"]["count"], 2)
+            self.assertEqual(receiver.avatar["topTask"], 42)
             quests.complete(42)
         db = self.reopen()
         self.assertEqual(db.avatars()[FIRST]["questsDone"], {"42": 1})

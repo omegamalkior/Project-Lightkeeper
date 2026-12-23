@@ -227,6 +227,27 @@ class Quests:
         else:
             self.start(quest)
 
+    def complete(self, quest):
+        """Commit quest completion atomically and announce it to the client."""
+        avatar, key = self.session.avatar, str(quest)
+        fields = ("quests", "questsDone", "topTask")
+        before = {name: avatar[name] for name in fields if name in avatar}
+        active = dict(avatar.get("quests", {}))
+        active.pop(key, None)
+        avatar["quests"] = active
+        avatar["questsDone"] = {**avatar.get("questsDone", {}), key: 1}
+        self.clear_inactive_selection()
+        try:
+            gate.DB.save()
+        except Exception:
+            for name in fields:
+                if name in before:
+                    avatar[name] = before[name]
+                else:
+                    avatar.pop(name, None)
+            raise
+        self._announce_completion(quest)
+
     def _announce_completion(self, quest):
         session = self.session
         session.set_attr(session.avatar_id, ["Task_finishedTaskRecord", quest], 1)

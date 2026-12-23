@@ -45,7 +45,11 @@ class DifficultyLookupTests(unittest.TestCase):
                     "weaponIDList": ["w1"], "Skill": {"shootSkillID": ["s1"]},
                 },
                 "m_beta": {
-                    "numericTier": 2, "DifficultyTemplate": "beta",
+                    "numericTier": 1, "DifficultyTemplate": "beta",
+                    "weaponIDList": ["w1"], "Skill": {"shootSkillID": ["s1"]},
+                },
+                "m_alpha_r2": {
+                    "numericTier": 2, "DifficultyTemplate": "alpha",
                     "weaponIDList": ["w1"], "Skill": {"shootSkillID": ["s1"]},
                 },
             },
@@ -69,6 +73,7 @@ class DifficultyLookupTests(unittest.TestCase):
         self.assertEqual(gun_beta.damage, 50.0)
         # Normal rank lookup stays intact and template-isolated.
         self.assertEqual(combat.health("m_alpha", "normal", 1), 100.0)
+        self.assertEqual(combat.health("m_alpha_r2", "normal", 1), 200.0)
         self.assertEqual(combat.health("m_beta", "normal", 1), 400.0)
 
     def test_interrupted_health_lookup_preserves_groups_and_wave_queue(self):

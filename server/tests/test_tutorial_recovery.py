@@ -198,18 +198,19 @@ class TutorialRecovery(unittest.TestCase):
                     save.assert_not_called()
 
     def test_quest_save_after_interrupted_finish_keeps_the_checkpoint(self):
-        quests = self.gate.quests.Quests(self.session)
+        quests = self.session.quests = self.gate.quests.Quests(self.session)
         active = quests.active()
-        active["41"] = {"node": 3}
+        active["41"] = {"node": 3, "done": []}
         self.avatar["questsDone"] = {"40": 1}
         self.session.next_step(1)
         with patch.object(os, "replace", side_effect=OSError("interrupted")):
             with self.assertRaises(OSError):
                 self.session.next_step()
-        self.session.cs_Task__SetTopTask(1, 41)
+        with patch.object(self.gate.quests, "script", return_value={"NodeData": {3: {}}}):
+            self.session.cs_Task__SetTopTask(1, 41)
         saved = json.loads(self.path.read_bytes())["avatars"]["42"]
         self.assertEqual((saved["login_step"], saved.get("prologue_step")), (10, 1))
-        self.assertEqual((saved["topTask"], saved["quests"]), (41, {"41": {"node": 3}}))
+        self.assertEqual((saved["topTask"], saved["quests"]), (41, {"41": {"node": 3, "done": []}}))
         # A transactional store may refresh nested objects. Check the live record
         # and prove that a new edit survives the retry, even after a refresh.
         self.assertEqual(quests.active(), active)
@@ -217,7 +218,7 @@ class TutorialRecovery(unittest.TestCase):
         quests.active()["41"]["node"] = 4
         self.session.next_step()
         self.assertEqual(quests.props()["Task_finishedTaskRecord"], {40: 1})
-        self.assertEqual(json.loads(self.path.read_bytes())["avatars"]["42"]["quests"], {"41": {"node": 4}})
+        self.assertEqual(json.loads(self.path.read_bytes())["avatars"]["42"]["quests"], {"41": {"node": 4, "done": []}})
 
     def test_completed_or_replaced_role_ignores_late_callbacks(self):
         for step in (20, 29, 30, 10):
