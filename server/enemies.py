@@ -118,7 +118,17 @@ class Enemies:
 
     def leave(self):
         """The player travels. The client drops the enemies by itself."""
+        session = self.session
+        # A level can create monsters outside a group. Retire their state too,
+        # without sending removals to the new place or dropping other entities.
+        for eid in session.monsters:
+            session.guids.pop(eid, None)
+            session.places.pop(eid, None)
+        session.monsters.clear()
         self.groups = []
+        # Late hits can arrive before Combat.arrive. Keep numbering new shots.
+        session.combat.bullets.clear()
+        session.combat.enemies.clear()
 
     def arrive(self):
         self.since, self.safe = time.monotonic(), self.session.position
