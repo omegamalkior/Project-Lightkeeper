@@ -41,6 +41,15 @@ def place_of(node):
     return space * 100 + 1 if 0 < space < 10000 else space
 
 
+def _quest_id(quest):
+    """Parse a quest ID as int; reject booleans and non-numeric keys."""
+    if type(quest) is int:
+        return quest
+    if type(quest) is str and quest.isascii() and quest.isdecimal():
+        return int(quest)
+    return None
+
+
 class Quests:
     """The quests of a session's player. Saved: {quest: {"node": step, "done": [idx of the finished ones], "count": how
     often the event of a TaskTargetListen has happened}} in avatar["quests"], the finished ones in avatar["questsDone"]."""
@@ -54,6 +63,9 @@ class Quests:
     def active(self):
         return self.session.avatar.setdefault("quests", {})
 
+    def _active_ids(self):
+        return [qid for key in list(self.active()) if (qid := _quest_id(key)) is not None]
+
     def clear_inactive_selection(self):
         avatar = self.session.avatar
         selected = avatar.get("topTask")
@@ -62,11 +74,14 @@ class Quests:
 
     def can_guide(self, quest):
         # Keep saved progress when a definition is temporarily unavailable.
-        saved = self.session.avatar.get("quests", {}).get(str(quest))
+        qid = _quest_id(quest)
+        if qid is None:
+            return False
+        saved = self.session.avatar.get("quests", {}).get(str(qid))
         if (not isinstance(saved, dict) or type(saved.get("node")) not in (str, int)
                 or not isinstance(saved.get("done"), list)):
             return False
-        flow = script(int(quest))
+        flow = script(qid)
         return bool(flow and saved["node"] in flow.get("NodeData", {}))
 
     def call(self, method, *args):
@@ -93,6 +108,9 @@ class Quests:
     def prepare(self):
         """Before the characters of a place are created: a new player gets the first quest. Its people must be known by then
         (doubles)."""
+        for dialog in list(self.talks):
+            self.session.set_attr(self.session.avatar_id, ["Dialog_dialogData", dialog], None)
+            self.talks.pop(dialog, None)
         self.people = {}
         self.fresh = set()  # quests to be announced
         if not self.session.dungeon:
@@ -104,7 +122,7 @@ class Quests:
         """The player is in another place, or has logged in."""
         if self.session.dungeon:
             return
-        for quest in map(int, list(self.active())):
+        for quest in self._active_ids():
             if not self.can_guide(quest):
                 if not script(quest):
                     self.missing(quest)
@@ -154,8 +172,13 @@ class Quests:
         try:
             if start is None:
                 self.leave_node(quest)
+            seen = {active[key]["node"]}
             while self.node(quest)["Type"] in SILENT:
                 self.leave_node(quest)
+                current = active[key]["node"]
+                if current in seen:
+                    raise ValueError(f"quest {quest}: cyclic silent node {current!r}")
+                seen.add(current)
             ended = finishing and self.node(quest)["Type"] == "TaskFinishNode"
             if ended:
                 # A terminal node cannot accept another arrival after a restart.
@@ -252,15 +275,20 @@ class Quests:
 
     def _announce_completion(self, quest):
         session = self.session
+        self.told.discard(quest)
         session.set_attr(session.avatar_id, ["Task_finishedTaskRecord", quest], 1)
         session.set_attr(session.avatar_id, ["Task_taskData", quest], None)
         session.log(f"quest {quest}: finished")
-        for following in script(quest)["TaskData"].get("postTask", []):
-            self.accept(int(following))
+        flow = script(quest) or {}
+        for following in flow.get("TaskData", {}).get("postTask", []):
+            nxt = _quest_id(following)
+            if nxt is not None and str(nxt) not in self.active() and str(nxt) not in session.avatar.get("questsDone", {}):
+                self.accept(nxt)
 
     def props(self):
         """What the client has to know from the login on."""
-        return {"Dialog_dialogData": {}, "Task_finishedTaskRecord": {int(q): 1 for q in self.session.avatar.get("questsDone", {})}}
+        done = {qid: 1 for q in self.session.avatar.get("questsDone", {}) if (qid := _quest_id(q)) is not None}
+        return {"Dialog_dialogData": {}, "Task_finishedTaskRecord": done}
 
     # ---- people ----
     def cast(self, quest):
@@ -271,41 +299,58 @@ class Quests:
     def doubles(self):
         """Characters that are somewhere else because of a quest (NpcPrefab keys): not in their usual place as well."""
         people = characters()
-        return {people[key]["prefabID"] for quest in self.active() if script(int(quest)) for key in self.cast(int(quest)) if key in people}
+        return {people[key]["prefabID"] for quest in self._active_ids() if script(quest)
+                for key in self.cast(quest) if key in people}
 
     def show_people(self, quest):
-        people = characters()
-        for key in self.cast(quest) & set(people) - set(self.people.values()):
-            if eid := self.session.create_character(people[key], quest=True):
-                self.people[eid] = key
+        people, shown = characters(), set(self.people.values())
+        for key in self.cast(quest):
+            if key in people and key not in shown:
+                if eid := self.session.create_character(people[key], quest=True):
+                    self.people[eid] = key
+                    shown.add(key)
 
     def show_things(self, quest, node):
         """What one can use in this step (TaskAutoAddInteractComponent), such as the way into a mission."""
-        for added in node["Param"].get("autoAddInteract_cfgs", []):
+        added_cfgs = node["Param"].get("autoAddInteract_cfgs")
+        if not added_cfgs or place_of(node) != self.session.spaceno:
+            return
+        ets, shown = combat.table("Ets2Data/PyNeedEtsData"), set(self.people.values())
+        for added in added_cfgs:
             script_name = added["target"]["name"]
+            by_key = ets.get(script_name, {})
             for key in added["target"]["entity"]:
-                thing = combat.table("Ets2Data/PyNeedEtsData").get(script_name, {}).get(key)
-                if thing is None or place_of(node) != self.session.spaceno or key in self.people.values():
+                thing = by_key.get(key)
+                if thing is None or key in shown:
                     continue
                 cfgs = [gate.interact_cfg(c["interactID"], c["jumpToPanelID"]) for c in added["cfgs"]]
                 self.people[self.session.create_in_space(thing["entityType"], {
                     "belongEtsName": script_name, "entityKey": key, "Interact_cfgs": cfgs}, thing["position"])] = key
+                shown.add(key)
 
     def offer(self):
         """The client asks for the choices of a character only when the player comes near him. If he is there already, they
         have to change with the step."""
+        pos = getattr(self.session, "position", None)
+        if not pos or not self.people:
+            return
+        people = characters()
         for eid, key in self.people.items():
-            if key in characters() and math.dist(self.session.position, characters()[key]["position"]) < NEAR:
+            npc = people.get(key)
+            if npc is not None and math.dist(pos, npc["position"]) < NEAR:
                 self.call("InteractAvatar.OnReciveInteractChoiceList", eid.decode(), self.choices(eid), 0)
 
     def choices(self, eid):
         """What the quests add to the choices of a character (InteractPlayerComponent.OnReciveInteractChoiceList)."""
+        speaker = self.people.get(eid, "")
+        if not speaker:
+            return []
         found = []
-        for quest in map(int, self.active()):
+        for quest in self._active_ids():
             if not self.can_guide(quest):
                 continue
             node = self.node(quest)
-            if node["Type"] == "TaskTalk" and self.people.get(eid, "") in node["Param"]["npc"]["entity"]:
+            if node["Type"] == "TaskTalk" and speaker in node["Param"]["npc"]["entity"]:
                 found.append({"uiType": TASK_DIALOG, "id": node["Param"]["dialogID"], "fromType": FROM_TASK, "interactData": {},
                               "taskNodeID": self.active()[str(quest)]["node"], "taskID": quest})
         return found
@@ -334,10 +379,13 @@ class Quests:
     # ---- the other steps ----
     def event(self, name, **facts):
         """Something has happened that a TaskTargetListen may wait for (TargetListenData)."""
-        for quest in map(int, list(self.active())):
-            if not self.can_guide(quest) or "targetID" not in self.node(quest)["Param"]:
+        for quest in self._active_ids():
+            if not self.can_guide(quest):
                 continue
-            saved, wanted = self.active()[str(quest)], listener(self.node(quest)["Param"]["targetID"])
+            param = self.node(quest)["Param"]
+            if "targetID" not in param:
+                continue
+            saved, wanted = self.active()[str(quest)], listener(param["targetID"])
             if wanted.get("listenEvent") == name and all(facts.get(k) == v for k, v in wanted.get("condition", {}).items()):
                 had, previous = "count" in saved, saved.get("count")
                 saved["count"] = (previous or 0) + 1
@@ -360,8 +408,12 @@ class Quests:
             session.teleport(param["position"], param.get("direction", 0.0))
             self.finish(quest, node_id)
         else:  # the next step begins when he gets there
-            self._save_step(quest)
+            ended, notify = self._save_step(quest, finishing=True, reward=param.get("reward"))
+            if notify is not None:
+                notify(lambda: None)
             session.enter_space(place_of(node), param["position"], param.get("direction", 0.0))
+            if ended:
+                self._announce_completion(quest)
 
     def follow(self, quest):
         """The player wants to be brought to the step (its line on the screen, or its mark on the map)."""
@@ -385,7 +437,7 @@ class Handlers:
                 self.quests.finish(quest, node)
 
     def cs_Task__SetTopTask(self, eid, quest, *rest):
-        if quest and not self.quests.can_guide(quest):
+        if type(quest) is bool or (quest != 0 and not self.quests.can_guide(quest)):
             return
         had, previous = "topTask" in self.avatar, self.avatar.get("topTask")
         self.avatar["topTask"] = quest

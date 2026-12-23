@@ -192,6 +192,92 @@ class QuestTransitionTests(unittest.TestCase):
         self.assertEqual(self.commits[-1]["topTask"], self.task + 1)
         self.actor.set_props.assert_called_with("fixture", {"Task_topTask": self.task + 1})
 
+    def test_cross_map_travel_to_finish_node_completes_atomically(self):
+        self.graph["NodeData"]["one"] = {
+            "Type": "TaskTeleport",
+            "Param": {"idx": 7, "guideTargetSpaceNo": 9, "position": [1, 2, 3]},
+            "Output": {"__out__": ["end"]},
+        }
+        self.actor.enter_space = Mock()
+        self.q.prepare()
+        self.q.travel(self.task, self.graph["NodeData"]["one"])
+        self.actor.enter_space.assert_called_once_with(901, [1, 2, 3], 0.0)
+        self.assertNotIn(self.key, self.commits[-1]["quests"])
+        self.assertEqual(self.commits[-1]["questsDone"][self.key], 1)
+
+    def test_completion_clears_told_preserves_active_post_task_and_missing_script(self):
+        other_key = str(self.task + 1)
+        self.graph["TaskData"]["postTask"] = [self.task + 1]
+        self.start()
+        self.q.active()[other_key] = {"node": "two", "done": [7]}
+        self.hit("one")
+        self.hit("two")
+        # postTask must never reset an already-active quest back to StartNodeID.
+        self.assertEqual(self.q.active()[other_key], {"node": "two", "done": [7]})
+        # Re-accepting a completed quest when no topTask is set must announce topTask again.
+        self.actor.avatar.pop("topTask", None)
+        self.actor.set_props.reset_mock()
+        self.q.accept(self.task)
+        self.actor.set_props.assert_any_call("fixture", {"Task_topTask": self.task})
+        # complete() when a script definition is unavailable must not crash.
+        with patch.dict(self.code, {"script": lambda quest: None}):
+            self.q.complete(self.task)
+        self.assertNotIn(self.key, self.q.active())
+
+    def test_offer_skips_when_position_unset(self):
+        self.tables["Ets2Data/NpcEtsExportData"] = {
+            "1": {"entityKey": "speaker", "prefabID": "p1", "position": [0.0, 0.0, 0.0]}}
+        self.actor.position = None
+        self.q.people = {b"npc": "speaker"}
+        self.q.offer()
+        self.assertEqual(self.calls(), [])
+
+    def test_non_numeric_quest_keys_and_bool_top_task_handled_safely(self):
+        self.open({"quests": {"bad": {"node": "one", "done": []}}, "questsDone": {"other": 1}})
+        self.assertEqual(self.q.props()["Task_finishedTaskRecord"], {})
+        self.assertFalse(self.q.can_guide("bad"))
+        self.assertFalse(self.q.can_guide(True))
+        self.q.arrive()
+        self.assertEqual(self.q.doubles(), set())
+        self.assertEqual(self.q.choices(b"npc"), [])
+        self.q.event("ChangeEquip", itemID=1)
+        for bad_top in (False, True, "bad", None):
+            self.code["Handlers"].cs_Task__SetTopTask(self.actor, "fixture", bad_top)
+        self.assertNotIn("topTask", self.actor.avatar)
+        self.assertEqual(len(self.commits), 0)
+
+    def test_prepare_clears_dangling_dialogues_for_reopen(self):
+        self.graph["NodeData"]["one"] = {
+            "Type": "TaskTalk",
+            "Param": {"idx": 7, "npc": {"entity": ["speaker"]}, "dialogID": "D1"},
+            "Output": {"__out__": ["two"]},
+        }
+        self.q.take(self.task)
+        self.q.people = {b"npc": "speaker"}
+        self.q.talk("D1", b"npc")
+        self.assertIn("D1", self.q.talks)
+        # Map travel runs prepare() and drops old space entities.
+        self.q.prepare()
+        self.assertNotIn("D1", self.q.talks)
+        self.actor.set_attr.assert_any_call("fixture", ["Dialog_dialogData", "D1"], None)
+        self.q.people = {b"npc2": "speaker"}
+        self.q.talk("D1", b"npc2")
+        self.assertIn("D1", self.q.talks)
+
+    def test_cyclic_silent_steps_roll_back_without_hanging(self):
+        self.graph["NodeData"]["one"]["Output"]["__out__"] = ["loop_a"]
+        self.graph["NodeData"]["loop_a"] = {
+            "Type": "TaskDelay", "Param": {"idx": 8}, "Output": {"__out__": ["loop_b"]}}
+        self.graph["NodeData"]["loop_b"] = {
+            "Type": "TaskActivate", "Param": {"idx": 9}, "Output": {"__out__": ["loop_a"]}}
+        self.start()
+        before = deepcopy(self.actor.avatar)
+        commits_before = len(self.commits)
+        with self.assertRaises(ValueError):
+            self.hit("one")
+        self.assertEqual(self.actor.avatar, before)
+        self.assertEqual(len(self.commits), commits_before)
+
 
 if __name__ == "__main__":
     unittest.main()
