@@ -161,7 +161,7 @@ With `run.ps1 --run-seconds 90 --capture-frame 4500` the engine draws the full l
   - **Wwise does not initialize in the launcher**: it starts in the game itself. `--test-audio` exercises the backend the way the game would (SysV calls through the vtables, refilling from the callback): 15 buffers, 440 Hz tone, OK.
 - **New options**: `--tap SEC,X,Y` (simulated tap, repeatable; quote it in PowerShell), `--test-audio`, `--probe-list LIB+0xOFF`.
 - Unimplemented imports: 30 (down from 57). None is called.
-- **Pending for when Wwise starts**: check the game's real sound. The text keyboard (`MessiahEditText`) and gamepads (`paddleboat` registers gamepad/mouse/keyboard callbacks; unused for now) are also still to do.
+- **Pending for when Wwise starts**: check the game's real sound. Gamepads (`paddleboat` registers gamepad/mouse/keyboard callbacks; unused for now) are also still to do. The text fields (`MessiahEditText`) work since `docs/text_input.md`.
 
 ## M5 status (2026-12-21, in progress): the client talks to our server
 
@@ -181,7 +181,7 @@ With `run.ps1 --run-seconds 90 --capture-frame 4500` the engine draws the full l
   2. `GET https://who.nie.easebar.com/` (IP geolocation, **verifies** the certificate). A 404 does not bother it.
   3. "Engine activation": waits for `Channel.NativeOnInitialized(env, channel)`, which the Java SDK sends at start-up on Android. `sdk.c` calls it after the lifecycle, `isInitialized()` returns `true`, and the UDID is local and random (`runtime/sdk_udid.txt`). **Solved: the timeout no longer appears.**
   4. Device checks: `getAvailableSize()` (in **KB**), `getNetworkType()` = 1 (WiFi), `getCountryCode` = US, `getLanguage` = en.
-  5. Login video: `CCLive.StartLiveWithLocalVideo("Video/Login/login_part1_in.mp4")`, pending.
+  5. Login video: `CCLive.StartLiveWithLocalVideo("Video/Login/login_part1_in.mp4")`; played since 2026-12-22 (docs/login_video.md).
   6. **Patches (Orbit, the SDK downloader, `com.netease.download`).** How it works:
      - The launcher calls `Channel.initOrbit()` and then `downloadExtendFunc({"methodId":"download", "rammode":"true", "downloadid":…, "downfile":[{"targeturl":…, "filepath":…}]})`.
      - `sdk.c` fetches each `targeturl` from the emulator (`net_local_http_get` in `shim_net.c`, loopback only) and reports it with `Channel.NativeOnDownloadFinish(env, channel, json, size, byte[])`.
@@ -412,13 +412,13 @@ With `run.ps1 --run-seconds 90 --capture-frame 4500` the engine draws the full l
       happens in (`runtime/crash_alloc.bin`) for this kind of diagnosis.
     - **Player properties needed in the world**: `hp`/`maxhp`/`shield`/`maxshield` (floats;
       `MainBloodNewUI.SetHpProgress` divides by `maxhp`) and `Reliquary_nowReliquaryID`
-      (`DRGATE_RELIQUARY`, default 108; `NewDoubleJumpAdapterComponent` looks it up in
+      (`DRGATE_RELIQUARY`, default 308, Wolf; `NewDoubleJumpAdapterComponent` looks it up in
       `ReliquaryData`).
     - **Current role**: `Role_roleID`, the `RoleData` key of the playable character: `"h"` plus
-      the reliquary id (`h108` for 108; the `g…` entries are trial roles). Without it the Ghost
+      the reliquary id (`h308` for 308; the `g…` entries are trial roles). Without it the Ghost
       menu's CHARACTERS button opened the list with `roleID ''` and failed in
       `CharacterListUI.UpdateCurRoleReliquaryRedDot` (`TypeError 'NoneType' object is not
-      subscriptable`); with it the character screen shows Estela. Weapons still show "Loading"
+      subscriptable`); with it the character screen shows the role. Weapons still showed "Loading"
       (no inventory yet). The tables were read with `tools/tables.py` (`RoleData`,
       `ReliquaryData`). `DRGATE_PROPS` (a JSON object) adds or replaces player properties, for
       experiments like this one.
@@ -432,10 +432,11 @@ With `run.ps1 --run-seconds 90 --capture-frame 4500` the engine draws the full l
       `exoticResonance`, `perkEchoLevel`) and `Role_roleData[roleId]` (`roleId`, `primeLevel`,
       `equips`, `dresses`, `level`, `exp`, `score`, ...; weapons are put on a role with
       `Backpack.PutOn(uid, roleID)`). These are map properties, which reach the client since the
-      element opers 34-38 (PR #35). `gate.loadout` gives the role the weapons of its trial version in
-      `RoleData` (`g108`: `Slot1Weapon` `aw02b03`, `Slot2Weapon` `aw16b01`; `WeaponData.energyType`
-      1 kinetic, 2 energy), or those two without the user's tables. The screen then shows Estela
-      with a pulse rifle and a machine gun at level 1, and she is listed as owned.
+      element opers 34-38 (PR #35). `gate.loadout` gives the role its own weapons in
+      `RoleData` (`h308`: `Slot1Weapon` `aw01c02`, `Slot2Weapon` `aw13c02`; `WeaponData.energyType`
+      1 kinetic, 2 energy), else those of its trial version (`g…`), or Wolf's two without the user's
+      tables. The screen then shows Wolf, the role a new account starts with (`docs/prologue.md`),
+      with an auto rifle and a grenade launcher at level 1, listed as owned.
     - **Season**: `Season_seasonID` (`DRGATE_SEASON`, default 6, Season of Revival). Without it the
       player stays in the pre-season, whose title picture is missing (a white box; issue #27). The
       season's start screen comes back after every login and travel while
@@ -447,20 +448,237 @@ With `run.ps1 --run-seconds 90 --capture-frame 4500` the engine draws the full l
       `OnTeleportIn` to the pin's `transportSpace` and position, which works from any place to any
       other. It reads them from the user's own table (step 12); without it the button does nothing:
       `tools/tables.py runtime/pycode_all.json DestinationMapData --out runtime/tables`.
-    - **The people of a place** (issue #36) belong to its level scripts, `serverSpaceEvents` in the
-      table `SpaceData`. Bystanders (`OfflineStaticNpcData`) and sounds are made by the client
-      itself, for every script in the player's map property `joinEtsData` ({script: 1};
-      `OfflineObjMgr.CreateStaticEntity`). Characters (`Ets2Data/NpcEtsExportData`) are entities of
+    - **What every player has a copy of** (issue #42): chests, Light butterflies, bystanders,
+      sounds and areas such as deep water. The client makes them from its own tables
+      (`Ets2Data/Offline*`), for the level scripts that the player takes part in. The names of the
+      scripts are in `SpaceData`: `commonSpaceEvents`, `serverSpaceEvents` and
+      `serverSpaceTaskOppositePhaseEvents` (the last ones not during a mission). Three map
+      properties of the player say which:
+      `joinEtsData` {script: 1} for chests and butterflies (`DestinationComponent.RefreshOfflineBox`)
+      and bystanders (`OfflineObjMgr.CreateStaticEntity`),
+      `ClientOfflineLogic_offlineAudioDataMap` {script: [entity key, ...]} for sounds, and
+      `ClientOfflineLogic_landmineByVolumeMap` (the same) for areas. The client drops everything at
+      a travel, so they are sent again after `Space.OnTeleportDone`.
+      A chest (or butterfly) calls `Destination.OnInteractDestEntity(treasureID, 1)` when it is opened.
+      The client does not put it back while its id is in `Destination_normalBoxCDData` (a chest, for
+      `removePickedAvatarTime` = 600 s) or in `Destination_offlineBoxRecord` (a butterfly, for good;
+      the emulator keeps it with the character: `collected`). What is in it: see Rewards.
+      Too long in deep water calls `ClientOfflineLogic.OnLeaveVolumeAfterTime(script, entity key,
+      space)`. That is a death (see Fights). Some areas only bring the player back
+      (`OnLeaveVolumeAfterTimeTeleport`).
+    - **One entry of a map property**: `update_aoi_props` with a `PropItem` whose `path` is the name
+      of the property and whose `name` is the key. The opers are the ones for a property (6 int, 7
+      float, ...), also for a new key; 4 deletes the entry, and 3 empties the whole map (table of the
+      switch: `libGame.so+0x1871214`). Only then does the client run the callbacks of the map
+      itself (`on_modify`, for example `PlayerAvatar._OnChangeJoinEtsData`). When the whole map is
+      replaced (oper 10), it has the new value but does not run them.
+    - **The people of a place** (issue #36) belong to its level scripts, too (`serverSpaceEvents`).
+      Characters (`Ets2Data/NpcEtsExportData`) are entities of
       the server: `area_create_entity` with class `Npc`, type `CT_ENTITY`, a position and the
       `spaceid` of the last `OnTeleportIn`, sent after `Space.OnTeleportDone`. Their looks, name and
       icon are the `Property` of `BasePrefab/NpcPrefab`; without `charid` the client raises
-      `KeyError ''`. `rotation` is [0, degrees, 0], 0 = north. No table says where they look. The
-      client drops them at the next travel.
+      `KeyError ''`. `rotation` is [0, degrees, 0], 0 = north; where they look is only in the level
+      scripts (`Edit.localDirection`). The client drops them at the next travel.
       About a second later the client asks for their states (`State.GetStateDataFromClient(id)`).
       The answer is `State.SyncStateData(player id, state data)` on the character. In the state
       `Interact`, `showWeapon` and `idleAnim` apply; without it they stand as if they held a rifle.
+      With `belongEtsName` and `entityKey` (`etsName` and `entityKey` in `NpcEtsExportData`) the
+      client finds a character in its own copy of the level script (`ParseEtsDataMgr`) and takes the
+      rest from there: what they say when one passes, comes or leaves, the camera of a conversation
+      and how near one has to be. Many have their own animations, named after their skeleton
+      (`kevarrh_stand_idle`): `idleAnim`, `idleAnim1`, `idleAnim2`, `stand_interaction`,
+      `stand_interaction_idle`, `stand_interaction_exit`. The cameras are made for these: Radegast
+      sits on the throne (`radegas_sit_idle`), Bazinet works on a rifle.
       The emulator needs these tables in `runtime/tables`: `DestinationMapData SpaceData
-      BasePrefab/NpcPrefab Ets2Data/NpcEtsExportData`. A dump made in Haven has all four.
+      BasePrefab/NpcPrefab Ets2Data/NpcEtsExportData VendorType VendorItem`, and for the chests, sounds
+      and areas `Ets2Data/OfflineTreasureBoxData Ets2Data/OfflineAudioPrefabData
+      Ets2Data/OfflineLandMineData`, for the enemies `BasePrefab/MonsterPrefab`, for the fights (see there)
+      `SkillLite/SkillInfo RoleData WeaponData FixPerkData BulletData MonsterDifficultyConfigData
+      MonsterLevelGrowthData CombatSceneData DungeonData BaseModel MonsterWeakSpotData`, for the rewards
+      `DestBoxRewardData RewardDetail RewardDrop RewardControlData ItemData ItemTypeData ItemClassData
+      RoleTeamLevelData ArtifactModuleLaunchData ArtifactAttrPoolLaunchData ArtifactAttrIntervalRandomData
+      WeaponModuleData WeaponModuleSkillData WeaponModuleAttrData PerkDropData WeaponLevelAttr
+      ArtifactLevelExpLaunchData ArtifactAttrLaunchData`, for the abilities `ReliquaryData SkillLiteParamData`. A dump
+      made in Haven has all of them. One more for the abilities comes from `tools/livetable.py` (see there).
+      When the client is still missing an entity a few seconds after a travel, it asks for it
+      (`Space.RefreshAoiEntityListToClient([ids])`), and the emulator sends it once more.
+    - **Talking to them** (issue #36): near a character the client calls
+      `Interact.PreGetInteractChoiceList()` on it. The prompt appears when the player has got
+      `InteractAvatar.OnReciveInteractChoiceList(id, choices, 0)`. `choices` can be empty: the client
+      adds what is in the character's property `Interact_cfgs`, a list of `{interactID, num: -1,
+      interactResult: {haveInteractResult, jumpToPanelID}}` with keys of `InteractData` and
+      `PanelJumpLogic`. Without any there is no prompt. A choice comes as
+      `Interact.OnInteractEnd(interactID)`, and `InteractAvatar.OnInteractAct(interactID, id)` on the
+      player opens the panel. The client does not say who offers what: `gate.NPC_CHOICES` is matched
+      by names, and the duel is for those with `destinyCard` in `DestinationMapData.functionType`.
+      What the panels need from the server:
+      - Shops: `ShopVendor_openShopData` ({shop: 1}, `VendorType`) and
+        `ShopVendor.ReceiveGoodsInfo({good: {}})` (`VendorItem`; the client fills in the rest from its
+        table). A shop with a `scheduleID` (109, Wu Ming's cards) has its goods in
+        `ShopVendor_shopRefreshData` ({shop: [goods]}).
+      - Activities: `FunctionOpen_funStateDict` {2015: 0}, or `ActivityMainUIProxy` does not open, and
+        `Reward_rewardLevel` from 1, or the previews report `the configuration is incorrect! ...
+        rewardLevel:0`.
+      - Guides: some panels start one when they open for the first time
+        (`Guide.ClientTriggerGuidance(guide)`), and until it is done one cannot talk to anybody. The
+        client then calls `Guide.RecordGuidanceProgress(guide)`. It shows the guide again until it is
+        in `Guide_triggeredTutor` ({guide: True}); the emulator keeps that with the character.
+      Buying, duels and matchmaking are not answered yet.
+    - **Rewards** (`server/rewards.py`). The client has the tables of all rewards, because it shows
+      previews of them. For a chest or butterfly: `entityRewardIndex` -> `DestBoxRewardData.rewardID` -> the
+      drops in `RewardDetail[rewardID]`. `dropID` is an item or the name of a list in `RewardDrop`, from which
+      one is picked by `weight` at a time; `dropWeight` is how many (0.15: in 15 of 100 cases); `Rate` is a
+      probability; of the drops with the same `Group` there is only one, by `Weight`. A drop can be for some
+      team levels (`levelS` to `levelE`) or reward levels (`rankRange`; `RoleTeamLevelData.rewardLevel`), and
+      `LV` is the gear level. `RewardDetail["Mission_M2"]` is just what the recording in docs/prologue.md
+      shows. `RewardControlData` has the limits: 10 chests a day in Jiangshi and 20 in the Red Sea. The
+      client counts along in `Reward_dailyCounts` {controlId: times}, and removes all chests at the limit.
+    - **What the player owns.** `ItemData.itemType` -> `ItemTypeData.itemClass` -> `ItemClassData.bagType` says in
+      which bag an item lies (`UConst.BackpackStruct`): the property `Backpack_bagGrowMaterial` and so on,
+      {"grids": {item: number}, "sortMode": 3, "usedCapacity": n}. Glimmer, Lumia Leaf and Silver are in
+      `Currency_currencyData` {item: number}, the team level and its XP in `TeamLevel_level` and `TeamLevel_exp`
+      (`TeamLevel_openLevel`: the highest level that the server allows). Weapons, artifacts and weapon mods
+      are records with an id of their own (uid) in `Backpack_weaponData`, `Backpack_artifactFragmentData` and
+      `Backpack_weaponModuleData`; their bags (`bagWeapon`, `bagArtifact`, `bagModule`) list them as {uid: 1}, and
+      without that the inventory does not show them. `Backpack_latestItems` is a list, the newest last. To
+      change one entry of a map inside of a map (`grids`), a `PropItem` has a `path` for each of them. The
+      inventory, while it is open, and some red dots only look again when the server calls
+      `Backpack.BagItemChanged({bag: [item or uid]})`.
+      `Item.OnReceiveItems({reward: {type: ...}})` shows what the player has got, in the way that
+      `RewardSourceData` has for the reward (`rewardUI`), and then the team XP. The types are
+      `UConst.SendItemType`: 1 {item: number}, and lists of uids for 2 weapons, 3 artifacts and 7 mods.
+    - **Enemies** (issue #42, `server/enemies.py`) are entities of the server as well: class `Monster`,
+      the `Property` of the enemy in `BasePrefab/MonsterPrefab`, `prefabID`, `rotation`, `level`, `hp`,
+      `maxhp`, `camp` (`UConst.CampRelation`: 2 the player, 3 Fallen, 4 Cabal, 5 Hive, 6 Vex; without it
+      the health bar is green) and `Weapon_weapons` {weapon: {"isShow": true}} for the `weaponIDList` of
+      the prefab. Their states are `Alive` and `LowerIdle`.
+      `State.HandleFromRPC(command, data)` on the enemy tells it what to do; the commands are the numbers
+      of `StateCmdType`. 180 (`MOVE_NORMAL`) with {"exArgs": {"path": [[x, y, z], ...]}, "moveMode":
+      "Patrol"} starts a walk and 5 (`IDLE`) ends it. In between, the server sends the position ten times a
+      second (`update_aoi_info`, `AoiInfo.pos`: a `PositionInfo` {guid, pos, dir, speed, stamp} for each
+      enemy; the stamp is a clock in ms, of which 15 bits count). Positions without the command move
+      nothing. `State.EnterStateFromRPC` does not exist for monsters.
+      With `targetID` (the player's entity id) and `faceType` 1 it looks and aims at the player, with
+      `faceType` 0 in the direction `focusDir`. The upper body turns by 90 degrees at most; `yawAngle` turns
+      the whole body at once. The client does the seeing: `Perception.UpdateCandidateDataPacked(player id,
+      flags)` from the enemy, 4 = in sight, 2 = close and in front, 1 = the player is invisible.
+      An entity leaves the place with `update_aoi_guid` (`AoiGuid`, remove = field 5) or `destroy_entity`
+      (`EntityInfo`, id = field 3).
+    - **Where the enemies stand** is in the level scripts of a place, which no table of the client has. They
+      belong in `runtime/levels`: start the game with `DRGATE_LEVELS=1` and stand in any place for half a
+      minute, so that the client loads the scripts of all places. Then `tools/livetable.py PID
+      RedSea_Human_Battle --levels runtime/levels` saves them. Single enemies (`Monster`) have a prefab
+      there, groups (`BatchSpawn`) only a point. Who belongs to a group is our guess, except for what the
+      names say (巡逻 patrol, 狙击 sniper, 2-4 the fourth group of wave 2). A video of a place can correct it.
+    - **Fights** (`server/combat.py`). The client does most of it; the server says when an enemy shoots and
+      what a hit costs.
+      A shot of an enemy is two calls to it, one right after the other: `State.HandleFromRPC(220, {"skillID",
+      "rseed", "targetID"})` and `Skill.RpcSkillTimelineAction({"frameID", "skillID", "harmID", "cidList",
+      "maxCount", "curCount", "isWarnFire", "entitiesInfo"})`. The skill is `Skill.shootSkillID` of the prefab, and
+      the frame the one in `SunshineData/MonsterSkillData/<skill>` that makes a bullet (`NonPlayerCreateBullet`;
+      snipers have `NonPlayerSnipe`, which aims for two seconds and wants `entityIDList` instead of
+      `entitiesInfo`). `harmID` has to be text. `cidList` [{1: n}] gives the bullet its number. With `maxCount`
+      and `curCount`, the shots of a burst and which one this is, the client makes the first ones miss
+      (`ShootAccuracy.py`), and all of them with `isWarnFire`.
+      Bursts and pauses are in `MonsterDifficultyConfigData[DifficultyTemplate][level]` (`emitNum`,
+      `emitInterval`, `GlobalCd`, `warnFireRound`). `CombatSceneData` has the level for each place; an enemy
+      needs its `combatSceneId`, or the client reports an error.
+      The client reports hits with `SkillLite.HandleTotalSkillLiteEventFromRPC([[entity, command, data], ...])`,
+      those of the player's bullets and those of the enemies in the property `SkillLite_assistReportList`:
+      command 3 and {1: n, 16: [{21: who was hit, 26: body part, 27: position}]}. An event without an entity
+      has the one of the event before.
+      What a hit costs: `BulletData.maxHitDamage` times 1 + `MonsterLevelGrowthData.baseSkillAttack` times
+      `attackMulti1` of the place. The shield catches it first; from the health it takes only half
+      (`DamageHPShieldData`). Both come back 4 and 2.5 seconds after the last hit (ConstData), by
+      `shieldAutoRecover` and `hpAutoRecover` a second (`RoleData`); `RoleTeamLevelData` has how much there is.
+      The other way round it is `FixPerkData[fixPerkPropID].Bullet.maxHitDamageMonster`, less with the distance
+      (`hitRange`, `maxDecayRange`, `minDamageRatio`), and `hitRatio` times that for a precise hit: on a bone of the
+      weak spots of the enemy (`BaseModel.Conf.bodyPartList`, `MonsterWeakSpotData`), which it has to have as
+      `WeakSpot_weakSpotData` {name: {"weakSpotName", "state"}}. `CombatUtils.py` below `Universal/UPublic` is
+      code that the live server shared with the client: formulas are best looked up there.
+      Without `finalValue` {"maxHP", "maxShield"} the health bars of the enemies stay full, and the client
+      reports a division by 0 when the player's health changes.
+      The player dies with `State.Handle(50, {"fromEntityID", "fallDead", "rebornPosition", ...})`. The client opens
+      the screen by itself and asks who it was (`Revive.ReqSyncKillInfo`, answer `Revive.SyncDeadInfo`), counts down, and
+      calls `Revive.Revive` when the player taps. Then come `OnTeleportIn` for the same space and
+      `State.Handle(53)`. A fall, or too long in deep water, is a death too.
+      Our own: the enemies of a place have the team level of the player and the health of that level (the
+      places have a factor for it, for players with better weapons), three shoot at the same time, a group is
+      back after 3 minutes when the player is 60 m away. Not there yet: blows (Wretches only have a spear),
+      cover, grenades, enemies that come closer.
+      The client loads the data of a skill with the first enemy that has it. `DRGATE_LEVELS=1` gets it to load
+      all of them, after the level scripts; then make a dump (`tools/pydump.py`) and
+      `tools/tables.py DUMP "SunshineData/MonsterSkillData/*" --out runtime/tables`.
+    - **What the enemies leave behind** (`Rewards.leave`) is in `CombatSceneData[place].rewardDrop`, with a
+      chance for each thing. For normal enemies, in both places: 3,000 Glimmer (5 %), a rare engram (0.8 %) and
+      a legendary one (0.2 %). For elites (we take those with a `numericTier` above 1): a legendary engram
+      (0.5 %). What lies on the ground is an entry in `SpaceDrop_dropData`: {uid: {"itemID", "pos", "owner",
+      "destroyTime" (Unix time)}}. The client throws it up, shows it, and calls `SpaceDrop.PickDrops([uid])`
+      when the player walks over it; heavy ammunition (item 9000003) only when he has room for it: `bulletNum` +
+      `ammoNum` below capacity times `maxBulletNum`. `RewardDrop` has lists for heavy ammunition with chances
+      from 10 to 100 % (`Battle_01` to `_07`), but nothing says which enemy has which; ours: normal ones 10 %,
+      elites 60 %. Primary weapons always count as full. Ours, too: one more magazine for them with every kill.
+      An engram names its reward (`ItemData.itemArgs`). That is a "Random Destination Weapon" (items 5200130 and
+      5200131), which the live server opened itself. For the legendary one there are lists in `RewardDrop`
+      (`Weapon_legend_explore_JSM` and `_RS`); for the rare one we take every rare weapon there is.
+    - **Weapons, and what one no longer wants.** A weapon that is found has one perk from each group of
+      `WeaponData.AccPerk` (`PerkDropData`), in `perkList`, and a gear level: the highest one of
+      `WeaponLevelAttr` that the team level allows. Its `incValue` is the factor for the damage. What explodes
+      (`BulletData.hitExplode`) does `maxExplosiveDamageMonster` as well. `isNew` is the red dot; it goes with
+      `Backpack.CheckNewEquip(uid)`. `Backpack.PutOn(uid, role)` equips it:
+      `Role_roleData[role].equips[slot]` and `Equip_weaponUid[slot]`, then ammunition.
+      `ItemBreakDown.BreakDownMultiItem(items, [[bag, uid], ...], [[bag, uid], ...], stickers, [uid, ...])`
+      dismantles weapons, artifacts and weapon mods. Weapons and mods give `ItemData.rewardID`; artifacts
+      become Artifactual Dust, as much as their level and attributes are worth
+      (`EquipUtils.GetArtifactBreakDownExp`). The answer, `Backpack.VerifyBreakDownMultiItem(True, {"items",
+      "equips"})`, closes the dialog; for weapon mods both lists have to be empty.
+    - **Abilities and the Super** (issue #49, `server/abilities.py`). A skill of the player is an entry in
+      `SkillLite_skillData` and one in `Slot_slotData`, which is its button (`FireType` in `SkillLite/SkillInfo`).
+      `ReliquaryData` says which ones a character has: `activeSkill_1`, `activeSkill_2`, `superAbility`. The client counts
+      their energy by itself, `rateData.base.rate` a second; `cd` is how long that takes in seconds, or "@" and the name of a
+      number in `SkillLiteParamData`. It takes a new `curEnergy` (of `refreshTime`) only after `Slot.UpdateSlot([button], True)`.
+      What the player takes into his hands for his abilities (`weaponID`, Wolf's sword) has to be in
+      `Equip_weaponUid.superability`.
+      Nothing of this works while the player has no state. The client asks for it after the login
+      (`State.GetStateDataFromClient` with his own id). Without an answer he can walk and shoot, but an ability does
+      nothing and reports nothing, because none of its states (`SelfMoveStateMask`) is there. `LowerIdle` and `UpperIdle`
+      are enough.
+      In `HandleTotalSkillLiteEventFromRPC`, command 1 is a skill that starts ({10: skill, 1: n}), 2 an effect that comes
+      of it ({3: of which number, 1: n, 11: spell}), and 3 whom the effect n has hit. Not every hit hurts: the Flames look
+      for a target (spell 2068), fly there (1142) and explode (1143). The client's copy of the spells has no damages. The
+      numbers are in `SkillLiteParamData` (`PVEVal` for skill level 1; `note` is Chinese and says what it is), and
+      `abilities.HURTS` says which one belongs to which spell. A hit that costs 0 is shown as "IMMUNE". The rest is in the
+      texts of the game (`detailedDesc` in `SkillInfo`): Wolf's strike is ready again at once if it kills, and each blow of
+      his Super costs an enemy 10 % more than the last one, up to twice as much.
+      Burning is a buff of the enemy: `BuffLite_syncBuffData` {n: {"cid": n, "buffID", "buffLevel", "stackNum", "casterID"}}
+      and `BuffLite_detailBuffData` {n: {"cid": n, "startTime", "endTime", "duration", ...}}. `SkillLite/BuffInfo` has them all.
+      The Supers that last are in `SkillLiteTransformData`. When one starts, the server gives the player its attack
+      (`ReplaceSkills`; a button shows the last skill it was given, so the fire button has it now), slot 10 with what is left
+      of `maxEnergy` in `keepEnergy` seconds, and `SuperAbility_transformID`. At the end it sets `SuperAbility_preExiting`.
+      The client finishes the blow and calls `SuperAbility.OnExitTransform(id)`, and the server takes everything back.
+      The player then draws the weapon in `Weapon_usingSlot`, so the server sets that with every `Weapon.OnSetWeapon(slot)`.
+      Ours: in a Super the player loses half as much as usual (the game says "high damage resistance").
+      `tools/tables.py` does not find this table. With the player in a place, `tools/livetable.py PID
+      Data.SkillLite.CustomLE.SkillLiteTransformData --out runtime/tables/SkillLiteTransformData.json` saves it.
+      Not there yet: the finisher, the second forms of the abilities (Wolf's "Lupine Nature") and passive skills.
+    - **The other characters** (issue #49, `server/characters.py`). The CHARACTERS screen shows the entries of
+      `Role_roleData` {role: {"roleId", "level", "equips" {slot: uid}, ...}}. We give everybody the 22 that are `isFormal`
+      in `RoleData`; on the live server a player gets them one by one, and the way to them (DRAW) is not there yet.
+      SELECT calls `Role.SwitchRole(role)`. The answer, in this order: `Role_preSwitchRoleID`; the entries of
+      `Equip_weaponUid`; the old skills and buttons out and the new ones in, entry by entry; `Role_roleID`,
+      `Reliquary_nowReliquaryID`, `charid` (the model) and `bodyType`; `Reliquary.ReliquarySwitchFinish(number)`; and
+      `Role_preSwitchRoleID` empty again. Then the player draws his weapon.
+      `Backpack.PutOn(uid, role)` can be for any of them. If another one carries the weapon, the two swap. The screen
+      follows `Role.SwitchRoleEquip(role, slot, old uid, new uid)`.
+      Skills belong to the weapon in the hands, too: `weaponSkillLiteID` in `WeaponData` is the shot, which is not the same
+      for all guns. A sword has a light blow there, a heavy one in `weaponRSkillLiteID` (`FireType` 5) and the parry in
+      `weaponDefenseSkillLiteID` (14). The heavy one costs an enemy `maxNonChargedDamageRatioPVE` times as much
+      (`FixPerkData`), and `maxChargedDamageRatioPVE` times with all the energy of the sword. That it uses this energy up
+      is ours.
+      Not there yet: Jaren marks nobody with Vows, and his Super does not aim by itself; whatever the server has to put into
+      the place (Estela's illusions, Helhest's drones, Ning Fei's clones, Rossi-11's gate, all barriers); what the abilities
+      do besides damage (pull, blind, protect; only Attal's and Cassian's healing is there); and the second uses of an
+      ability that the server offers for a moment (`FireType` 53 to 55).
     - **Fresh setups**: client calls arrive by index, so the names of every `cs_*` handler are
       registered at start-up; before, without `runtime/rpc_names.json`, `LoginSAuth` was never
       handled and the client showed error 10050 (issue #1).

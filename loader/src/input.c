@@ -72,21 +72,84 @@ static void push(in_event *e) {
 static float g_last_x, g_last_y;
 static bool g_touching;
 
-void input_touch(int action, float x, float y) {  // action: 0 down, 1 up, 2 move
+// The fingers on the screen; an event always has all of them, and says which one it is about.
+static struct { int id; float x, y; } g_fingers[MAX_PTRS];
+static int g_nfingers;
+
+static void finger(int id, int action, float x, float y) {  // action: 0 down, 1 up, 2 move
+    int i = 0;
+    while (i < g_nfingers && g_fingers[i].id != id) i++;
+    if (action == 0 ? i < g_nfingers || i == MAX_PTRS : i == g_nfingers) return;
+    if (action == 0) g_fingers[g_nfingers++].id = id;
+    g_fingers[i].x = x;
+    g_fingers[i].y = y;
+    in_event *e = calloc(1, sizeof *e);
+    if (!e) return;
+    e->type = 2;
+    e->source = 0x1002;  // AINPUT_SOURCE_TOUCHSCREEN
+    e->device = 1;
+    // a further finger: AMOTION_EVENT_ACTION_POINTER_DOWN 5 or _UP 6, its index in the second byte
+    e->action = action != 2 && g_nfingers > 1 ? (action + 5) | i << 8 : action;
+    e->npointers = g_nfingers;
+    for (int k = 0; k < g_nfingers; k++) {
+        e->ids[k] = g_fingers[k].id;
+        e->x[k] = g_fingers[k].x;
+        e->y[k] = g_fingers[k].y;
+    }
+    push(e);
+    if (action == 1) {
+        g_nfingers--;
+        memmove(&g_fingers[i], &g_fingers[i + 1], (g_nfingers - i) * sizeof g_fingers[0]);
+    }
+}
+
+void input_touch(int action, float x, float y) {  // the mouse is finger 0
     if ((action == 2 || action == 1) && !g_touching) return;
     if (action == 1 && x < 0) { x = g_last_x; y = g_last_y; }
     if (action == 0) g_touching = true;
     if (action == 1) g_touching = false;
-    in_event *e = calloc(1, sizeof *e);
-    e->type = 2;
-    e->source = 0x1002;  // AINPUT_SOURCE_TOUCHSCREEN
-    e->device = 1;
-    e->action = action;
-    e->npointers = 1;
-    e->ids[0] = 0;
-    e->x[0] = g_last_x = x;
-    e->y[0] = g_last_y = y;
-    push(e);
+    g_last_x = x;
+    g_last_y = y;
+    finger(0, action, x, y);
+}
+
+// --touch-keys: keys that are fingers on the buttons of the game's touch controls (their default places, for a
+// 1280x720 screen), so that one can walk, jump and shoot at the same time with a keyboard and a mouse.
+bool g_touch_keys;
+void window_size(int *w, int *h);
+static const struct { unsigned vk; float x, y; } touch_keys[] = {
+    { VK_SPACE, 1204, 457 },  // jump
+    { 'E', 1060, 520 },       // fire
+    { 'F', 920, 515 },        // melee
+    { 'R', 1047, 658 },       // reload
+    { 'Q', 1140, 250 },       // the other weapon
+    { '1', 805, 517 }, { '2', 920, 620 }, { 'X', 640, 583 },  // the abilities and the super
+};
+
+bool input_touch_key(unsigned vk, bool down) {  // false: not one of these keys
+    static bool walk[4];  // W A S D
+    static bool stick;
+    if (!g_touch_keys) return false;
+    int w, h;
+    window_size(&w, &h);
+    float sx = w / 1280.0f, sy = h / 720.0f;
+    if (vk == 'W' || vk == 'A' || vk == 'S' || vk == 'D') {
+        walk[vk == 'W' ? 0 : vk == 'A' ? 1 : vk == 'S' ? 2 : 3] = down;
+        float dx = (float)walk[3] - walk[1], dy = (float)walk[2] - walk[0], len = hypotf(dx, dy);
+        float x = 200 * sx, y = 560 * sy;
+        bool on = walk[0] || walk[1] || walk[2] || walk[3];
+        if (on && !stick) finger(1, 0, x, y);
+        if (len > 0) x += dx / len * 105 * sx, y += dy / len * 105 * sy;
+        if (on || stick) finger(1, on ? 2 : 1, x, y);
+        stick = on;
+        return true;
+    }
+    for (size_t i = 0; i < _countof(touch_keys); i++) {
+        if (touch_keys[i].vk != vk) continue;
+        finger(2 + (int)i, down ? 0 : 1, touch_keys[i].x * sx, touch_keys[i].y * sy);
+        return true;
+    }
+    return false;
 }
 
 void input_scroll(float x, float y, float vscroll) {

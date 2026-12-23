@@ -113,6 +113,7 @@ def dump(dex, cls, sup, data, w):
                 for line in dex.walk(code): w.write(line + '\n')
 
 out, prefixes, files = sys.argv[1], sys.argv[2].split(','), sys.argv[3:]
+if not out.endswith('.txt') or not files: sys.exit(__doc__)  # the output comes first: never write over an APK or dex
 with open(out, 'w', encoding='utf-8') as w:
     for f in files:
         dex = Dex(f)

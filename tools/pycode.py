@@ -53,6 +53,11 @@ def show(obj, depth=0):
         return '<bigint>'
     if t == 'float': return repr(struct.unpack('<d', rd(obj + 16, 8))[0])
     if t in ('NoneType', 'bool', 'ellipsis'): return {'NoneType': 'None', 'ellipsis': '...'}.get(t, 'True' if q(obj + 24) else 'False')
+    if t == 'set' and depth < 2:  # fill, used, mask, table of (key, hash)
+        used, mask, table = q(obj + 24), q(obj + 32), q(obj + 40)
+        if used > 40 or mask > 255: return f'<set of {used}>'
+        keys = [q(table + 16 * i) for i in range(mask + 1)]
+        return '{' + ', '.join(show(x, depth + 1) for x in keys if x and tname(x) not in (None, 'object')) + '}'
     if t in ('tuple', 'frozenset') and depth < 2:
         if t == 'tuple':
             n = q(obj + 16)

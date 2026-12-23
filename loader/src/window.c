@@ -8,24 +8,103 @@ void input_touch(int action, float x, float y);
 void input_scroll(float x, float y, float vscroll);
 void input_key(int keycode, bool down, int repeat);
 int input_keycode_from_vk(unsigned vk);
+bool input_touch_key(unsigned vk, bool down);
+bool text_input_active(void);
+void text_input_char(uint32_t codepoint);
+void text_input_key(unsigned vk);
 
 static HWND g_hwnd;
 static HANDLE g_ready;
 static volatile LONG g_closed;
 static volatile LONG g_cw, g_ch;
+static volatile LONG g_resize_pending;
 static int g_req_w = 1280, g_req_h = 720;
+static bool g_fullscreen;
+static WINDOWPLACEMENT g_windowed_placement = { sizeof g_windowed_placement };
+static DWORD g_windowed_style;
+
+static void set_fullscreen(HWND h, bool fullscreen) {
+    if (fullscreen == g_fullscreen) return;
+    if (fullscreen) {
+        MONITORINFO mi = { sizeof mi };
+        g_windowed_style = (DWORD)GetWindowLongPtrW(h, GWL_STYLE);
+        GetWindowPlacement(h, &g_windowed_placement);
+        GetMonitorInfoW(MonitorFromWindow(h, MONITOR_DEFAULTTONEAREST), &mi);
+        SetWindowLongPtrW(h, GWL_STYLE, g_windowed_style & ~WS_OVERLAPPEDWINDOW);
+        SetWindowPos(h, HWND_TOP, mi.rcMonitor.left, mi.rcMonitor.top,
+                     mi.rcMonitor.right - mi.rcMonitor.left, mi.rcMonitor.bottom - mi.rcMonitor.top,
+                     SWP_NOOWNERZORDER | SWP_FRAMECHANGED);
+    } else {
+        SetWindowLongPtrW(h, GWL_STYLE, g_windowed_style);
+        SetWindowPlacement(h, &g_windowed_placement);
+        SetWindowPos(h, NULL, 0, 0, 0, 0,
+                     SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOOWNERZORDER | SWP_FRAMECHANGED);
+    }
+    g_fullscreen = fullscreen;
+    LOGI("window: %s", fullscreen ? "borderless fullscreen" : "windowed");
+}
+
+// A key for the game: a finger on the touch control it stands for (--touch-keys), or the key itself.
+static void game_key(unsigned vk, bool down, bool repeat) {
+    if (!input_touch_key(vk, down)) input_key(input_keycode_from_vk(vk), down, repeat);
+}
 
 static LRESULT CALLBACK wndproc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
+    // A key belongs to the game or to the text field from its press to its release. WM_CHAR only names the
+    // key by its scan code (0 = unknown, for example a character sent by another program).
+    static bool game_down[256], game_scan[512];
+    static uint32_t high;
     switch (msg) {
+    case WM_KILLFOCUS:
+        high = 0;
+        for (unsigned vk = 0; vk < 256; ++vk) {
+            if (game_down[vk]) game_key(vk, false, false);
+            game_down[vk] = false;
+        }
+        memset(game_scan, 0, sizeof game_scan);
+        break;
+    case WM_CHAR: {
+        // TranslateMessage delivers UTF-16 code units to a Unicode window.
+        uint32_t c = (uint16_t)wp, prev = high;
+        high = 0;
+        if (!text_input_active()) break;
+        if (game_scan[lp >> 16 & 0x1ff]) return 0;  // held since before the field opened
+        if (c >= 0xd800 && c <= 0xdbff) {
+            high = c;
+            return 0;
+        }
+        if (c >= 0xdc00 && c <= 0xdfff) {
+            if (!prev) return 0;
+            c = 0x10000 + ((prev - 0xd800) << 10) + (c - 0xdc00);
+        }
+        if (c >= 0x20 && (c < 0x7f || c >= 0xa0))
+            for (unsigned n = LOWORD(lp); n; --n) text_input_char(c);
+        return 0;
+    }
     case WM_SIZE:
         if (wp == SIZE_MINIMIZED || !LOWORD(lp) || !HIWORD(lp)) return 0;  // keep the last real size
         InterlockedExchange(&g_cw, LOWORD(lp));
         InterlockedExchange(&g_ch, HIWORD(lp));
+        InterlockedExchange(&g_resize_pending, 1);
+        return 0;
+    case WM_DPICHANGED:
+        if (!g_fullscreen) {
+            RECT *suggested = (RECT *)lp;
+            SetWindowPos(h, NULL, suggested->left, suggested->top,
+                         suggested->right - suggested->left, suggested->bottom - suggested->top,
+                         SWP_NOZORDER | SWP_NOACTIVATE);
+        }
+        LOGI("window: DPI changed to %u", HIWORD(wp));
         return 0;
     case WM_CLOSE:
         LOGI("window: close requested");
         InterlockedExchange(&g_closed, 1);
         return 0;
+    case WM_APP + 64: {
+        extern volatile LONG g_vk_capture_now;
+        InterlockedExchange(&g_vk_capture_now, 1);
+        return 0;
+    }
     case WM_ERASEBKGND:
         return 1;  // Vulkan presents the whole client area
     // ---- input (M4): the mouse is one finger on the touchscreen ----
@@ -49,18 +128,44 @@ static LRESULT CALLBACK wndproc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
         input_scroll((float)pt.x, (float)pt.y, (float)GET_WHEEL_DELTA_WPARAM(wp) / WHEEL_DELTA);
         return 0;
     }
-    case WM_KEYDOWN: case WM_SYSKEYDOWN:
+    case WM_SYSKEYDOWN:
+        if (wp == VK_RETURN && !(lp & (1u << 30))) {
+            set_fullscreen(h, !g_fullscreen);
+            return 0;
+        }
+        // fall through
+    case WM_KEYDOWN:
     case WM_KEYUP: case WM_SYSKEYUP: {
         bool down = msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN;
         if (wp == VK_F4 && (GetKeyState(VK_MENU) & 0x8000)) break;  // keep Alt+F4
-        input_key(input_keycode_from_vk((unsigned)wp), down, down && (lp & (1 << 30)) ? 1 : 0);
+        if (wp >= 256) break;
+        bool repeat = down && (lp & (1 << 30));
+        unsigned scan = lp >> 16 & 0x1ff;
+        // A field may open or close between a key press and its release.
+        if (down && text_input_active()) {
+            high = 0;
+            if (game_down[wp]) {
+                if (repeat) return 0;
+                game_key((unsigned)wp, false, false);  // a new press: its release was missed
+                game_down[wp] = false;
+            }
+            game_scan[scan] = false;
+            if (wp == VK_BACK || (!repeat && (wp == VK_RETURN || wp == VK_ESCAPE)))
+                text_input_key((unsigned)wp);
+            return 0;
+        }
+        if (!down) game_scan[scan] = false;
+        if ((!down || repeat) && !game_down[wp]) return 0;
+        game_down[wp] = down;
+        if (scan) game_scan[scan] = down;
+        game_key((unsigned)wp, down, repeat);
         return 0;
     }
     }
     return DefWindowProcW(h, msg, wp, lp);
 }
 
-typedef struct { int w, h; } win_args;
+typedef struct { int w, h; bool fullscreen; } win_args;
 
 static DWORD WINAPI window_thread(void *p) {
     win_args *a = p;
@@ -83,6 +188,7 @@ static DWORD WINAPI window_thread(void *p) {
         g_cw = c.right; g_ch = c.bottom;
         ShowWindow(g_hwnd, SW_SHOWNORMAL);  // the first call may follow STARTUPINFO (e.g. minimized)
         ShowWindow(g_hwnd, SW_SHOWNORMAL);
+        if (a->fullscreen) set_fullscreen(g_hwnd, true);
         GetClientRect(g_hwnd, &c);
         g_cw = c.right; g_ch = c.bottom;
     }
@@ -95,9 +201,9 @@ static DWORD WINAPI window_thread(void *p) {
     return 0;
 }
 
-bool window_open(int w, int h) {
+bool window_open(int w, int h, bool fullscreen) {
     static win_args a;
-    a.w = w; a.h = h;
+    a.w = w; a.h = h; a.fullscreen = fullscreen;
     g_req_w = w; g_req_h = h;
     SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
     g_ready = CreateEventW(NULL, TRUE, FALSE, NULL);
@@ -113,3 +219,4 @@ void window_size(int *w, int *h) {
     *h = g_ch > 0 ? g_ch : g_req_h;
 }
 bool window_closed(void) { return g_closed != 0; }
+bool window_take_resize(void) { return InterlockedExchange(&g_resize_pending, 0) != 0; }

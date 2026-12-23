@@ -21,6 +21,7 @@ the same prefix. Layers, as recorded from the real client (docs/port.md, M5 step
 import asyncio
 import base64
 import hashlib
+import importlib
 import os
 import random
 import socket
@@ -32,7 +33,13 @@ import json
 import math
 from compression import zstd
 
+import abilities
+import characters
+import combat
+import enemies
 import mpack
+import prologue
+import rewards
 
 LOGF = print  # replaced by drserver.log
 
@@ -237,7 +244,7 @@ def now_ms():
     return int(time.monotonic() * 1000) & 0xFFFFFFFF
 
 
-class GateSession:
+class GateSession(prologue.Prologue):
     def __init__(self, proto, addr, prefix):
         self.proto, self.addr, self.prefix = proto, addr, prefix
         ip = ".".join(str(x) for x in prefix[:4])
@@ -256,7 +263,19 @@ class GateSession:
         self.rx = self.tx = None  # RC4 states once the session key is set
         self.zc = self.zd = None
         self.guids = {}  # entity id -> guid  # zstd streams once the channel is compressed
-        self.scripts, self.people = [], set()  # level scripts and characters of the place (show_people)
+        self.scripts, self.people = [], set()  # level scripts and characters of the place
+        self.arrived = False  # the player stands in the place (OnTeleportDone), no longer on the way
+        self.filled = None  # the space that has its characters and enemies
+        self.in_space = {}  # entity id -> its area_create_entity message, for the entities of the place
+        self.enemies = enemies.Enemies(self)
+        self.combat = combat.Combat(self)
+        self.abilities = abilities.Abilities(self)
+        self.characters = characters.Characters(self)
+        self.rewards = rewards.Rewards(self)
+        self.prologue_init()
+        self.avatar_id = None  # the player
+        path = os.environ.get("DRGATE_CONSOLE", "")
+        self.console_at = os.path.getsize(path) if os.path.exists(path) else 0  # how far that file has been read
         self.seed = None
         self.pending_acks = []
         self.last_seen = self.last_tx = time.monotonic()
@@ -396,10 +415,11 @@ class GateSession:
         self.flush()
 
     # ---- RPC ----
-    def call(self, method, body=b""):
+    def call(self, method, body=b"", quiet=False):
         idx = CLIENT[method]
         frame = struct.pack("<IH", 2 + len(body), idx) + body
-        self.log(f"-> {method} ({len(body)} bytes) {body[:64].hex()}")
+        if not quiet:
+            self.log(f"-> {method} ({len(body)} bytes) {body[:64].hex()}")
         if self.zc:  # one zstd stream for the whole channel, flushed at every message
             frame = self.zc.compress(frame, zstd.ZstdCompressor.FLUSH_BLOCK)
         self.send_message(self.tx.crypt(frame) if self.tx else frame)
@@ -459,8 +479,10 @@ class GateSession:
         args = []
         if 11 in f:
             args = mpack.unpack(f[11][0])
-        extra = {k: v for k, v in f.items() if k not in (1, 2, 3, 5, 6, 9, 11)}
-        self.log(f"<- {eid.decode(errors='replace')}.{name}({', '.join(repr(a)[:80] for a in args)})"
+        elif 4 in f:  # AreaMessage.param: the arguments as a PropItem (with bytes, vectors or many floats)
+            args = prop_read(f[4][0]) or []
+        extra = {k: v for k, v in f.items() if k not in (1, 2, 3, 4, 5, 6, 9, 11)}
+        self.log(f"<- {eid.decode(errors='replace')}.{name}({', '.join(repr(a)[:LOG_ARG] for a in args)})"
                  + (f" other fields {extra}" if extra else ""))
         handler = getattr(self, "cs_" + name.replace(".", "__"), None)  # "Comp.Method" -> cs_Comp__Method
         if handler:
@@ -472,7 +494,7 @@ class GateSession:
         RPC_NAMES.setdefault(rpc_index(name), name)
         body = (pb_field(1, eid) + pb_field(2, self.guids[eid]) + pb_field(3, pb_field(2, zigzag(rpc_index(name)))) +
                 pb_field(6, 1) + pb_field(9, 1) + pb_field(11, mpack.pack(list(args))))
-        self.log(f"-> {eid.decode()}.{name}({', '.join(repr(a)[:80] for a in args)})")
+        self.log(f"-> {eid.decode()}.{name}({', '.join(repr(a)[:LOG_ARG] for a in args)})")
         self.call("entity_method", body)
 
     # ---- server-side Account (Client/Login/Account.py on the client) ----
@@ -505,66 +527,140 @@ class GateSession:
         """Experimental: create the player's entity (PlayerAvatar). DRGATE_AVATAR=0 turns it off."""
         if os.environ.get("DRGATE_AVATAR", "1") == "1":
             self.avatar = avatar = DB.avatars().get(str(roleid), {})
-            reliquary = int(os.environ.get("DRGATE_RELIQUARY", "108"))
-            props = {"charid": avatar.get("prefabID", ""), "name": avatar.get("name", ""),
-                     "uid": int(roleid), "aid": 1,
-                     "bodyType": avatar.get("bodyType", 0), "voice": avatar.get("voice", 0),
+            step = avatar.get("login_step", LOGIN_STEP_DONE)
+            mission = step == LOGIN_STEP_M1
+            # who plays: a new account starts as Wolf (docs/prologue.md). DRGATE_RELIQUARY: somebody else, for experiments
+            role = characters.WOLF if mission else avatar.get("role", characters.WOLF)
+            if os.environ.get("DRGATE_RELIQUARY"):
+                role = "h" + os.environ["DRGATE_RELIQUARY"]
+            # Role_roleID, Role_roleData: without them Ghost -> Characters fails in
+            # CharacterListUI.UpdateCurRoleReliquaryRedDot (roleID '')
+            props = {**self.characters.props(roleid, role, alone=mission), "name": avatar.get("name", ""),
+                     "uid": int(roleid), "aid": 1, "voice": avatar.get("voice", 0),
                      "pronoun": avatar.get("pronoun", 0), "level": 1,
                      # MainBloodNewUI.SetHpProgress divides by maxhp
                      "hp": 100.0, "maxhp": 100.0, "shield": 100.0, "maxshield": 100.0,
-                     # the playable character (ReliquaryData key); skills and jumps come from it
-                     "Reliquary_nowReliquaryID": reliquary,
-                     # the current role (RoleData key "h" + reliquary; the "g" ones are trial roles).
-                     # Without it Ghost -> Characters fails in
-                     # CharacterListUI.UpdateCurRoleReliquaryRedDot (roleID '')
-                     "Role_roleID": f"h{reliquary}",
+                     "camp": 2,  # UConst.CampRelation: without it, the enemies' health bars are green
                      # current season (issue #27): without it the player stays in the pre-season,
                      # whose title picture is missing; 6 = Season of Revival, live until 2026-12-24
                      "Season_seasonID": SEASON,
-                     "Season_showedSeasonID": avatar.get("showedSeasonID", 0)}
-            props.update(loadout(roleid, reliquary))
+                     "Season_showedSeasonID": avatar.get("showedSeasonID", 0),
+                     "Guide_triggeredTutor": dict.fromkeys(avatar.get("guides", []), True),
+                     # The activities (FunOpenData "Gameplay") are open. Elsewhere a missing state means open
+                     # too, but not in ActivityMainUIProxy. The rewards they preview (RewardDetail) begin at 1.
+                     "FunctionOpen_funStateDict": {2015: 0}, "Reward_rewardLevel": 1,
+                     # the butterflies the player has touched
+                     "Destination_offlineBoxRecord": dict.fromkeys(avatar.get("collected", []), 1)}
+            props["AvatarLogin_step"] = step
+            if mission:  # as a later change, its listeners fail: there is no space yet
+                props["Dungeon_dgNo"] = PROLOGUE_M1
+                props.update(prologue.skills(later=[prologue.FLAMES_SKILL]), **prologue.HEALTH)
+                # the weapons he finds on the way are in the backpack already, in no slot (Prologue.give_weapon)
+                found = loadout(roleid, int(role[1:]), [prologue.RIFLE, prologue.LAUNCHER, prologue.SWORD])
+                props.update(Equip_weaponUid={"kinetic": "", "energy": "", "superability": ""},
+                             Backpack_weaponData=found["Backpack_weaponData"])
+                if avatar.get("prologue_step"):
+                    props["AvatarLogin_isM1VideoEnd"] = True  # not the narrated intro again
+            props.update(self.rewards.props(props), **self.combat.props(role))
+            self.weapons = props["Backpack_weaponData"]
+            if not mission:
+                self.characters.ready(props)
             # DRGATE_PROPS: extra or replaced properties as a JSON object, for experiments
             props.update(json.loads(os.environ.get("DRGATE_PROPS") or "{}"))
             self.avatar_id = self.area_create(os.environ.get("DRGATE_AVATAR_CLASS", "PlayerAvatar"), props)
+            self.open_shops()
             spaceno = int(os.environ.get("DRGATE_SPACENO", "100101"))
-            if spaceno:
+            if mission:
+                reached = avatar.get("prologue_step")
+                self.enter_dungeon(PROLOGUE_M1, prologue.STORY[reached]["back"] if reached else None)
+            elif spaceno:
                 self.enter_space(spaceno, SPAWN, 0.0)
 
-    def enter_space(self, spaceno, position, direction):
+    def enter_dungeon(self, dungeon, start=None):
+        """Experimental: a dungeon (DungeonData) is a space plus {"dungeon": id} in exData. The client
+        plays its startVideoData by itself (VideoController.TryDungeonStartMovie). start: position and yaw."""
+        spaceno = game_table("DungeonData").get(str(dungeon), {}).get("spaceno")
+        place = game_table("SpaceData").get(str(spaceno))
+        if place is None:
+            self.log(f"dungeon {dungeon}: DungeonData and SpaceData are missing in runtime/tables (tools/tables.py)")
+            return
+        x, y, z, yaw = place["location"][0][:4]
+        position, yaw = start or ([x, y, z], yaw)
+        self.enter_space(spaceno, list(position), yaw, {"dungeon": dungeon})
+
+    def enter_space(self, spaceno, position, direction, ex_data=None):
         """Experimental: PlayerAvatar.TeleportIn(spaceno, spaceid, position, direction, pitchAngle,
         exData, checkSpace) loads a map on the client. It also works while the player is in another
         space, or elsewhere in the same one."""
-        self.spaceno, self.space_id = spaceno, base64.b64encode(object_id()).decode()
-        if self.scripts:  # the bystanders of the old place go; the client drops the characters by itself
-            self.set_props(self.avatar_id, {"joinEtsData": {}})
+        self.spaceno, self.space_id, self.arrived = spaceno, base64.b64encode(object_id()).decode(), False
+        self.position, self.in_space = tuple(position), {}  # the client only tells it when the player moves
+        self.dungeon = (ex_data or {}).get("dungeon")
+        self.enemies.leave()
+        for uid in list(self.rewards.ground):
+            self.rewards.remove(uid)
+        if self.scripts:  # the client drops everything of the old place by itself
+            self.set_props(self.avatar_id, {name: {} for name in PLACE_MAPS})
             self.scripts, self.people = [], set()
         self.entity_call(os.environ.get("DRGATE_TELEPORT", "OnTeleportIn"), spaceno, self.space_id,
-                         position, direction, 0.0, {}, eid=self.avatar_id)
+                         position, direction, 0.0, ex_data or {}, eid=self.avatar_id)
+
+    def join_scripts(self):
+        """The part of a place that every player has a copy of. The client creates it on its own, for the
+        level scripts (SpaceData) that the player takes part in (joinEtsData): chests and butterflies
+        (DestinationComponent, OfflineTreasureBoxData) and the bystanders (OfflineObjMgr,
+        OfflineStaticNpcData). For sounds and areas, it wants to know which ones: the entity keys
+        (ClientOfflineLogicComponent)."""
+        place = game_table("SpaceData").get(str(self.spaceno), {})
+        self.scripts = [s for key in ("commonSpaceEvents", "serverSpaceEvents", "serverSpaceTaskOppositePhaseEvents")
+                        for s in place.get(key, [])]
+        for name, table in PLACE_MAPS.items():
+            entities = game_table(table) if table else {}
+            self.set_map(self.avatar_id, name, {s: list(entities[s]) if table else 1
+                                                for s in self.scripts if not table or s in entities})
 
     def show_people(self):
-        """The people of a place belong to its level scripts (SpaceData, serverSpaceEvents).
-        Bystanders: the client creates those of every script in the player's joinEtsData by itself
-        (OfflineObjMgr, OfflineStaticNpcData). Characters (NpcEtsExportData) are entities of the
-        server; their looks, name and icon come from NpcPrefab."""
-        self.scripts = game_table("SpaceData").get(str(self.spaceno), {}).get("serverSpaceEvents", [])
-        if not self.scripts:
+        """The characters of a place belong to its level scripts (SpaceData, serverSpaceEvents) and are
+        entities of the server (NpcEtsExportData); their looks, name and icon come from NpcPrefab."""
+        scripts = game_table("SpaceData").get(str(self.spaceno), {}).get("serverSpaceEvents", [])
+        if not scripts:
             return
-        self.set_props(self.avatar_id, {"joinEtsData": dict.fromkeys(self.scripts, 1)})
-        prefabs = game_table("BasePrefab/NpcPrefab")
-        pins = [p["Position"] for p in game_table("DestinationMapData").values() if p.get("transportSpace") == self.spaceno]
+        prefabs, places = game_table("BasePrefab/NpcPrefab"), game_table("DestinationMapData")
+        pins = [p["Position"] for p in places.values() if p.get("transportSpace") == self.spaceno]
+        goods = game_table("VendorItem")
         for npc in game_table("Ets2Data/NpcEtsExportData").values():
             prefab = prefabs.get(npc["prefabID"])
-            if prefab is None or npc["etsName"] not in self.scripts:
+            if prefab is None or npc["etsName"] not in scripts:
                 continue
             x, y, z = npc["position"]
             yaw = NPC_YAW.get(npc["prefabID"])
             if yaw is None:  # towards the nearest pin
                 to = min(pins, key=lambda p: math.dist((x, z), (p[0], p[2])), default=(x, y, z + 1))
                 yaw = math.degrees(math.atan2(to[0] - x, to[2] - z))
-            # with showWeapon (the default) they stand as if they held a rifle
+            choices = NPC_CHOICES.get(npc["prefabID"], [])
+            pin = places.get(npc["mapDataID"] or prefab["Property"].get("mapDataID"), {})
+            if "destinyCard" in pin.get("functionType", []):
+                choices = [(130, "RequestCardBattle"), *choices]  # Challenge to a Duel
+            if not goods:  # the other shops say that they are closed, the card shop fails (CardBattleShopUI)
+                choices = [c for c in choices if c[1] != "EnterCardShop"]
+            # with showWeapon (the default) they stand as if they held a rifle; with belongEtsName and
+            # entityKey the client finds them in its own copy of the level script (ParseEtsDataMgr): their
+            # voice lines, the camera and how near one has to be to talk to them
             self.people.add(self.create_in_space("Npc", dict(
-                prefab["Property"], prefabID=npc["prefabID"], rotation=[0.0, yaw, 0.0], showWeapon=False,
-                idleAnim=prefab["Conf"]["loopAnim"]), (x, y, z)))
+                prefab["Property"], prefabID=npc["prefabID"], belongEtsName=npc["etsName"], entityKey=npc["entityKey"],
+                rotation=[0.0, yaw, 0.0], showWeapon=False, Interact_cfgs=[interact_cfg(*c) for c in choices],
+                **npc_moves(npc["prefabID"], prefab["Conf"]["loopAnim"])), (x, y, z)))
+
+    def open_shops(self):
+        """Every shop (VendorType) that is not part of an event is open, with all its goods (VendorItem).
+        The client has their names and prices in its own tables; what is on sale comes from the server:
+        ReceiveGoodsInfo, and ShopVendor_shopRefreshData for a shop whose goods change (scheduleID)."""
+        shops = {int(key): shop for key, shop in game_table("VendorType").items() if "eventNo" not in shop}
+        goods = {shop: [] for shop in shops}
+        for key, item in game_table("VendorItem").items():
+            goods.get(item["shop"], []).append(int(key))
+        changing = {key: goods[key] for key, shop in shops.items() if "scheduleID" in shop}
+        self.set_props(self.avatar_id, {"ShopVendor_openShopData": dict.fromkeys(shops, 1), "ShopVendor_shopRefreshData": changing})
+        self.entity_call("ShopVendor.ReceiveGoodsInfo", {g: {} for key in goods for g in goods[key]}, eid=self.avatar_id)
 
     def create_in_space(self, cls, props, position):
         """Create an entity of class cls in the place the player is in."""
@@ -573,9 +669,17 @@ class GateSession:
         xyz = b"".join(struct.pack("<Bf", i << 3 | 5, v) for i, v in enumerate(position, 1))
         place = pb_field(2, pb_field(1, guid) + pb_field(4, xyz))  # AoiProp.pos: PositionInfo {guid, pos}
         # type 0 = CT_ENTITY, an entity of the space spaceid (field 12)
-        self.call("area_create_entity", pb_field(1, cls.encode()) + pb_field(2, eid) + pb_field(3, guid) + pb_field(4, 0) +
-                  pb_field(6, aoi_prop(guid, props) + place) + pb_field(12, self.space_id.encode()))
+        self.in_space[eid] = (pb_field(1, cls.encode()) + pb_field(2, eid) + pb_field(3, guid) + pb_field(4, 0) +
+                              pb_field(6, aoi_prop(guid, props) + place) + pb_field(12, self.space_id.encode()))
+        self.call("area_create_entity", self.in_space[eid])
         return eid
+
+    def cs_Space__RefreshAoiEntityListToClient(self, eid, missing):
+        """The client has lost entities (GGameController.CheckRequestEntity): when many come at once, soon after
+        a travel, some do not get created. It wants them again."""
+        for who in missing:
+            if who.encode() in self.in_space:
+                self.call("area_create_entity", self.in_space[who.encode()])
 
     # ---- server-side PlayerAvatar ----
     def cs_Map__InteractPin(self, eid, pin, *rest):
@@ -587,15 +691,146 @@ class GateSession:
             self.log(f"fast travel to {pin}: no such place in runtime/tables/DestinationMapData.json (tools/tables.py)")
 
     def cs_Space__OnTeleportDone(self, eid, *rest):
-        """The player stands in the new space, after the login too."""
+        """The player stands in the new space, after the login too, or in another spot of the same one."""
+        self.arrived = True
+        if self.filled == self.space_id:
+            return
+        self.filled = self.space_id
+        self.rewards.new_day()  # the client leaves out the chests when the player has opened enough of them today
+        self.join_scripts()
         self.show_people()
+        self.enemies.arrive()
+        self.combat.arrive()
+
+    def cs_Destination__OnInteractDestEntity(self, eid, key, kind, *rest):
+        """The player has opened a chest or touched a butterfly (OfflineTreasureBoxData), and the client has
+        removed it. A chest is back after removePickedAvatarTime (600 s), a butterfly (-1) never."""
+        box = game_table("Ets2Data/OfflineTreasureBoxData").get(str(key))
+        if kind != 1 or box is None:  # UConst.DestClientEntityType: 1 NORMAL_BOX, 2 COLLECTION, 3 COLLECT_DESTRUCTIBLE
+            return
+        wait = box["removePickedAvatarTime"]
+        if wait > 0:
+            self.set_attr(eid, ["Destination_normalBoxCDData", key], int(time.time()) + wait)
+            asyncio.get_running_loop().call_later(wait, self.set_attr, eid, ["Destination_normalBoxCDData", key], None)
+        else:
+            self.avatar["collected"] = sorted({*self.avatar.get("collected", []), key})
+            DB.save()
+            self.set_attr(eid, ["Destination_offlineBoxRecord", key], 1)
+        self.rewards.open_box(box)
+
+    def cs_Backpack__ChangeArtifactFragmentIsNewFlag(self, eid, uid, *rest):
+        self.rewards.seen(uid)
+
+    def way_back(self, script="", key=""):
+        """Where a player comes back, position and yaw: the nearest spot that an area (OfflineLandMineData) names, or
+        else the one for everybody who falls out of the place (fallRebornPos)."""
+        area = game_table("Ets2Data/OfflineLandMineData").get(script, {}).get(key, {})
+        spots = [spot["landminePos"] for spot in area.get("revivePosList", [])]
+        if spots:
+            return min(spots, key=lambda p: math.dist(p, area["position"])), math.radians(area.get("teleportAngle", 0.0))
+        *to, yaw = game_table("SpaceData").get(str(self.spaceno), {}).get("fallRebornPos", [*SPAWN, 0.0])
+        return to, yaw
+
+    def cs_ClientOfflineLogic__OnLeaveVolumeAfterTime(self, eid, script, key, *rest):
+        """The player has been in deep water, in an abyss or out of bounds for too long: this is a death."""
+        self.combat.fall(*self.way_back(script, key))
+
+    def cs_ClientOfflineLogic__OnLeaveVolumeAfterTimeTeleport(self, eid, script, key, *rest):
+        """The same, but an area of this kind only brings the player back."""
+        self.teleport(*self.way_back(script, key))
+
+    def cs_AvatarLogin__OnM1VideoEnd(self, eid, *rest):
+        """The narrated intro of the first mission is over."""
+        self.set_props(self.avatar_id, {"AvatarLogin_isM1VideoEnd": True})
+
+    def cs_AvatarLogin__SelectAvatarFeature(self, eid, body_type, voice, pronoun):
+        """The arrow of the body type and voice screen (LoginManager.OnCreateBodyDone)."""
+        chosen = {"bodyType": body_type, "voice": voice, "pronoun": pronoun}
+        self.avatar.update(chosen)
+        self.avatar.setdefault("pub_info", {}).update(chosen)
+        DB.save()
+        self.set_props(self.avatar_id, chosen)
+        if self.avatar.get("login_step") == LOGIN_STEP_M1 and self.step < 0:
+            self.next_step()
+
+    def cs_Space__OnTeleportDoneSec(self, eid, *rest):
+        if self.avatar.get("login_step") == LOGIN_STEP_M1 and self.step < 0:
+            if self.avatar.get("prologue_step"):
+                self.resume(self.avatar["prologue_step"])
+            else:
+                self.entity_call("OpenUIFromEts", "CreateRoleFastUI", 0, {}, eid=self.avatar_id)
+        elif self.equipped and not game_table("SpaceData").get(str(self.spaceno), {}).get("NonCombatArea"):
+            self.arm()
+            self.draw(self.slot or next(iter(self.equipped)))
+        else:  # nobody has a weapon in his hands in Haven
+            self.ammo = {}
+        # DRGATE_CALLS: [[method, args...], ...] sent to the player once it is in the place, for experiments
+        for name, *args in json.loads(os.environ.get("DRGATE_CALLS") or "[]"):
+            self.entity_call(name, *args, eid=self.avatar_id)
+
+    def cs_SuperAbility__OnExitTransform(self, eid, *rest):
+        self.abilities.leave()
+
+    def cs_Role__SwitchRole(self, eid, role, *rest):
+        """CHARACTERS -> SELECT."""
+        self.characters.take(role)
 
     def cs_State__GetStateDataFromClient(self, eid, who, *rest):
         """The client asks for the states of an entity it has created (EntityState.RequestInitServerStateData).
         The characters of a place are in the state Interact: only there idleAnim and showWeapon apply."""
-        if who.encode() in self.people:
+        if who.encode() == self.avatar_id:  # without an answer he is in no state at all, and cannot use an ability
+            self.entity_call("State.SyncStateData", who, {"activeStateKeys": ["LowerIdle", "UpperIdle"], "activeStateParams": {},
+                                                          "suspendStateKeys": [], "suspendStateParams": {}}, eid=self.avatar_id)
+        elif who.encode() in self.monsters:
+            self.monster_state(eid, who.encode())
+            self.enemies.ready(who.encode())
+        elif who.encode() in self.people:
             self.entity_call("State.SyncStateData", eid.decode(), {"activeStateKeys": ["LowerIdle", "Interact"], "activeStateParams": {},
                                                                   "suspendStateKeys": [], "suspendStateParams": {}}, eid=who.encode())
+
+    def cs_Perception__UpdateCandidateDataPacked(self, eid, who, flags):
+        """What an enemy sees, whenever it changes (NonPlayerPerceptionComponent)."""
+        if enemy := self.enemies.find(eid):
+            enemy.sees = flags
+
+    def cs_Revive__ReqSyncKillInfo(self, eid, *rest):
+        self.combat.report()
+
+    def cs_Revive__Revive(self, eid, *rest):
+        """The player is dead and has tapped the screen."""
+        self.combat.revive()
+
+    def cs_SpaceDrop__PickDrops(self, eid, uids, *rest):
+        """The player has walked over something that an enemy has left."""
+        for uid in uids:
+            self.rewards.pick_up(uid)
+
+    def cs_Backpack__CheckNewEquip(self, eid, uid, *rest):
+        self.rewards.seen(uid)
+
+    def cs_ItemBreakDown__BreakDownEquip(self, eid, uid, *rest):
+        self.rewards.break_down([uid])
+
+    def cs_ItemBreakDown__BreakDownMultiItem(self, eid, items, weapons, artifacts, stickers, modules, *rest):
+        """The player dismantles what he has marked in the inventory. Weapons and artifacts come as [bag, uid]. The
+        answer closes the dialog; the screen of the weapon mods only takes note of it when it names nothing else."""
+        equips = [uid for _, uid in [*weapons, *artifacts]]
+        self.rewards.break_down([*equips, *modules])
+        self.entity_call("Backpack.VerifyBreakDownMultiItem", True, {"items": [], "equips": equips}, eid=self.avatar_id)
+
+    def cs_Backpack__PutOn(self, eid, uid, role, *rest):
+        """The player has chosen another weapon (character screen, RoleComponent.RequestSwitchRoleWeapon)."""
+        self.rewards.put_on(uid, role)
+
+    def cs_Interact__PreGetInteractChoiceList(self, eid, *rest):
+        """The player has come near something: what can be done with it? The client adds the choices of
+        its Interact_cfgs by itself; the list is for more, such as those of a mission. Until the answer
+        there is no prompt."""
+        self.entity_call("InteractAvatar.OnReciveInteractChoiceList", eid.decode(), [], 0, eid=self.avatar_id)
+
+    def cs_Interact__OnInteractEnd(self, eid, choice, *rest):
+        """The player has chosen something (an InteractData key). The answer lets the client open its panel."""
+        self.entity_call("InteractAvatar.OnInteractAct", choice, eid.decode(), eid=self.avatar_id)
 
     def cs_Season__SetShowedSeason(self, eid, *rest):
         """The start screen of the season has opened (SeasonS4Component.PopSeasonHud). It comes back
@@ -604,13 +839,50 @@ class GateSession:
         DB.save()
         self.set_props(eid, {"Season_showedSeasonID": SEASON})
 
+    def cs_Guide__RecordGuidanceProgress(self, eid, guide, *rest):
+        """The player has followed a guide (GuideInfo), such as the first look at the Black Market.
+        The client shows it again until it is in Guide_triggeredTutor."""
+        self.avatar["guides"] = sorted({*self.avatar.get("guides", []), guide})
+        DB.save()
+        self.set_props(eid, {"Guide_triggeredTutor": dict.fromkeys(self.avatar["guides"], True)})
+
     def cs_System__ClientPing(self, eid, ts, *rest):
         """PlayerSystemComponent: without PlayerSystem.ClientPong(ts) the client counts the link as dead
         (IsTimeOut, DISCONNECT_CHECK_TIME) and shows "Network unstable" (error 11250)."""
         self.entity_call("PlayerSystem.ClientPong", ts, eid=eid)  # client-side component name
 
     def cs_System__ClientKeepAlive(self, eid, *rest):
-        pass
+        """Once a second. DRGATE_CONSOLE names a file for experiments with a running game: each line appended to it is
+        ["call", method, args...], ["props", {...}], ["attr", [property, ..., field], value]
+        or ["create", class, {...}, [x, y, z]] for the player."""
+        path = os.environ.get("DRGATE_CONSOLE")
+        if not path or not self.avatar_id or not os.path.exists(path):
+            return
+        with open(path, encoding="utf-8") as f:
+            f.seek(self.console_at)
+            lines = f.readlines()
+            self.console_at = f.tell()
+        for line in filter(str.strip, lines):
+            try:
+                kind, *args = json.loads(line)
+                if kind == "call":
+                    self.entity_call(args[0], *args[1:], eid=self.avatar_id)
+                elif kind == "props":
+                    self.set_props(self.avatar_id, args[0])
+                elif kind == "attr":
+                    self.set_attr(self.avatar_id, *args)
+                elif kind == "reload":  # this file or prologue.py has changed: go on with the new code
+                    importlib.reload(prologue)
+                    module = sys.modules[type(self).__module__]
+                    keep = {k: getattr(module, k) for k in ("LOGF", "LOGIN_KEY")}
+                    importlib.reload(module).__dict__.update(keep)
+                    self.__class__ = getattr(module, type(self).__name__)
+                elif kind == "create":
+                    self.log(f"console: created {self.create_in_space(*args).decode()}")
+                else:
+                    self.console(kind, args)
+            except (ValueError, KeyError, TypeError, IndexError) as e:
+                self.log(f"console: {line.strip()[:80]}: {e!r}")
 
     def cs_AccountName__FetchNames(self, eid, sex, only_random, language):
         """Character creation asks for suggested names (LoginManager.FetchNames). The reply is
@@ -711,6 +983,25 @@ class GateSession:
         """Change properties of an entity the client already has; its listeners (AddPropertyNotify) run."""
         self.call("update_aoi_props", aoi_prop(self.guids[eid], props))
 
+    def set_attr(self, eid, path, value, oper=None):
+        """Change one field inside a property: path is [property, ..., field]. Listeners of the field run
+        (custom_property_notify), which those of the property do not (PropItem.path). In a map, the field is a key,
+        which can be new, and None deletes it."""
+        *path, name = path
+        item = prop_field(value, name, element=False) + b"".join(pb_field(6, prop_value(p)) for p in path)
+        if value is None:
+            item = pb_field(1, PROP_DELETE) + item
+        elif oper:
+            item = pb_field(1, oper) + item[2:]
+        self.call("update_aoi_props", pb_field(1, self.guids[eid]) + pb_field(3, item))
+
+    def set_map(self, eid, name, value):
+        """Replace a map property. The client runs the callbacks of the map itself (on_modify, such as
+        PlayerAvatar._OnChangeJoinEtsData) only when one entry changes, so the last one follows on its own."""
+        self.set_props(eid, {name: value})
+        for key in list(value)[-1:]:
+            self.set_attr(eid, [name, key], value[key])
+
     def account_login(self):
         """Server side of the account login. First Account.AllowLoginNow(timestamp, zone,
         isFullLogin): it sets the server time zone (TimeUtil.UpdateServerTimezone, a pytz name; the
@@ -765,7 +1056,35 @@ PROP_LIST, PROP_DICT = 44, 45  # PropItem.oper values the client converts to lis
 
 # PropItem.oper that assigns an entity property (switch at libGame.so+0x3012f30), by value type:
 # 6 int, 7 float, 8 str (an int sent with 8 arrives as str), 9 area_list, 10 area_map.
-PROP_INT, PROP_FLOAT, PROP_STR, PROP_ALIST, PROP_AMAP = 6, 7, 8, 9, 10
+# With PropItem.path (the name of a map property) they set one entry of the map, 4 deletes it, and 3 empties the map.
+PROP_INT, PROP_FLOAT, PROP_STR, PROP_ALIST, PROP_AMAP, PROP_DELETE = 6, 7, 8, 9, 10, 4
+
+
+def prop_read(b):
+    """The Python value of a PropItem (the inverse of prop_item)."""
+    f = pb_parse(b)
+    if f.get(1, [0])[0] in (PROP_LIST, PROP_DICT):
+        items = pb_parse(f[4][0]).get(2, []) if 4 in f else []
+        if f[1][0] == PROP_LIST:
+            return [prop_read(i) for i in items]
+        return {prop_scalar(pb_parse(i)[2][0]): prop_read(i) for i in items}
+    return prop_scalar(f[3][0]) if 3 in f else None
+
+
+def prop_scalar(b):
+    """The Python value of a PropValue (the inverse of prop_value)."""
+    f = pb_parse(b)
+    if 1 in f:
+        v = f[1][0]
+        return v - (1 << 64) if v >> 63 else v
+    if 2 in f or 3 in f:
+        v = f[2][0] if 2 in f else f[3][0]
+        if isinstance(v, (bytes, bytearray)):
+            return struct.unpack("<f" if len(v) == 4 else "<d", v)[0]
+        return struct.unpack("<f", struct.pack("<I", v))[0] if 2 in f else struct.unpack("<d", struct.pack("<Q", v))[0]
+    if 4 in f:
+        return bytes(f[4][0]) if 7 in f else f[4][0].decode(errors="replace")
+    return None
 
 
 def prop_oper(v):
@@ -817,8 +1136,9 @@ def aoi_prop(guid, props):
     return pb_field(1, guid) + b"".join(pb_field(3, prop_field(v, k, element=False)) for k, v in props.items())
 
 
-# The weapons of a role when the user has no RoleData table (those of 108, Estela)
-DEFAULT_WEAPONS = ["aw02b03", "aw16b01"]
+# The weapons of a role when the user has no RoleData table (those of 308, Wolf: a broken auto rifle and
+# a broken grenade launcher, as a new player starts)
+DEFAULT_WEAPONS = ["aw01c02", "aw13c02"]
 
 
 def weapon_record(uid, weapon_id, now):
@@ -826,25 +1146,31 @@ def weapon_record(uid, weapon_id, now):
     a new level 1 weapon without perks."""
     return {"uid": uid, "weaponID": weapon_id, "level": 1, "exp": 0, "enhanceLevel": 0, "fixPerk": "",
             "masterWorkPerk": "", "catalystPerk": "", "gotTime": now, "isNew": 0, "isFocus": False,
-            "isSpare": False, "equipTime": now, "bulletNum": 0, "bulletNumMask": 0, "ammoNum": 0, "score": 0,
+            "isSpare": False, "equipTime": now, "bulletNum": 30, "bulletNumMask": 0, "ammoNum": 180, "score": 0,
             "dyeColor": 0, "perkList": [], "canSelectFixPerkList": [], "canSelectPerkList": [], "enhanceCost": {},
             "moduleDict": {}, "perkLevel": [], "resonancePerk": {}, "exoticResonance": {}, "perkEchoLevel": 0}
 
 
-def loadout(roleid, reliquary):
+def weapon_slot(weapon_id, default=1):
+    """WeaponData's energyType: 1 kinetic, 2 energy."""
+    return "energy" if combat.table("WeaponData").get(weapon_id, {}).get("energyType", default) == 2 else "kinetic"
+
+
+def loadout(roleid, reliquary, ids=()):
     """The role and its two weapons, for the character screen (Ghost -> CHARACTERS).
     Role_roleData[roleId].equips and Equip_weaponUid map a slot (UConst.EQUIP_SLOT_KINETIC "kinetic",
     EQUIP_SLOT_ENERGY "energy") to a weapon uid; Backpack_weaponData holds the weapons by uid.
-    The weapons are those of the role's trial version in RoleData ("g" + reliquary: Slot1Weapon,
-    Slot2Weapon); WeaponData's energyType says the slot (1 kinetic, 2 energy)."""
+    The weapons are the role's own in RoleData ("h" + reliquary: Slot1Weapon, Slot2Weapon), or else those
+    of its trial version ("g" + reliquary), unless given (ids)."""
     role, now = f"h{reliquary}", int(time.time())
-    trial = game_table("RoleData").get(f"g{reliquary}", {})
-    ids = [trial[k] for k in ("Slot1Weapon", "Slot2Weapon") if k in trial] or DEFAULT_WEAPONS
+    roles = game_table("RoleData")
+    for key in (f"h{reliquary}", f"g{reliquary}"):
+        ids = ids or [roles.get(key, {})[k] for k in ("Slot1Weapon", "Slot2Weapon") if k in roles.get(key, {})]
+    ids = ids or DEFAULT_WEAPONS
     weapons, equips = {}, {}
     for n, weapon_id in enumerate(ids):
-        energy = game_table("WeaponData").get(weapon_id, {}).get("energyType", n + 1)
-        slot = "energy" if energy == 2 else "kinetic"
-        uid = f"{roleid}w{n + 1}"
+        slot = weapon_slot(weapon_id, n + 1)
+        uid = f"{roleid}{role if role != characters.WOLF else ''}w{n + 1}"
         weapons[uid] = weapon_record(uid, weapon_id, now)
         equips.setdefault(slot, uid)
     return {"Backpack_weaponData": weapons, "Equip_weaponUid": equips,
@@ -852,11 +1178,73 @@ def loadout(roleid, reliquary):
                                      "dresses": {}, "showHelmet": True, "isNew": False}}}
 
 
+LOG_ARG = int(os.environ.get("DRGATE_LOG_ARG", "80"))  # characters of each argument in the log
 SEASON = int(os.environ.get("DRGATE_SEASON", "6"))  # see GateSession.avatar_login
 
-# No table of the client says where a character looks. They look at the nearest fast travel pin, where
-# visitors come from, except for these (prefabID: degrees, 0 = north):
-NPC_YAW = {"n2100": 180.0, "n2138": 180.0}  # Radegast and Morgran: the throne faces south
+# Where the characters look, in degrees (0 = north, 90 = east), read from the client's own copy of the level scripts
+# (Edit.localDirection in NewHaven_npcLayout, LvCtrl_veridia, test_jsc_city_POI_npc). Others look at the nearest pin.
+NPC_YAW = {"n2050": -172, "n2060": 176, "n2070": 143, "n2100": -175, "n2120": -49, "n2133": 180, "n2135": -132,
+           "n2138": -175, "n2139": 82, "n2146": -110, "n2147": -22, "n2217": 133,  # Haven
+           "NPC_Kris": 2, "n2110": 160, "n2333": -160, "n2372": -67, "n2373": -50, "n2374": -51, "n2375": 45,
+           "n2376": 180,  # Red Sea Rift
+           "n2080": -170, "n2090": -92, "n2169": 140, "n2170": 108, "n2171": -70, "n2172": 79, "n2173": -36,
+           "n2174": 152, "n2175": -6, "n2176": 163, "n2177": 144, "n2194": 135}  # Jiangshi
+
+# The names of a character's own animations begin with this (AnimActOnFace, NPCItem; mostly the name of the
+# skeleton in BaseModel). The others stand as NpcPrefab says.
+NPC_MOVES = {"n2050": "drifter_stand", "n2060": "eris_stand", "n2070": "skorri_stand", "n2080": "muying_stand",
+             "n2090": "ayuela_stand", "n2100": "radegas_sit", "n2110": "saladin_stand", "n2120": "kevarrh_stand",
+             "n2133": "speaker_stand", "n2135": "bazinet_stand", "n2146": "daria26_stand", "n2147": "mishra_stand",
+             "n2175": "child_stand", "n2197": "thintank_stand", "n2198": "xander_stand", "n2217": "donovan_stand",
+             "n2333": "shara_stand"}
+
+
+def npc_moves(prefab_id, idle):
+    """What a character does while it waits and while one talks to it (NPCInteractComponent)."""
+    name = NPC_MOVES.get(prefab_id)
+    if name is None:
+        return {"idleAnim": idle}
+    return {"idleAnim": name + "_idle", "idleAnim1": name + "_idle1", "idleAnim2": name + "_idle2",
+            "stand_interaction": name + "_interaction", "stand_interaction_idle": name + "_interaction_idle",
+            "stand_interaction_exit": name + "_interaction_exit"}
+
+
+# What one can do with a character: prefabID -> (InteractData key, PanelJumpLogic key). The client has the texts and
+# the panels, but not who offers what. That is matched by the names in the two tables, by the names of the voice
+# lines and by the character's functionType on the map. show_people adds the duel (130).
+NPC_CHOICES = {
+    "n2050": [(132, "EnterCardShop"), (158, "BlackMarketerInteractive")],  # Wu Ming: Card Vendor, Black Market
+    "n2060": [(180, "Vendor_ARTIFACT")],  # Saoirse: Artifact Institute
+    "n2080": [(77, "RenownReward_JSM")],  # Mu Ying: Your Reputation (Jiangshi)
+    "n2100": [(39, "")],  # Lord Radegast: Talk (a guess)
+    "n2120": [(13, "ActivityPanel_PVE_Strike")],  # Kevarrh: Strike Entrance
+    "n2133": [(131, "CheckCardCompetitorLevel")],  # the Speaker: View Duelist Level
+    "n2135": [(114, "Vendor_WEAPON")],  # Bazinet: Decrypt Engrams
+    "n2138": [(63, "ActivityPanel_PVE_AzrimsPrey")],  # Morgran: Morgran's Prey
+    "n2139": [(50, "ActivityPanel_PVE_DC_Total"), (56, "Vendor_DC")],  # Xur: Enter the Realm of the IX, Paraverse
+    "n2146": [(119, "Exchange_FISH"), (118, "ExchangeFishUI"), (155, "FishLevelUI"),
+              (156, "FishSkillUI")],  # Pandora-7: Fishing Supplies, Exchange Fish, Fishing Level, Fishing Ability
+    "n2177": [(122, "Vendor_TREASURE_BEACON")],  # Ata: Specialty Exchange
+    "n2217": [(135, "Vendor_TROVE")],  # Donovan-17: Donovan's Exchange
+    "n2333": [(77, "RenownReward1")],  # Shira: Your Reputation (Red Sea Rift)
+    "n2373": [(122, "Vendor_TREASURE_BEACON_REDSEA")],  # Ahmed: Specialty Exchange
+}
+
+
+def interact_cfg(choice, panel):
+    """An element of an entity's Interact_cfgs: a choice (InteractData key) and the panel it opens."""
+    return {"interactID": choice, "num": -1, "interactResult": {"haveInteractResult": bool(panel), "jumpToPanelID": panel}}
+
+
+# DRGATE_PROLOGUE=1: new players play the first mission before the role screen (server/prologue.py,
+# docs/prologue.md). It needs the game's tables in runtime/tables.
+PROLOGUE = os.environ.get("DRGATE_PROLOGUE", "0") == "1"
+
+# The player's properties that say which parts of a place's level scripts the client creates by itself
+# (GateSession.join_scripts), and the tables with the entities of the last two.
+PLACE_MAPS = {"joinEtsData": None,
+              "ClientOfflineLogic_offlineAudioDataMap": "Ets2Data/OfflineAudioPrefabData",
+              "ClientOfflineLogic_landmineByVolumeMap": "Ets2Data/OfflineLandMineData"}
 
 # Where the player appears with DRGATE_SPACENO (x, y, z; y is up). The default is a spot on the
 # ground of space 100101.
@@ -864,6 +1252,11 @@ SPAWN = [float(v) for v in os.environ.get("DRGATE_SPAWN", "-31,6,110").split(","
 
 # The game's data tables as JSON, from the user's own copy: tools/tables.py DUMP NAME --out runtime/tables
 TABLES = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "runtime", "tables")
+
+
+def pb_float(v):
+    """The value of a float field as pb_parse gives it."""
+    return struct.unpack("<f", v if isinstance(v, bytes) else struct.pack("<I", v))[0]
 
 
 def game_table(name):
@@ -876,8 +1269,10 @@ def game_table(name):
 
 
 # UConst.AvatarLoginStep: M1 10, M2 20, M2Done 29 (opens the role screen), Done 30. The tutorial
-# steps are not emulated: characters start as M2Done.
-LOGIN_STEP_M2DONE, LOGIN_STEP_DONE = 29, 30
+# steps are not emulated: characters start as M2Done (but see PROLOGUE).
+LOGIN_STEP_M1, LOGIN_STEP_M2DONE, LOGIN_STEP_DONE = 10, 29, 30
+DEFAULT_PREFAB = "a803"  # what the role screen sends for body type 0
+PROLOGUE_M1 = 602201  # DungeonData: the first mission (docs/prologue.md)
 
 
 def new_roleid():
@@ -890,7 +1285,7 @@ def new_roleid():
 # The client's calls arrive by index, so every method the emulator handles must be in RPC_NAMES or
 # its handler never runs (a fresh setup has no runtime/rpc_names.json; issue #1).
 RPC_NAMES.update({rpc_index(n[3:].replace("__", ".")): n[3:].replace("__", ".")
-                  for n in vars(GateSession) if n.startswith("cs_")})
+                  for n in dir(GateSession) if n.startswith("cs_")})  # dir: with those of Prologue
 
 
 class GateDb:
@@ -927,7 +1322,8 @@ class GateDb:
         (body, face, hair, name). With an empty list and isFullLogin, client 1.4 asks for a
         character without a name by itself (issue #29)."""
         if not self.data["avatars"]:
-            self.add_avatar({"roleid": str(new_roleid()), "name": "", "login_step": LOGIN_STEP_M2DONE})
+            self.add_avatar({"roleid": str(new_roleid()), "name": "",
+                             "login_step": LOGIN_STEP_M1 if PROLOGUE else LOGIN_STEP_M2DONE})
 
     def add_avatar(self, avatar):
         self.data["avatars"][avatar["roleid"]] = avatar
@@ -1001,3 +1397,9 @@ class GateUdp(asyncio.DatagramProtocol):
                 if s.snd_buf:
                     s.flush()
                 s.keepalive()
+                try:
+                    s.enemies.tick()
+                    s.combat.tick(time.monotonic())
+                    s.abilities.tick(time.monotonic())
+                except Exception as e:  # keep the emulator running
+                    s.log(f"enemies: error {type(e).__name__}: {e}")

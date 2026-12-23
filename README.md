@@ -66,7 +66,7 @@ python -I server\drserver.py --port 47000
 .\loader\run.ps1 --server 47000
 ```
 
-Useful options: `--run-seconds N`, `--capture-frame N`, `--tap SEC,X,Y`, `--log-level 3`, `--debug`.
+Useful options: `--touch-keys` (WASD, Space, E... press the touch buttons, see `docs/window.md`), `--run-seconds N`, `--capture-frame N`, `--tap SEC,X,Y`, `--log-level 3`, `--debug`.
 Do not press **"Repair Game"** in the launcher: it would delete the game's resources.
 
 ## Contributing

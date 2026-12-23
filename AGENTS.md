@@ -39,7 +39,7 @@ rewrite), and `server/drserver.py` emulates the online services locally.
 
 | Path | What |
 |---|---|
-| `loader/src/` | `drloader`, C17 built with clang. `main.c` options, `elf.c` loader, `shim_*.c` bionic on Win32, `jni.c` fake JVM, `android_app.c` activity lifecycle and Java handlers, `sdk.c` NetEase SDK stand-ins, `gate_key.c` the emulator's gate login key (`--server` only), `vulkan.c`, `window.c`, `input.c`, `audio_sl.c`, `vfs.c`, `crash.c`, `debugger.c` |
+| `loader/src/` | `drloader`, C17 built with clang. `main.c` options, `elf.c` loader, `shim_*.c` bionic on Win32, `jni.c` fake JVM, `android_app.c` activity lifecycle and Java handlers, `sdk.c` NetEase SDK stand-ins, `gate_key.c` the emulator's gate login key (`--server` only), `vulkan.c`, `window.c`, `input.c`, `audio_sl.c`, `cclive.c` and `video_player.c` the game's videos (docs/login_video.md), `vfs.c`, `crash.c`, `debugger.c` |
 | `loader/run.ps1` | Builds (if needed) and runs the loader against `dump/` with `runtime/` as the writable layer |
 | `server/` | Local emulator. `drserver.py`: TLS with its own CA, HTTP routes (`route()`), patch files from the dump, login server. `gate.py`: the game server (UDP/KCP, handshake, RPC, session key) |
 | `tools/` | Python analysis scripts (disassembly, xrefs, dex strings, read-only memory search, Python code-object dump and disassembler with the rebuilt opcode table, the game's data tables, native Python method tables, embedded protobuf descriptors, ETW/pktmon packet extraction, KCP session decoder) |
@@ -71,7 +71,7 @@ python -I server\drserver.py --port 47000 --log runtime\server.log
 - Logs: `runtime/drloader.log` (loader and game output), `runtime/server.log` (emulator).
 - `--capture-frame N` writes `runtime/frame_N.bmp`; `--capture-at SEC` (repeatable) captures the
   first frame after SEC seconds instead. Look at it to see where the game is.
-- Other options: `--log-level 3|4`, `--strict`, `--trace-fs`, `--trace-vk`, `--debug`,
+- Other options: `--touch-keys`, `--log-level 3|4`, `--strict`, `--trace-fs`, `--trace-vk`, `--debug`,
   `--break-sym SYM`, `--probe-list LIB+0xOFF`, `--no-init`, `--no-run`, `--width/--height`,
   `--test-audio`, `--tap SEC,X,Y` (repeatable), `--trace-at LIB+0xOFF[@N]` (log registers at a
   native address, repeatable), `--crash-dump-alloc` (save the private allocation a crash happens in).
@@ -122,12 +122,8 @@ start, so two people do not do the same thing. Setup and task details: `CONTRIBU
 
 **Free (contributions welcome):**
 
-- **Text input** (`MessiahEditText`): typing in the game's text fields with the PC keyboard
-  (`loader/src/android_app.c`, `window.c`, `input.c`).
 - **Gamepads** (paddleboat): XInput controllers fed into the engine's controller support
   (`input.c`, new JNI handlers).
-- **Login video** (`CCLive`): at least report it finished cleanly; ideally play it (Media
-  Foundation).
 - **Announcements WebView**: close or fail it cleanly through the expected callbacks, or serve a
   local page from `server/drserver.py` (a new `route()`; that file is free except for the lines that
   start the gate).
@@ -158,5 +154,5 @@ live code objects, `tools/opmap.py` rebuilds NetEase's opcode numbering (CPython
 `tools/pydis.py` disassembles them and `tools/tables.py` prints the data tables (docs/port.md, M5
 step 12). The dump and everything made from it are the user's copy and stay in `runtime/`.
 
-Other open items: login video (`CCLive`), text input (`MessiahEditText`), gamepads (paddleboat),
+Other open items: gamepads (paddleboat),
 the announcements WebView, real Wwise audio once in game.

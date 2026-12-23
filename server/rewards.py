@@ -1,0 +1,440 @@
+"""What the player owns, and the rewards that add to it.
+
+The client has all the tables of the rewards, because it shows previews of them (runtime/tables, tools/tables.py):
+- DestBoxRewardData: which reward a chest or butterfly gives (entityRewardIndex in OfflineTreasureBoxData);
+- RewardDetail: the drops of a reward. dropID is an item, or a list in RewardDrop from which one is picked at a
+  time; dropWeight says how many; LV is the gear level of an artifact;
+- RewardControlData: how often a player can have a reward, on one day or at all;
+- ItemData, ItemTypeData, ItemClassData: what an item is, and in which bag it lies;
+- RoleTeamLevelData: the team XP that a level takes;
+- Artifact..., WeaponModule..., PerkDropData: what artifacts, weapon mods and weapons can be like, and what an
+  artifact is worth;
+- CombatSceneData: what the enemies of a place leave behind (rewardDrop).
+
+Most things are only a number: {item: how many}. Weapons, artifacts and weapon mods are records, each with an id of
+its own (uid). The character in the database keeps them. The client gets them as properties, and shows what has been
+added when it gets Item.OnReceiveItems."""
+import asyncio
+import collections
+import functools
+import math
+import random
+import time
+
+import combat
+import gate
+
+BAGS = {20: "bagCurrency", 40: "bagGrowMaterial", 50: "bagConsumeItem", 80: "bagPropTask", 120: "bagRoleFragment"}  # UConst.BackpackStruct
+WALLET = "glimmer", "primaryCurrency", "secondaryCurrency"  # UConst.ItemClass.CURRENCY_ITEM: Glimmer, Lumia Leaf, Silver
+TEAM_XP = "teamLevelExp"
+WEAPON, ARTIFACT, MOD = 30, 70, 100  # bags with records: the name in the database, the property, UConst.SendItemType
+RECORDS = {WEAPON: ("weapons", "weaponData", "bagWeapon", 2),
+           ARTIFACT: ("artifacts", "artifactFragmentData", "bagArtifact", 3),
+           MOD: ("mods", "weaponModuleData", "bagModule", 7)}
+BAG_OTHER = 1  # UConst.SendItemType of everything else
+COUNTS = {0: "lifeCounts", 1: "dailyCounts"}  # UConst.RewardRefreshType
+LATEST = 30  # places under LATEST ACQUISITIONS in the inventory
+# Bundles that the live server opened by itself ("Random Destination Weapon"). For the legendary one the game has a list
+# for each place (by the first four digits of its number); for the rare one we take every rare weapon except the two
+# broken ones that a new player starts with
+RARE_WEAPON, LEGENDARY_WEAPON, BROKEN = 5200130, 5200131, (30001402, 31013402)
+LEGENDARY = {1002: "Weapon_legend_explore_JSM", 1003: "Weapon_legend_explore_RS"}
+# RewardDrop has lists with one piece of heavy ammunition, and how likely it is: from 0.1 (Battle_01) to 1. The client
+# does not know which enemy has which one, so this choice is ours
+HEAVY_AMMO, AMMO_DROPS = 9000003, {"Normal": "Battle_01", "Elite": "Battle_02"}
+# What an artifact becomes when it is dismantled: ItemData.itemType of Artifactual Dust, the name of the reward; only the
+# golden ones (UConst.ItemQuality) have their rewardID as well
+DUST, DUST_REWARD, GOLDEN = 461, "Decomposition_Module_S4", 6
+
+
+@functools.lru_cache(None)
+def entry(table, key):
+    """One entry of a table that is too big to be read for every reward."""
+    return gate.game_table(table).get(str(key), {})
+
+
+@functools.lru_cache(None)
+def items():
+    """{item: (its class, its bag, how many of it a player can have)}"""
+    types, classes = gate.game_table("ItemTypeData"), gate.game_table("ItemClassData")
+    result = {}
+    for item, data in gate.game_table("ItemData").items():
+        cls = types.get(str(data.get("itemType")), {}).get("itemClass")
+        result[int(item)] = cls, classes.get(cls, {}).get("bagType"), data.get("possessItemLimit", 999999999)
+    return result
+
+
+@functools.lru_cache(None)
+def team_levels():
+    return {int(level): data for level, data in gate.game_table("RoleTeamLevelData").items()}
+
+
+def reward_level(level):
+    return team_levels().get(level, {}).get("rewardLevel", 1)
+
+
+@functools.lru_cache(None)
+def limit(reward):
+    """(controlId, how often, RewardRefreshType) of a reward; None if a player can always have it."""
+    for control, rewards in gate.game_table("RewardControlData").items():
+        if reward in rewards:
+            return int(control), rewards[reward]["limit"], rewards[reward]["refreshType"]
+
+
+def today():
+    """The number of the day. A day begins at 4:00 (SystemScheduleControlData: refreshTime 240, in minutes)."""
+    return int(time.time() - 4 * 3600) // 86400
+
+
+def weighted(choices, weight="weight"):
+    return random.choices(choices, [choice.get(weight, 1) for choice in choices])[0]
+
+
+def roll(reward, level):
+    """What a reward holds this time for a player of this team level: {(item, gear level): how many}."""
+    rank = reward_level(level)
+    drops, groups = [], collections.defaultdict(list)
+    for drop in entry("RewardDetail", reward).values():
+        low, high = drop.get("rankRange", (rank, rank))
+        if (drop.get("deprecated") or "dropID" not in drop or not low <= rank <= high
+                or not drop.get("levelS", level) <= level <= drop.get("levelE", level)):
+            continue
+        if "Group" in drop:
+            groups[drop["Group"]].append(drop)
+        elif random.random() < drop.get("Rate", 1.0):
+            drops.append(drop)
+    drops += [weighted(group, "Weight") for group in groups.values()]
+    found = collections.Counter()
+    for drop in drops:
+        number, gear = int(drop["dropWeight"] + random.random()), drop.get("LV")  # 0.15: in 15 of 100 cases
+        if drop["dropID"].isdigit():
+            found[int(drop["dropID"]), gear] += number
+        elif picks := list(entry("RewardDrop", drop["dropID"]).values()):
+            for pick in (weighted(picks) for _ in range(number)):
+                found[pick["itemID"], gear] += pick["item_count"]
+    return found
+
+
+def new_artifact(item, gear):
+    """An artifact with as many attributes as its quality allows (ArtifactTools.GetAttrNumByQuality), from the ones
+    of its slot. Their size depends on the gear level."""
+    data = next((a for a in gate.game_table("ArtifactModuleLaunchData").values() if a["itemID"] == item), None)
+    if data is None:  # such as an artifact of the player's choice
+        return None
+    pool = list(entry("ArtifactAttrPoolLaunchData", data["attrPoolID"]).values())
+    size = max((s for s in gate.game_table("ArtifactAttrIntervalRandomData").values() if s["level"] <= gear), key=lambda s: s["level"])
+    attrs = {}
+    while len(attrs) < data["quality"] - 2:
+        value = round(random.gauss(size["mid"], size["std"]))
+        attrs.setdefault(weighted(pool)["attributeID"], min(max(value, size["low"]), size["high"]))
+    return {"id": data["id"], "exp": 0, "level": gear, "enExp": 0, "enLevel": 0, "isNew": True, "lockFlag": False,
+            "randAttr": attrs, "fixAttr": {}, "gotTime": int(time.time()), "suitID": 0}
+
+
+def new_mod(item):
+    """A weapon mod: a perk, whose values are indexes into the ones of WeaponModuleSkillData, and an attribute from
+    each of its pools."""
+    data = next(m for m in gate.game_table("WeaponModuleData").values() if m["itemID"] == item)
+    perk = next(iter(entry("WeaponModuleSkillData", data["skillID"]).values()), {})
+    values = [int(random.choices(*zip(*perk["dropWeight"].items()))[0]) for key in ("value1", "value2") if key in perk]
+    attrs = [a for a in gate.game_table("WeaponModuleAttrData").values() if a["attrPoolID"] in data["attrPool"]]
+    return {"id": data["id"], "skillNum": 1, "skillValues": values, "refining": 1,
+            "attr": {weighted([a for a in attrs if a["attrPoolID"] == pool])["id"]: 1 for pool in data["attrPool"]},
+            "traitLevel": 0, "traitPerk": "", "getTime": int(time.time()), "usingWeapon": []}
+
+
+def new_weapon(item, gear):
+    """A weapon with random perks, one from each group of its AccPerk (PerkDropData)."""
+    weapon, data = next(((w, d) for w, d in combat.table("WeaponData").items() if d.get("itemID") == item), (None, {}))
+    if weapon is None:
+        return None
+    groups = [entry("PerkDropData", key).get("PerkDropGroup") for key, _ in data.get("AccPerk", [])]
+    perks = [weighted(group)["perkID"] for group in groups if group]
+    return dict(gate.weapon_record("", weapon, int(time.time())), level=gear, perkList=perks, isNew=1)
+
+
+def item_of(saved, record):
+    """The number in ItemData of a weapon, an artifact or a mod."""
+    if saved == "weapons":
+        return combat.table("WeaponData").get(record["weaponID"], {}).get("itemID")
+    table = "ArtifactModuleLaunchData" if saved == "artifacts" else "WeaponModuleData"
+    return next((data["itemID"] for data in gate.game_table(table).values() if data["id"] == record["id"]), None)
+
+
+def worth(artifact):
+    """What the level and the attributes of an artifact are worth in dust (EquipUtils.GetArtifactBreakDownExp), and its
+    quality."""
+    quality = next((a["quality"] for a in gate.game_table("ArtifactModuleLaunchData").values() if a["id"] == artifact["id"]), 0)
+    level = gate.game_table("ArtifactLevelExpLaunchData").get(str(quality), {}).get(str(artifact["level"]), {})
+    attrs = [int(points * entry("ArtifactAttrLaunchData", a).get("power", 1)) for a, points in artifact["randAttr"].items()]
+    return math.ceil((level.get("power", 0) + sum(attrs)) / 10) * 10, quality
+
+
+def dust(exp):
+    """So much of it in the three kinds that there are: {(item, None): how many}."""
+    kinds = [(data["clsParam"]["exp"], int(item)) for item, data in gate.game_table("ItemData").items() if data.get("itemType") == DUST]
+    found = collections.Counter()
+    for size, item in sorted(kinds, reverse=True):
+        found[item, None], exp = divmod(exp, size)
+    return +found
+
+
+def numbers(d):
+    """The database is JSON: its keys are texts."""
+    return {int(k) if isinstance(k, str) and k.isdigit() else k: v for k, v in d.items()}
+
+
+def bag_property(grids):
+    return {"grids": grids, "sortMode": 3, "usedCapacity": len(grids)}
+
+
+class Rewards:
+    """The belongings of a session's player."""
+    def __init__(self, session):
+        self.session = session
+        self.bags = {}  # what the client knows to be in them: {name: {item or uid: how many}}
+        self.moved = collections.defaultdict(list)  # what came or went since we last said so: {bag: [item or uid]}
+        self.ground = {}  # what lies there: uid -> item
+
+    def counts(self, kind):
+        """How often the player has had the rewards with a limit: {controlId: (times, the day of the last one)}."""
+        return self.session.avatar.setdefault("rewardCounts", {}).setdefault(kind, {})
+
+    def new_day(self, tell=True):
+        """Forget the daily counts of another day. The client holds on to the map in its property (RewardComponent.Init),
+        so we may change its entries, but not replace it."""
+        counts = self.counts("dailyCounts")
+        for control in [control for control, (_, day) in counts.items() if day != today()]:
+            del counts[control]
+            if tell:
+                self.session.set_attr(self.session.avatar_id, ["Reward_dailyCounts", int(control)], None)
+
+    def props(self, gear):
+        """The properties for the login. gear: those of the weapons that every character begins with (gate.loadout)."""
+        avatar = self.session.avatar
+        weapons = {uid: weapon for uid, weapon in gear["Backpack_weaponData"].items()
+                   if not {uid, weapon["weaponID"]} & {*avatar.get("gone", [])}}  # those he has dismantled
+        for role, equips in avatar.get("equips", {}).items():
+            for slot, uid in equips.items():
+                if role in gear["Role_roleData"] and (uid in weapons or uid in avatar.get("weapons", {})):
+                    gear["Role_roleData"][role]["equips"][slot] = uid
+        wallet, bags = {}, {name: {} for name in BAGS.values()}
+        for item, number in numbers(avatar.get("items", {})).items():
+            cls, bag, _ = items().get(item, (None, None, 0))
+            if cls in WALLET:
+                wallet[item] = number
+            elif bag in BAGS:
+                bags[BAGS[bag]][item] = number
+        props = {"Currency_currencyData": wallet, "Backpack_latestItems": avatar.get("latestItems", []),
+                 "TeamLevel_level": avatar.get("teamLevel", 1), "TeamLevel_exp": avatar.get("teamExp", 0),
+                 "TeamLevel_openLevel": max(team_levels(), default=1), "Reward_rewardLevel": reward_level(avatar.get("teamLevel", 1))}
+        for saved, name, bag, _ in RECORDS.values():
+            records = {**(weapons if saved == "weapons" else {}), **avatar.get(saved, {})}
+            props["Backpack_" + name] = {uid: {k: numbers(v) if isinstance(v, dict) else v for k, v in record.items()}
+                                         for uid, record in records.items()}
+            bags[bag] = dict.fromkeys(records, 1)
+        props.update({"Backpack_" + bag: bag_property(grids) for bag, grids in bags.items()})
+        self.bags = bags
+        self.new_day(tell=False)
+        props.update({"Reward_" + kind: {int(control): times for control, (times, _) in self.counts(kind).items()}
+                      for kind in COUNTS.values()})
+        return props
+
+    def open_box(self, box):
+        """The player has opened a chest or touched a butterfly (OfflineTreasureBoxData)."""
+        reward = entry("DestBoxRewardData", box.get("entityRewardIndex")).get("rewardID")
+        if reward:
+            self.give(reward)
+
+    def give(self, *rewards, **more):
+        """Roll these rewards, keep what they hold and show it. more: {reward: what it holds as well}."""
+        session, avatar, got = self.session, self.session.avatar, {}
+        found = collections.defaultdict(collections.Counter, more)
+        for reward in filter(self.allowed, rewards):
+            found[reward] += roll(reward, avatar.get("teamLevel", 1))
+        for reward, things in found.items():
+            shown = got[reward] = collections.defaultdict(list, {BAG_OTHER: collections.Counter()})
+            for (item, gear), number in things.items():
+                cls, bag, most = items().get(item, (None, None, 0))
+                if item in (RARE_WEAPON, LEGENDARY_WEAPON):
+                    picks = [(WEAPON, *self.random_weapon(item)) for _ in range(number)]
+                    shown[RECORDS[WEAPON][3]] += filter(None, [self.add_record(*pick) for pick in picks])
+                elif bag in RECORDS:
+                    shown[RECORDS[bag][3]] += filter(None, [self.add_record(bag, item, gear) for _ in range(number)])
+                elif cls == TEAM_XP:
+                    self.team_xp(number)
+                    shown[BAG_OTHER][item] += number
+                elif cls in WALLET or bag in BAGS:
+                    shown[BAG_OTHER][item] += self.add(cls, bag, item, number, most)
+                else:
+                    session.log(f"reward {reward}: {number} x item {item} ({cls}) left out")
+        gate.DB.save()
+        session.set_props(session.avatar_id, {"Backpack_latestItems": avatar.get("latestItems", [])})
+        self.tell()
+        got = {reward: {kind: dict(+things) if kind == BAG_OTHER else things for kind, things in shown.items()}
+               for reward, shown in got.items()}
+        if any(things for shown in got.values() for things in shown.values()):
+            session.entity_call("Item.OnReceiveItems", got, eid=session.avatar_id)
+
+    def allowed(self, reward):
+        """Count a reward that has a limit; False when the player has had it too often."""
+        control, most, refresh = limit(reward) or (None, 0, None)
+        if kind := COUNTS.get(refresh):
+            self.new_day()
+            times = self.counts(kind).get(str(control), (0,))[0] + 1
+            if times > most:
+                return False
+            self.counts(kind)[str(control)] = [times, today()]
+            self.session.set_attr(self.session.avatar_id, ["Reward_" + kind, control], times)
+        return True
+
+    def add(self, cls, bag, item, number, most):
+        """More of something that is only a number. Returns how many fit."""
+        owned = self.session.avatar.setdefault("items", {})
+        had = owned.get(str(item), 0)
+        if had < most:
+            owned[str(item)] = min(had + number, most)
+            if cls in WALLET:
+                self.session.set_attr(self.session.avatar_id, ["Currency_currencyData", item], owned[str(item)])
+                self.moved[bag].append(item)
+            else:
+                self.put(bag, BAGS[bag], item, owned[str(item)])
+            self.latest(item)
+        return owned.get(str(item), 0) - had
+
+    def add_record(self, bag, item, gear):
+        saved, name, grids, _ = RECORDS[bag]
+        record = {WEAPON: new_weapon, ARTIFACT: new_artifact, MOD: lambda item, gear: new_mod(item)}[bag](item, gear)
+        if record is None:
+            self.session.log(f"item {item}: nothing about it in runtime/tables (WeaponData, ArtifactModuleLaunchData)")
+            return None
+        record["uid"] = uid = gate.object_id().hex()
+        self.session.avatar.setdefault(saved, {})[uid] = record
+        if bag == WEAPON:
+            self.session.weapons[uid] = record
+        self.session.set_attr(self.session.avatar_id, ["Backpack_" + name, uid], record)
+        self.put(bag, grids, uid, 1)
+        self.latest(uid)
+        return uid
+
+    def put(self, bag, name, thing, number):
+        """So many of it are in that bag now; None: it is gone."""
+        grids = self.bags[name]
+        if number is None:
+            grids.pop(thing, None)
+        else:
+            grids[thing] = number
+        self.session.set_attr(self.session.avatar_id, ["Backpack_" + name, "grids", thing], number)
+        self.session.set_attr(self.session.avatar_id, ["Backpack_" + name, "usedCapacity"], len(grids))
+        self.moved[bag].append(thing)
+
+    def tell(self):
+        """The inventory looks at the bags again when we say what has changed in them."""
+        if self.moved:
+            self.session.entity_call("Backpack.BagItemChanged", dict(self.moved), eid=self.session.avatar_id)
+            self.moved.clear()
+
+    def break_down(self, uids):
+        """The player dismantles weapons and mods for what ItemData says (rewardID), and artifacts for dust."""
+        session, avatar, rewards, exp = self.session, self.session.avatar, [], 0
+        worn = {uid for equips in session.characters.equips.values() for uid in equips.values()}
+        for bag, (saved, name, grids, _) in RECORDS.items():
+            owned = avatar.setdefault(saved, {})
+            for uid in [uid for uid in uids if uid in self.bags[grids] and uid not in worn]:
+                record = owned.pop(uid, None)
+                if bag == WEAPON:
+                    weapon = session.weapons.pop(uid)
+                    if record is None:  # one that a character began with
+                        record = weapon
+                        avatar.setdefault("gone", []).append(uid)
+                more, quality = worth(record) if bag == ARTIFACT else (0, GOLDEN)
+                exp += more
+                if quality == GOLDEN:
+                    rewards.append(entry("ItemData", item_of(saved, record)).get("rewardID"))
+                self.put(bag, grids, uid, None)
+                session.set_attr(session.avatar_id, ["Backpack_" + name, uid], None)
+        avatar["latestItems"] = [thing for thing in avatar.get("latestItems", []) if thing not in uids]
+        self.give(*filter(None, rewards), **({DUST_REWARD: dust(exp)} if exp else {}))
+
+    def random_weapon(self, bundle):
+        """Which weapon it is, and its gear level: the highest one that fits the team level."""
+        picks = list(entry("RewardDrop", LEGENDARY.get(self.session.spaceno // 100, "Weapon_Legend")).values())
+        if bundle == RARE_WEAPON:
+            picks = [{"itemID": int(item)} for item, data in gate.game_table("ItemData").items()
+                     if data.get("itemType") in (300, 310) and data.get("quality") == 3 and int(item) not in BROKEN]
+        levels = [int(level) for level in combat.table("WeaponLevelAttr").get("3", {"1": {}})]
+        return weighted(picks)["itemID"], max(n for n in levels if n <= max(1, self.session.avatar.get("teamLevel", 1)))
+
+    # ---- what the enemies leave behind ----
+    def leave(self, prefab_id, position):
+        """An enemy has been killed there. The place says what it can have, and how likely that is."""
+        rank = "Normal" if combat.table("BasePrefab/MonsterPrefab").get(prefab_id, {}).get("numericTier", 1) == 1 else "Elite"
+        chances = combat.table("CombatSceneData").get(self.session.combat.scene, {}).get("rewardDrop", {}).get(rank, {})
+        for name, chance in chances.items():
+            if random.random() < chance:
+                if picks := list(entry("RewardDrop", name).values()):
+                    self.lay(weighted(picks)["itemID"], position)
+                else:
+                    self.give(name)
+        for ammo in entry("RewardDrop", AMMO_DROPS[rank]).values():
+            if random.random() < ammo.get("weight", 1.0):
+                self.lay(ammo["itemID"], position)
+
+    def lay(self, item, position):
+        """Something lies on the ground: an engram, or ammunition. The client throws it up and tells us when the
+        player walks over it (SpaceDropComponent)."""
+        uid, seconds = gate.object_id().hex(), entry("ItemData", item).get("destroyTime", 90)
+        x, y, z = position
+        self.ground[uid] = item
+        self.session.set_attr(self.session.avatar_id, ["SpaceDrop_dropData", uid], {
+            "itemID": item, "pos": [x, y + 1.0, z], "owner": self.session.avatar_id.decode(),
+            "destroyTime": time.time() + seconds})
+        asyncio.get_running_loop().call_later(seconds, self.remove, uid)
+
+    def remove(self, uid):
+        """It is gone. Returns what it was."""
+        item = self.ground.pop(uid, None)
+        if item:
+            self.session.set_attr(self.session.avatar_id, ["SpaceDrop_dropData", uid], None)
+        return item
+
+    def pick_up(self, uid):
+        item = self.remove(uid)
+        if item == HEAVY_AMMO:
+            self.session.more_ammo(3)
+        elif item:
+            self.give(entry("ItemData", item).get("itemArgs", {}).get("reward"))
+
+    def put_on(self, uid, role):
+        """The player takes another weapon into one of the two slots."""
+        weapon = self.session.weapons.get(uid, {}).get("weaponID")
+        if weapon is None:
+            return
+        if role in self.session.characters.equips:
+            self.session.characters.equip(role, gate.weapon_slot(weapon), uid)
+
+    def seen(self, uid):
+        """The player has looked at a new artifact or weapon in the inventory: its red dot goes."""
+        for saved, name in (("artifacts", "artifactFragmentData"), ("weapons", "weaponData")):
+            record = self.session.avatar.get(saved, {}).get(uid)
+            if record and record["isNew"]:  # it tells us twice
+                record["isNew"] = type(record["isNew"])(0)
+                gate.DB.save()
+                self.session.set_attr(self.session.avatar_id, ["Backpack_" + name, uid, "isNew"], record["isNew"])
+
+    def latest(self, thing):
+        old = [i for i in self.session.avatar.get("latestItems", []) if i != thing]
+        self.session.avatar["latestItems"] = old[1 - LATEST:] + [thing]
+
+    def team_xp(self, number):
+        avatar = self.session.avatar
+        level, xp = avatar.get("teamLevel", 1), avatar.get("teamExp", 0) + number
+        while level + 1 in team_levels() and xp >= team_levels()[level]["exp"]:
+            level, xp = level + 1, xp - team_levels()[level]["exp"]
+        more = level > avatar.get("teamLevel", 1)
+        avatar.update(teamLevel=level, teamExp=xp)
+        avatar.setdefault("pub_info", {})["teamLevel"] = level  # for the character list
+        self.session.set_props(self.session.avatar_id, {"TeamLevel_level": level, "TeamLevel_exp": xp,
+                                                        "Reward_rewardLevel": reward_level(level)})
+        if more:
+            self.session.set_props(self.session.avatar_id, self.session.combat.props())
