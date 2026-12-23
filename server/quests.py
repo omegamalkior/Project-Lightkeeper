@@ -54,6 +54,21 @@ class Quests:
     def active(self):
         return self.session.avatar.setdefault("quests", {})
 
+    def clear_inactive_selection(self):
+        avatar = self.session.avatar
+        selected = avatar.get("topTask")
+        if selected and str(selected) not in avatar.get("quests", {}):
+            del avatar["topTask"]
+
+    def can_guide(self, quest):
+        # Keep saved progress when a definition is temporarily unavailable.
+        saved = self.session.avatar.get("quests", {}).get(str(quest))
+        if (not isinstance(saved, dict) or type(saved.get("node")) not in (str, int)
+                or not isinstance(saved.get("done"), list)):
+            return False
+        flow = script(int(quest))
+        return bool(flow and saved["node"] in flow.get("NodeData", {}))
+
     def call(self, method, *args):
         self.session.entity_call(method, *args, eid=self.session.avatar_id)
 
@@ -80,6 +95,8 @@ class Quests:
         (doubles)."""
         self.people = {}
         self.fresh = set()  # quests to be announced
+        if not self.session.dungeon:
+            self.clear_inactive_selection()
         if not self.session.dungeon and not self.active() and str(FIRST) not in self.session.avatar.get("questsDone", {}):
             self.take(FIRST)
 
@@ -88,8 +105,9 @@ class Quests:
         if self.session.dungeon:
             return
         for quest in map(int, list(self.active())):
-            if not script(quest):
-                self.missing(quest)
+            if not self.can_guide(quest):
+                if not script(quest):
+                    self.missing(quest)
                 continue
             self.show_people(quest)
             self.start(quest, first=quest in self.fresh, recover=quest not in self.fresh)
@@ -143,7 +161,7 @@ class Quests:
                 # A terminal node cannot accept another arrival after a restart.
                 active.pop(key)
                 avatar["questsDone"] = {**avatar.get("questsDone", {}), key: 1}
-                avatar.pop("topTask", None)
+                self.clear_inactive_selection()
             gate.DB.save()
         except Exception:
             for name in fields:
@@ -168,10 +186,12 @@ class Quests:
         """The client gets the step the quest is at."""
         session, saved, node = self.session, self.active()[str(quest)], self.node(quest)
         session.set_attr(session.avatar_id, ["Task_taskData", quest], self.record(quest))
-        if quest not in self.told and not session.avatar.get("topTask"):
-            session.avatar["topTask"] = quest
         if quest not in self.told:
-            session.set_props(session.avatar_id, {"Task_topTask": session.avatar["topTask"]})
+            if not session.avatar.get("topTask"):
+                session.avatar["topTask"] = quest
+            # Announce the selection only after its own objective record.
+            if str(session.avatar["topTask"]) == str(quest):
+                session.set_props(session.avatar_id, {"Task_topTask": session.avatar["topTask"]})
             self.told.add(quest)
         if first:  # the banner with its name
             self.call("Task.AcceptTask", quest)
@@ -249,7 +269,7 @@ class Quests:
         """What the quests add to the choices of a character (InteractPlayerComponent.OnReciveInteractChoiceList)."""
         found = []
         for quest in map(int, self.active()):
-            if not script(quest):
+            if not self.can_guide(quest):
                 continue
             node = self.node(quest)
             if node["Type"] == "TaskTalk" and self.people.get(eid, "") in node["Param"]["npc"]["entity"]:
@@ -303,7 +323,7 @@ class Quests:
 
     def follow(self, quest):
         """The player wants to be brought to the step (its line on the screen, or its mark on the map)."""
-        if str(quest) not in self.active() or not script(quest):
+        if not self.can_guide(quest):
             return
         node = self.node(quest)
         people = characters()
@@ -323,6 +343,8 @@ class Handlers:
                 self.quests.finish(quest, node)
 
     def cs_Task__SetTopTask(self, eid, quest, *rest):
+        if quest and not self.quests.can_guide(quest):
+            return
         self.avatar["topTask"] = quest
         gate.DB.save()
         self.set_props(self.avatar_id, {"Task_topTask": quest})
