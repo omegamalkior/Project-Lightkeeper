@@ -176,7 +176,7 @@ class Combat:
         level = table("RoleTeamLevelData").get(str(self.session.avatar.get("teamLevel", 1)), {})
         self.recover(role)
         self.full = {"hp": float(level.get("baseHp", 250)), "shield": float(level.get("baseShield", 500))}
-        self.life = dict(self.full)
+        self.life = {"hp": 0.0, "shield": 0.0} if self.dead else dict(self.full)
         # finalValue: without it the client divides by 0 when the health changes
         return {**self.life, "maxhp": self.full["hp"], "maxshield": self.full["shield"],
                 "finalValue": {"maxHP": self.full["hp"], "maxShield": self.full["shield"]}}
