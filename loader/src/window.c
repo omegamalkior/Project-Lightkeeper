@@ -2,6 +2,7 @@
 // the engine receives, and the Vulkan bridge turns it into a VkSurfaceKHR.
 #include "common.h"
 #include <windows.h>
+#include <wchar.h>
 #include <windowsx.h>
 
 void input_touch(int action, float x, float y);
@@ -12,6 +13,31 @@ bool input_touch_key(unsigned vk, bool down);
 bool text_input_active(void);
 void text_input_char(uint32_t codepoint);
 void text_input_key(unsigned vk);
+
+// Keep launch buffers and stack probes off the normal window message path.
+static __declspec(noinline) void social_open(HWND owner) {
+    static HANDLE panel;
+    if (panel && WaitForSingleObject(panel, 0) == WAIT_TIMEOUT) return;
+    if (panel) { CloseHandle(panel); panel = NULL; }
+    wchar_t python[1024], script[1024], line[2200];
+    DWORD a = GetEnvironmentVariableW(L"LIGHTKEEPER_PYTHONW", python, 1024);
+    DWORD b = GetEnvironmentVariableW(L"LIGHTKEEPER_PANEL", script, 1024);
+    if (!a || !b || a >= 1024 || b >= 1024 || wcschr(python, '"') || wcschr(script, '"')) {
+        LOGE("social: missing or invalid panel paths");
+        return;
+    }
+    int n = swprintf(line, 2200, L"\"%ls\" -I -B \"%ls\" %llu %lu", python, script,
+                     (unsigned long long)(uintptr_t)owner, GetCurrentProcessId());
+    STARTUPINFOW si = { sizeof si };
+    PROCESS_INFORMATION pi = {0};
+    if (n < 0 || n >= 2200 || !CreateProcessW(python, line, NULL, NULL, FALSE,
+            CREATE_NO_WINDOW, NULL, NULL, &si, &pi)) {
+        LOGE("social: cannot open panel (%lu)", GetLastError());
+        return;
+    }
+    CloseHandle(pi.hThread);
+    panel = pi.hProcess;
+}
 
 static HWND g_hwnd;
 static HANDLE g_ready;
@@ -152,6 +178,13 @@ static LRESULT CALLBACK wndproc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
             game_scan[scan] = false;
             if (wp == VK_BACK || (!repeat && (wp == VK_RETURN || wp == VK_ESCAPE)))
                 text_input_key((unsigned)wp);
+            return 0;
+        }
+        // Text fields get first refusal. Only a fresh press outside a field
+        // opens Social. Its repeat and release are unowned by the game.
+        if (wp == VK_F7 && msg == WM_KEYDOWN && !repeat &&
+            GetEnvironmentVariableW(L"LIGHTKEEPER_ROLE", NULL, 0)) {
+            social_open(h);
             return 0;
         }
         if (!down) game_scan[scan] = false;
