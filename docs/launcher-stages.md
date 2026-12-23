@@ -15,6 +15,16 @@ python -I -B tools/tests/test_launch_stages.py
 
 The first command prints only fixed stage labels, flags, error numbers and counts. Keep the logs private. An absent observation means the supplied logs did not establish it. If the local HTTP records interleave, the tool counts ambiguous responses as unknown. A response code alone cannot establish that the game recognized a server.
 
+## Reading the result
+
+Use UTF-8 text with or without an initial byte-order mark. UTF-16 text with a byte-order mark also works, including Windows redirected output. A record over 256 KiB, including its line ending, breaks the sequence. The initial byte-order mark is outside the limit.
+
+- A directory request starts as unknown. Only an adjacent result, optionally separated by headers, can establish its status. If another request starts before the result, neither can claim it. A later, separate retry can still succeed.
+- The missing driver flag requires error number 2. Other numbers beginning with 2 have different meanings.
+- An update error must belong to its own patch record. A code belonging to an adjacent object or a nested detail does not identify the patch error.
+
+The tests use synthetic text and disposable files. They cover classification and file handling. A connection marker alone cannot verify entry into the world or completion of a mission. -A
+
 ## Locate the last observed stage
 
 | Entry evidence | What to check |
@@ -25,7 +35,7 @@ The first command prints only fixed stage labels, flags, error numbers and count
 
 The game can display the same error number at different stages. The startup banner does not count as an incoming connection. A log spanning multiple attempts cannot establish which connection belongs to a specific error.
 
-## Findings on an isolated 1.3 client
+## Historical findings on an isolated 1.3 client
 
 | Controlled observation | Result |
 | --- | --- |

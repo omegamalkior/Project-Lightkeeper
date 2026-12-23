@@ -70,6 +70,78 @@ class StartupTest(unittest.TestCase):
         self.assertIsNone(info["new_package"])
         self.assertEqual(info["directory"]["requests"], 0)
 
+    def test_overlapping_requests_stay_unknown(self):
+        other = self.request.replace("viper.txt", "other")
+        # Replies have no request ID. The later request cannot claim either.
+        for first, count in ((self.request, 2), (other, 1)):
+            with self.subTest(directories=count):
+                server = [first, "    Host: example.invalid", self.request,
+                          "    X-Test: value", "-> 200", "-> 404"]
+                info = summarize([], [], server)
+                self.assertEqual(info["directory"],
+                                 dict(requests=count, http_200=0, http_404=0, other=0, unknown=count))
+
+    def test_clear_pair_after_overlap(self):
+        server = [self.request, self.request, "-> 404", "-> 200",
+                  self.request, "-> 200", self.request, "-> 404"]
+        self.assertEqual(summarize([], [], server)["directory"],
+                         dict(requests=4, http_404=1, http_200=1, other=0, unknown=2))
+
+    def test_driver_error_is_exact(self):
+        line = "loader open(/Patch/shaderDriver, 0) failed: errno "
+        for code in ("2", "2 (missing)", "20", "22", "200"):
+            with self.subTest(code=code):
+                self.assertEqual(summarize([], [line + code], [])["driver_record_missing"],
+                                 code in ("2", "2 (missing)"))
+
+    def test_patch_fields_must_belong_to_the_same_record(self):
+        for line in (
+            'drpf {"update_target":"patch"} {"update_target":"app","error_code":1028}',
+            'drpf {"update_target":"patch","detail":{"error_code":1029}}',
+            'drpf {"update_target":"app","error_code":1028,"detail":{"update_target":"patch"}}',
+        ):
+            with self.subTest(line=line):
+                self.assertEqual(summarize([], [line], [])["patch_errors"], [])
+        valid = ['drpf {"detail":{},"update_target":"patch","error_code":1029}',
+                 "drpf {'error_code':1028, 'update_target':'patch'}"]
+        self.assertEqual(summarize([], valid, [])["patch_errors"], [1029, 1028])
+
+    def test_damaged_marker_does_not_hide_a_later_observation(self):
+        client = ['drpf } {"error_code":1028, "update_target":"patch"',
+                  'drpf {"update_target":"patch", "error_code":1029}']
+        self.assertEqual(summarize([], client, [])["patch_errors"], [1029])
+
+    def test_marked_text_identifies_the_first_record(self):
+        marker = "[example.invalid:123] GATE connection opened"
+        with tempfile.TemporaryDirectory(dir=Path(__file__).parent) as tmp:
+            log = Path(tmp) / "fixture.log"
+            for codec in ("utf-8", "utf-8-sig", "utf-16"):
+                for ending in ("", "\n", "\r\n"):
+                    with self.subTest(codec=codec, ending=ending):
+                        log.write_bytes((marker + ending).encode(codec))
+                        self.assertEqual(summarize([], [], lines(log))["entry_evidence"],
+                                         "connection_opened")
+
+    def test_marked_text_keeps_the_byte_limit(self):
+        with tempfile.TemporaryDirectory(dir=Path(__file__).parent) as tmp:
+            log = Path(tmp) / "fixture.log"
+            for codec, limit in (("utf-8-sig", MAX_LINE), ("utf-16", MAX_LINE // 2)):
+                with self.subTest(codec=codec):
+                    data = ("x"*(limit-1)+"\n"+"x"*limit+"\n"+self.request+"\n-> 200")
+                    log.write_bytes(data.encode(codec))
+                    records = list(lines(log))
+                    self.assertEqual([len(records[0]), records[1]], [limit, ""])
+                    self.assertEqual(summarize([], [], records)["directory"]["http_200"], 1)
+
+    def test_utf16_limit_counts_surrogate_pairs(self):
+        with tempfile.TemporaryDirectory(dir=Path(__file__).parent) as tmp:
+            log = Path(tmp) / "fixture.log"
+            data = "\U00010000" * (MAX_LINE // 4) + "\n" + self.request + "\n-> 404"
+            log.write_bytes(b"\xfe\xff" + data.encode("utf-16-be"))
+            records = list(lines(log))
+            self.assertEqual(records[0], "")
+            self.assertEqual(summarize([], [], records)["directory"]["http_404"], 1)
+
     def test_oversized_record_interrupts_a_request(self):
         with tempfile.TemporaryDirectory(dir=Path(__file__).parent) as tmp:
             log = Path(tmp) / "fixture.log"
