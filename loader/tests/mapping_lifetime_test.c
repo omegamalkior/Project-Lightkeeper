@@ -16,6 +16,21 @@ static BOOL test_unmap(const void *addr) {
     if (fail_release) { SetLastError(ERROR_ACCESS_DENIED); return FALSE; }
     return UnmapViewOfFile(addr);
 }
+// Pause after reading the last page's state. A second thread attempts to
+// recommit the other page before the release decision is made.
+static HANDLE observed, attempting, finished;
+static SIZE_T test_query(const void *addr, MEMORY_BASIC_INFORMATION *info, SIZE_T n) {
+    SIZE_T result = VirtualQuery(addr, info, n);
+    if (observed && result && info->State == MEM_RESERVE) {
+        CHECK(SetEvent(observed));
+        CHECK(WaitForSingleObject(attempting, 10000) == WAIT_OBJECT_0);
+        // The correct implementation can block the recommit until release.
+        DWORD wait = WaitForSingleObject(finished, 200);
+        CHECK(wait == WAIT_OBJECT_0 || wait == WAIT_TIMEOUT);
+    }
+    return result;
+}
+#define VirtualQuery test_query
 #define realloc test_realloc
 #define VirtualFree test_free
 #define UnmapViewOfFile test_unmap
@@ -23,6 +38,7 @@ static BOOL test_unmap(const void *addr) {
 #undef UnmapViewOfFile
 #undef VirtualFree
 #undef realloc
+#undef VirtualQuery
 
 int g_log_level;
 static _Thread_local int err;
@@ -62,20 +78,19 @@ static void capacity(int view) {
     printf("%d %s mappings released\n", COUNT, view ? "file" : "anonymous");
 }
 static void errors(int view) {
+    // The first record needs no heap allocation.
     fail_alloc = 1;
-    CHECK(map(view, PAGE_BYTES) == L_MAP_FAILED && err == L_ENOMEM);
-    fail_alloc = 0;
     void *p = map(view, PAGE_BYTES);
     CHECK(p != L_MAP_FAILED);
     // Fail a growth allocation with older records still live, then reuse the table.
     void *older[COUNT];
     int n = 0;
-    fail_alloc = 1;
+    CHECK(g_map_capacity == INLINE_MAPS);
     for (; n < COUNT; ++n) {
         older[n] = map(view, PAGE_BYTES);
         if (older[n] == L_MAP_FAILED) break;
     }
-    CHECK(n < COUNT && err == L_ENOMEM);
+    CHECK(n == INLINE_MAPS - 1 && err == L_ENOMEM);
     fail_alloc = 0;
     older[n] = map(view, PAGE_BYTES);
     CHECK(older[n] != L_MAP_FAILED);
@@ -118,14 +133,92 @@ static void split(void) {
     CHECK(sh_munmap(p, 2 * PAGE_BYTES) == 0 && state(p) == MEM_FREE);
 }
 
+// Reject an unsupported partial file view before changing any other mapping.
+// Only these two records are live. The range covers the entire anonymous page
+// and the nearer page of the file, regardless of their placement by Windows.
+static void mixed_range(bool file_first) {
+    void *view, *page;
+    if (file_first) {
+        view = map(1, 2 * PAGE_BYTES);
+        page = map(0, PAGE_BYTES);
+    } else {
+        page = map(0, PAGE_BYTES);
+        view = map(1, 2 * PAGE_BYTES);
+    }
+    CHECK(view != L_MAP_FAILED && page != L_MAP_FAILED);
+    uintptr_t midpoint = (uintptr_t)view + PAGE_BYTES;
+    uintptr_t first = (uintptr_t)page;
+    uintptr_t start = first < midpoint ? first : midpoint;
+    uintptr_t end = first < midpoint ? midpoint : first + PAGE_BYTES;
+    CHECK(sh_munmap((void *)start, end - start) == -1 && err == L_ENOTSUP);
+    CHECK(state(view) == MEM_COMMIT && state(page) == MEM_COMMIT);
+    start = first < midpoint ? first : (uintptr_t)view;
+    end = first < midpoint ? (uintptr_t)view + 2 * PAGE_BYTES : first + PAGE_BYTES;
+    CHECK(sh_munmap((void *)start, end - start) == 0);
+    CHECK(state(view) == MEM_FREE && state(page) == MEM_FREE);
+}
+
+static DWORD WINAPI recommit(void *p) {
+    CHECK(WaitForSingleObject(observed, 10000) == WAIT_OBJECT_0);
+    CHECK(SetEvent(attempting));
+    void *result = sh_mmap(p, PAGE_BYTES, L_PROT_READ | L_PROT_WRITE,
+                           L_MAP_PRIVATE | L_MAP_FIXED | L_MAP_ANONYMOUS, -1, 0);
+    CHECK(result == p || (result == L_MAP_FAILED && err == L_ENOMEM));
+    CHECK(SetEvent(finished));
+    return result == p;
+}
+
+static void last_page_release(void) {
+    uint8_t *p = map(0, 2 * PAGE_BYTES);
+    CHECK(p != L_MAP_FAILED);
+    CHECK(sh_munmap(p, PAGE_BYTES) == 0);
+    observed = CreateEventW(NULL, TRUE, FALSE, NULL);
+    attempting = CreateEventW(NULL, TRUE, FALSE, NULL);
+    finished = CreateEventW(NULL, TRUE, FALSE, NULL);
+    CHECK(observed && attempting && finished);
+    HANDLE worker = CreateThread(NULL, 0, recommit, p, 0, NULL);
+    CHECK(worker);
+    CHECK(sh_munmap(p + PAGE_BYTES, PAGE_BYTES) == 0);
+    CHECK(WaitForSingleObject(worker, 10000) == WAIT_OBJECT_0);
+    DWORD success;
+    CHECK(GetExitCodeThread(worker, &success));
+    // Either the reservation was released first, or the recommit must survive.
+    if (success) {
+        CHECK(state(p) == MEM_COMMIT);
+        CHECK(sh_munmap(p, 2 * PAGE_BYTES) == 0);
+    }
+    CHECK(state(p) == MEM_FREE);
+    CHECK(CloseHandle(worker) && CloseHandle(observed));
+    CHECK(CloseHandle(attempting) && CloseHandle(finished));
+    observed = NULL;
+}
+
+static HANDLE all_mapped;
+static volatile LONG ready;
 static DWORD WINAPI churn(void *arg) {
-    for (int i = 0; i < 256; ++i) {
+    // Hold enough mappings to force concurrent growth beyond the inline table.
+    unsigned *held[16];
+    for (int i = 0; i < 16; ++i) {
+        held[i] = map(i & 1, PAGE_BYTES);
+        CHECK(held[i] != L_MAP_FAILED);
+        *held[i] = GetCurrentThreadId();
+    }
+    if (InterlockedIncrement(&ready) == 8) {
+        CHECK(g_map_count == 128 && g_map_slots == 128);
+        CHECK(SetEvent(all_mapped));
+    }
+    CHECK(WaitForSingleObject(all_mapped, 10000) == WAIT_OBJECT_0);
+    for (int i = 16; i < 256; ++i) {
         unsigned *p = map(i & 1, PAGE_BYTES);
         CHECK(p != L_MAP_FAILED);
         *p = GetCurrentThreadId();
         SwitchToThread();
         CHECK(*p == GetCurrentThreadId());
         CHECK(sh_munmap(p, PAGE_BYTES) == 0);
+    }
+    for (int i = 0; i < 16; ++i) {
+        CHECK(*held[i] == GetCurrentThreadId());
+        CHECK(sh_munmap(held[i], PAGE_BYTES) == 0);
     }
     return 0;
 }
@@ -146,6 +239,14 @@ int main(void) {
     errors(0);
     errors(1);
     split();
+    mixed_range(true);
+    mixed_range(false);
+    last_page_release();
+    // An invalid file offset fails in Windows after reserving a slot.
+    CHECK(sh_mmap(NULL, PAGE_BYTES, L_PROT_READ, L_MAP_PRIVATE, 7, 1) == L_MAP_FAILED);
+    CHECK(!g_map_count && !g_map_slots);
+    all_mapped = CreateEventW(NULL, TRUE, FALSE, NULL);
+    CHECK(all_mapped);
     HANDLE workers[8];
     for (int i = 0; i < 8; ++i) {
         workers[i] = CreateThread(NULL, 0, churn, NULL, 0, NULL);
@@ -153,7 +254,8 @@ int main(void) {
     }
     CHECK(WaitForMultipleObjects(8, workers, TRUE, 30000) == WAIT_OBJECT_0);
     for (int i = 0; i < 8; ++i) CHECK(CloseHandle(workers[i]));
-    CHECK(!g_maps && !g_map_count && !g_map_capacity);
+    CHECK(CloseHandle(all_mapped));
+    CHECK(g_maps == g_inline_maps && !g_map_count && !g_map_slots && g_map_capacity == INLINE_MAPS);
     CHECK(GetProcessHandleCount(GetCurrentProcess(), &after) && after == before);
     CHECK(CloseHandle(file));
     printf("failure, retry, partial release and 2048 concurrent-loop maps passed, handles %lu -> %lu\n", before, after);

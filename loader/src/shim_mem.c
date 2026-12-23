@@ -95,45 +95,67 @@ static DWORD prot_to_win(int prot) {
 }
 
 typedef struct { uint8_t *addr; size_t len; bool view; } map_region;
-static map_region *g_maps;
-static size_t g_map_count, g_map_capacity;
+// Keep a small table for the common case. A pending mapping owns capacity,
+// never a pointer into the table, while Windows allocates outside the lock.
+enum { INLINE_MAPS = 64 };
+static map_region g_inline_maps[INLINE_MAPS];
+static map_region *g_maps = g_inline_maps;
+static size_t g_map_count, g_map_capacity = INLINE_MAPS;
+static size_t g_map_hint;
+static volatile LONG64 g_map_slots;
 static SRWLOCK g_maps_lock = SRWLOCK_INIT;
 
 // x86-64 guest pages. Keep the exact byte count for MapViewOfFile, but
 // compare page ranges for munmap. Overflow rounds to zero, an invalid size.
 static size_t map_span(size_t len) { return (len + 4095) & ~(size_t)4095; }
 
-static void maps_trim_empty(void) {
-    if (!g_map_count) {
+// Active mappings and calls still creating them share a slot count. The
+// inline capacity is always available, even during table growth or shrink.
+static void map_release_slot(void) {
+    if (InterlockedDecrement64(&g_map_slots) == 0 && g_maps != g_inline_maps) {
         free(g_maps);
-        g_maps = NULL;
-        g_map_capacity = 0;
+        g_maps = g_inline_maps;
+        g_map_capacity = INLINE_MAPS;
     }
 }
 
-// Reserve metadata before asking Windows for a new mapping. Even under memory
-// pressure we must never hand out an address that munmap cannot later release.
-static void *map_new(HANDLE file_map, size_t len, DWORD access, uint64_t off) {
+static bool map_reserve_slot(void) {
+    size_t required = (size_t)InterlockedIncrement64(&g_map_slots);
+    if (required <= INLINE_MAPS) return true;
+
     AcquireSRWLockExclusive(&g_maps_lock);
-    if (g_map_count == g_map_capacity) {
-        size_t cap = g_map_capacity ? g_map_capacity * 2 : 64;
-        map_region *next = cap <= SIZE_MAX / sizeof *next ? realloc(g_maps, cap * sizeof *next) : NULL;
+    // Other callers can reserve slots before this one acquires the lock.
+    if (required > g_map_capacity) {
+        size_t cap = g_map_capacity * 2;
+        if (cap < required) cap = required;
+        bool was_inline = g_maps == g_inline_maps;
+        map_region *heap = was_inline ? NULL : g_maps;
+        map_region *next = cap <= SIZE_MAX / sizeof *next ? realloc(heap, cap * sizeof *next) : NULL;
         if (!next) {
+            map_release_slot();
             ReleaseSRWLockExclusive(&g_maps_lock);
-            SET_ERRNO(L_ENOMEM);
-            return L_MAP_FAILED;
+            return false;
         }
+        if (was_inline) memcpy(next, g_inline_maps, g_map_count * sizeof *next);
         g_maps = next;
         g_map_capacity = cap;
     }
+    ReleaseSRWLockExclusive(&g_maps_lock);
+    return true;
+}
+
+static void *map_new(HANDLE file_map, size_t len, DWORD access, uint64_t off) {
+    if (!map_reserve_slot()) { SET_ERRNO(L_ENOMEM); return L_MAP_FAILED; }
     void *p = file_map ? MapViewOfFile(file_map, access, (DWORD)(off >> 32), (DWORD)off, len)
                        : VirtualAlloc(NULL, len, MEM_RESERVE | MEM_COMMIT, access);
+    DWORD error = !p && file_map ? GetLastError() : 0;
+
+    AcquireSRWLockExclusive(&g_maps_lock);
     if (p) {
         g_maps[g_map_count++] = (map_region){ p, map_span(len), file_map != NULL };
     } else {
-        int error = file_map ? errno_from_win32(GetLastError()) : L_ENOMEM;
-        maps_trim_empty();
-        SET_ERRNO(error);
+        map_release_slot();
+        SET_ERRNO(file_map ? errno_from_win32(error) : L_ENOMEM);
     }
     ReleaseSRWLockExclusive(&g_maps_lock);
     return p ? p : L_MAP_FAILED;
@@ -146,10 +168,12 @@ static SYSV void *sh_mmap(void *addr, size_t len, int prot, int flags, int fd, i
     if (!map_span(len)) { SET_ERRNO(L_EINVAL); return L_MAP_FAILED; }
     if (flags & L_MAP_ANONYMOUS) {
         if ((flags & L_MAP_FIXED) && addr) {
-            // A fixed commit belongs to the existing reservation, not a second record.
+            // Do not race the final decommit's reservation check and release.
+            AcquireSRWLockExclusive(&g_maps_lock);
             void *p = VirtualAlloc(addr, len, MEM_COMMIT, prot_to_win(prot));
+            if (p) memset(p, 0, len);
+            ReleaseSRWLockExclusive(&g_maps_lock);
             if (!p) { SET_ERRNO(L_ENOMEM); return L_MAP_FAILED; }
-            memset(p, 0, len);
             return p;
         }
         return map_new(NULL, len, prot_to_win(prot), 0);
@@ -168,19 +192,41 @@ static SYSV void *sh_mmap(void *addr, size_t len, int prot, int flags, int fd, i
     return p;
 }
 
+// An unsupported partial file view must not leave a mixed request half done.
+// Only ranges spanning more than one region need to inspect earlier entries.
+static bool cuts_file_view(uintptr_t start, uintptr_t end, size_t count) {
+    for (size_t i = 0; i < count; ++i) {
+        map_region *r = &g_maps[i];
+        if (!r->view) continue;
+        uintptr_t base = (uintptr_t)r->addr, limit = base + r->len;
+        if ((base < start && start < limit) || (base < end && end < limit)) return true;
+    }
+    return false;
+}
+
 static SYSV int sh_munmap(void *addr, size_t len) {
     const uintptr_t start = (uintptr_t)addr;
     size_t span = map_span(len);
     if (!span || (start & 4095) || span > UINTPTR_MAX - start) { SET_ERRNO(L_EINVAL); return -1; }
     const uintptr_t end = start + span;
+    bool checked_views = false;
     int error = 0;
     AcquireSRWLockExclusive(&g_maps_lock);
+    // A series of exact releases in creation order often hits the next slot.
+    // A miss, partial release or longer range must still search the whole table.
+    size_t cursor = g_map_count;
+    if (g_map_hint < cursor && g_maps[g_map_hint].addr == addr && g_maps[g_map_hint].len == span)
+        cursor = g_map_hint + 1;
     // Walk backwards so a swap with the last entry never skips a pending region.
-    for (size_t i = g_map_count; i-- > 0;) {
+    for (size_t i = cursor; i-- > 0;) {
         map_region *r = &g_maps[i];
         uintptr_t base = (uintptr_t)r->addr, limit = base + r->len;
         if (end <= base || start >= limit) continue;
         uintptr_t lo = start > base ? start : base, hi = end < limit ? end : limit;
+        if (!checked_views && (lo != start || hi != end)) {
+            if (cuts_file_view(start, end, i)) { error = L_ENOTSUP; break; }
+            checked_views = true;
+        }
         if (lo != base || hi != limit) {
             if (r->view) { error = L_ENOTSUP; break; }  // Windows can only unmap the entire view
             if (!VirtualFree((void *)lo, hi - lo, MEM_DECOMMIT)) {
@@ -194,16 +240,20 @@ static SYSV int sh_munmap(void *addr, size_t len) {
                 error = errno_from_win32(GetLastError());
                 break;
             }
-            if (mbi.State != MEM_RESERVE || mbi.RegionSize < r->len) continue;
+            if (mbi.State != MEM_RESERVE || mbi.RegionSize < r->len) {
+                if (lo == start && hi == end) break;
+                continue;
+            }
         }
         if (!(r->view ? UnmapViewOfFile(r->addr) : VirtualFree(r->addr, 0, MEM_RELEASE))) {
             error = errno_from_win32(GetLastError());
             break;  // keep the record for a retry
         }
+        g_map_hint = i + 1;
         *r = g_maps[--g_map_count];
+        map_release_slot();
         if (lo == start && hi == end) break;
     }
-    maps_trim_empty();
     ReleaseSRWLockExclusive(&g_maps_lock);
     if (error) { SET_ERRNO(error); return -1; }
     return 0;

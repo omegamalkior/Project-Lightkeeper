@@ -10,9 +10,11 @@ The original loader retained one Windows handle and one heap record after a deta
 
 ## Mapping capacity
 
-`loader/src/shim_mem.c` reserves tracking space before creating a mapping. The table grows under its lock, preserves old records on allocation failure and returns its storage when empty. A failed OS release preserves the record for a retry. Partial anonymous releases decommit pages and release the reservation when the last committed page is gone. Windows cannot release a partial file view through this interface. That request now returns `ENOTSUP` and keeps the whole view available for a full unmap.
+`loader/src/shim_mem.c` tracks mappings in a table. Its first 64 entries use inline storage. A call reserves tracking capacity before creating the mapping, so even a failed table expansion cannot leave an untracked address. The Windows allocation runs outside the table lock. Growth preserves published entries, and the last release returns any heap storage once no creation is pending. An exact-match hint helps with consecutive releases in creation order. All other requests keep the full search.
 
-`mapping_lifetime_test.c` holds 4,097 anonymous mappings and then 4,097 private views of a temporary file. It verifies releases with `VirtualQuery`, injects allocation and release errors, checks retries and split releases, and exercises 2,048 additional mappings across eight threads. Both suites check final process handle counts against their starting counts.
+A failed Windows release keeps the record for a retry. Partial anonymous releases decommit pages. The last decommit checks and releases the reservation under the same lock used for a fixed recommit. Before changing any region, a request that would cut a file view returns `ENOTSUP`. Other mappings in that request stay intact. This preflight specifically covers unsupported partial views. It cannot undo independent Windows operations if a later OS call fails.
+
+`mapping_lifetime_test.c` holds 4,097 anonymous mappings and then 4,097 private views of a temporary file. It checks failed growth, failed releases, retries, mixed ranges in both creation orders and a fixed recommit during final release. Eight workers hold 128 mappings simultaneously before continuing through 2,048 operations in total. Both suites check final process handle counts against their starting counts.
 
 ## Run offline
 
