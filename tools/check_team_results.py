@@ -48,34 +48,45 @@ def check_final(final, scores, clock, reason, teams, stats):
 
 def verify(events, result):
     """Recount the fixture using only decoded events, then compare all rows."""
+    if isinstance(events, (str, bytes, dict)):
+        raise ValueError("invalid events")
     teams, stats, down = {}, {}, set()
     seen, departed = set(), set()
     scores = {"Red": 0, "Blue": 0}
     phase, clock = "lobby", 0
     for source in events:
         e = round_trip(source)
+        if not isinstance(e, dict):
+            raise ValueError("invalid event")
         if type(e.get("time")) is not int:
             raise ValueError("invalid tick")
         if e["time"] < clock:
             raise ValueError("clock reversal")
         clock = e["time"]
-        kind = e["event"]
+        kind = e.get("event")
         if phase == "lobby" and kind == "joined":
-            for player in e["players"]:
-                if player in teams or e["team"] not in scores:
+            players = e.get("players")
+            team = e.get("team")
+            if not isinstance(players, list) or type(team) is not str or team not in scores:
+                raise ValueError("invalid roster")
+            for player in players:
+                if type(player) is not str or not player or player in teams:
                     raise ValueError("invalid roster")
-                teams[player] = e["team"]
+                teams[player] = team
                 stats[player] = [0, 0, 0]
         elif phase == "lobby" and kind == "start":
-            if any(list(teams.values()).count(team) != 6 for team in scores):
+            if any(sum(t == team for t in teams.values()) != 6 for team in scores):
                 raise ValueError("incomplete roster")
             phase = "active"
         elif phase == "active" and kind == "defeat":
-            a, b = e["attacker"], e["victim"]
-            if (not e.get("id") or e["id"] in seen or a in down or b in down
-                    or teams[a] == teams[b]):
+            eid = e.get("id")
+            a, b = e.get("attacker"), e.get("victim")
+            if (type(eid) is not str or not eid or eid in seen
+                    or type(a) is not str or type(b) is not str
+                    or a not in teams or b not in teams
+                    or a in down or b in down or teams[a] == teams[b]):
                 raise ValueError("invalid credit")
-            seen.add(e["id"])
+            seen.add(eid)
             down.add(b)
             stats[a][0] += 1
             stats[b][1] += 1
@@ -83,8 +94,8 @@ def verify(events, result):
             if not score_matches(e.get("score"), scores):
                 raise ValueError("score mismatch")
         elif phase == "active" and kind == "return":
-            p = e["player"]
-            if p not in down:
+            p = e.get("player")
+            if type(p) is not str or p not in down:
                 raise ValueError("unexpected return")
             down.remove(p)
             stats[p][2] += 1
@@ -92,9 +103,10 @@ def verify(events, result):
             check_final(round_trip(result), scores, clock, e.get("reason"), teams, stats)
             phase = "finished"
         elif phase == "finished" and kind == "exit":
-            if e["player"] not in teams or e["player"] in departed:
+            p = e.get("player")
+            if type(p) is not str or p not in teams or p in departed:
                 raise ValueError("invalid exit")
-            departed.add(e["player"])
+            departed.add(p)
         else:
             raise ValueError("unexpected event")
     if phase != "finished" or departed != set(teams):

@@ -18,17 +18,26 @@ class CombatBridge:
         self.match = match
         self.actors = actors.copy()
         self._initial = {}
+        self._returns = {}
         for name, actor in actors.items():
-            if not isfinite(actor.hp) or actor.hp <= 0 or not isfinite(actor.shield) or actor.shield < 0:
+            hp, shield = actor.hp, actor.shield
+            if type(hp) not in (int, float) or type(shield) not in (int, float):
                 raise ValueError("invalid starting health")
-            self._initial[name] = (actor.hp, actor.shield)
+            try:
+                ok = isfinite(hp) and hp > 0 and isfinite(shield) and shield >= 0
+            except OverflowError as exc:
+                raise ValueError("invalid starting health") from exc
+            if not ok:
+                raise ValueError("invalid starting health")
+            self._initial[name] = (hp, shield)
+            self._returns[name] = match.players[name].returns
 
     def advance(self, tick):
-        before = {name: p.returns for name, p in self.match.players.items()}
         if not self.match.advance(tick):
             return False
         for name, p in self.match.players.items():
-            if p.returns > before[name]:
+            if p.returns > self._returns[name]:
+                self._returns[name] = p.returns
                 actor = self.actors[name]
                 actor.hp, actor.shield = self._initial[name]
         return True
@@ -36,7 +45,7 @@ class CombatBridge:
     def hit(self, event, source, target, amount):
         """Apply a distinct host hit once. Only a lethal transition earns credit."""
         m = self.match
-        if not isinstance(event, str) or not m.accepts_event(event):
+        if not m.accepts_event(event):
             return False
         if type(amount) not in (int, float) or amount <= 0:
             return False
@@ -45,6 +54,8 @@ class CombatBridge:
         except OverflowError:
             return False
         if not isfinite(amount):
+            return False
+        if type(source) is not str or type(target) is not str:
             return False
         a, b = m.players.get(source), m.players.get(target)
         if not a or not b or a.team == b.team or a.ready_at is not None or b.ready_at is not None:

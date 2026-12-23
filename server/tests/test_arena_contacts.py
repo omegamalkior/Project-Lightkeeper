@@ -88,3 +88,12 @@ class ContactTest(unittest.TestCase):
         for point in (None, (0, 1), (float("nan"), 0, 0), (50, 0, 0)):
             self.assertFalse(reject("R0", dict(self.record, startPos=point), damage=1))
         self.assertEqual(self.host.actors["B0"].shield, 25)
+
+    def test_invalid_damage_or_shooter_does_not_consume_bulletuid(self):
+        route = self.router.resolve
+        self.assertFalse(route(["R0"], self.record, damage=25))
+        for bad_damage in (-5, 0, True, float("nan"), float("inf"), 10**400, "25"):
+            self.assertFalse(route("R0", self.record, damage=bad_damage))
+        self.assertEqual(self.host.actors["B0"].shield, 25)
+        self.assertTrue(route("R0", self.record, damage=25))
+        self.assertEqual(self.host.actors["B0"].shield, 0)

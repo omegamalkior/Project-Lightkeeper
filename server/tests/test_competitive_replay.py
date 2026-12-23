@@ -106,6 +106,41 @@ class ResultChecks(unittest.TestCase):
                 verify(events[:index] + [events[index]] + events[index:], final)
         self.assertEqual(verify(events, final), {"Red": 1, "Blue": 0})
 
+    def test_malformed_events_raise_value_error(self):
+        events, final = sample()
+        bad_batches = [
+            ("string_events", "not-a-list"),
+            ("non_dict_event", [None]),
+            ("missing_event_key", [dict(time=0)]),
+            ("str_players_split", [
+                dict(event="joined", time=0, team="Red", players="ABCDEF"),
+                dict(event="joined", time=0, team="Blue", players="GHIJKL"),
+                dict(event="start", time=0),
+                dict(event="stop", time=1, reason="timeout"),
+            ]),
+            ("unknown_attacker", [
+                events[0], events[1], events[2],
+                dict(event="defeat", time=1, id="x", attacker="Ghost", victim="Blue0",
+                     score={"Red": 1, "Blue": 0}),
+            ]),
+            ("bool_event_id", [
+                events[0], events[1], events[2],
+                dict(events[3], id=True),
+            ]),
+            ("unhashable_id", [
+                events[0], events[1], events[2],
+                dict(events[3], id=["d"]),
+            ]),
+            ("unhashable_return_player", [
+                events[0], events[1], events[2], events[3],
+                dict(event="return", time=3, player=["Blue0"]),
+            ]),
+            ("unhashable_exit_player", events[:6] + [dict(event="exit", time=4, player=["Red0"])]),
+        ]
+        for label, batch in bad_batches:
+            with self.subTest(case=label), self.assertRaises(ValueError):
+                verify(batch, final)
+
 
 class CreditChecks(unittest.TestCase):
     def setUp(self):
@@ -145,3 +180,27 @@ class CreditChecks(unittest.TestCase):
             self.assertFalse(m.credit("same", "A", "B"))
             self.assertEqual(m.result()["score"], {"Red": 1, "Blue": 0})
             self.assertTrue(m.leave("A") and m.leave("B"))
+
+    def test_arena_and_bridge_reject_nonstring_bool_overflow_and_sync_external_return(self):
+        for bad_id in (True, 1, 1.0, ["x"], {"k": 1}, ""):
+            self.assertFalse(self.m.accepts_event(bad_id))
+            self.assertFalse(self.m.record_damage(bad_id))
+            self.assertFalse(self.m.credit(bad_id, "A", "B"))
+            self.assertFalse(self.h.hit(bad_id, "A", "B", 1))
+        self.assertFalse(self.m.credit("ok", ["A"], "B"))
+        self.assertFalse(self.m.leave(["A"]))
+        self.assertFalse(self.h.hit("ok", ["A"], "B", 1))
+        # CombatBridge rejects bool, huge-int overflow, and non-numeric initial health.
+        for bad_actor in (Dummy(hp=True, shield=0), Dummy(hp=10, shield=False),
+                          Dummy(hp=10**400, shield=0), Dummy(hp="10", shield=0)):
+            with self.assertRaises(ValueError):
+                CombatBridge(self.m, {"A": bad_actor, "B": Dummy()})
+        # External match.advance crossing a return tick still restores actor HP on next bridge tick.
+        self.assertTrue(self.h.hit("k1", "A", "B", 10))
+        self.assertEqual(self.h.actors["B"].hp, 0)
+        self.assertTrue(self.m.advance(2))
+        self.assertEqual(self.m.players["B"].returns, 1)
+        self.assertTrue(self.h.advance(3))
+        self.assertEqual(self.h.actors["B"].hp, 10)
+        self.assertTrue(self.h.advance(10))
+        self.assertIsNone(self.m.standing(["A"]))

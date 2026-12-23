@@ -25,6 +25,7 @@ class Arena:
         self.players = {}
         self.score = {"Red": 0, "Blue": 0}
         self._events = set()
+        self._down = set()
         self._final = None
         self._remaining = set()
         self.reason = self.winner = None
@@ -57,17 +58,24 @@ class Arena:
         if self.phase != "active":
             return False
         self.time = min(tick, self.duration)
-        for p in self.players.values():
-            if p.ready_at is not None and p.ready_at <= self.time and p.ready_at < self.duration:
-                p.ready_at = None
-                p.returns += 1
+        if self._down:
+            returned = []
+            for name in self._down:
+                p = self.players[name]
+                if p.ready_at <= self.time and p.ready_at < self.duration:
+                    p.ready_at = None
+                    p.returns += 1
+                    returned.append(name)
+            for name in returned:
+                self._down.remove(name)
         if self.time == self.duration:
             self._finish("timeout")
         return True
 
     def accepts_event(self, event_id):
         """Damage and direct defeat credits share one ID space per match."""
-        return self.phase == "active" and bool(event_id) and event_id not in self._events
+        return (self.phase == "active" and type(event_id) is str
+                and bool(event_id) and event_id not in self._events)
 
     def record_damage(self, event_id):
         """Remember an accepted nonlethal hit without changing the score."""
@@ -80,6 +88,8 @@ class Arena:
         """Accept one host-validated defeat at the current tick."""
         if not self.accepts_event(event_id):
             return False
+        if type(attacker) is not str or type(victim) is not str:
+            return False
         a, b = self.players.get(attacker), self.players.get(victim)
         if not a or not b or a.team == b.team:
             return False
@@ -89,6 +99,7 @@ class Arena:
         a.kills += 1
         b.deaths += 1
         b.ready_at = self.time + self.delay
+        self._down.add(victim)
         self.score[a.team] += self.points
         if self.score[a.team] >= self.target:
             self._finish("target")
@@ -101,8 +112,9 @@ class Arena:
             self.winner = max(self.score, key=self.score.get)
         else:
             self.phase = "tie_unresolved"
-        for p in self.players.values():
-            p.ready_at = None
+        for name in self._down:
+            self.players[name].ready_at = None
+        self._down.clear()
         self._events.clear()
         # A host credit or timeout can end play outside CombatBridge. Freeze
         # once, before the last departure clears the live roster.
@@ -120,7 +132,7 @@ class Arena:
 
     def standing(self, name):
         final = self._final
-        if final is None or name not in final["players"]:
+        if final is None or type(name) is not str or name not in final["players"]:
             return None
         team = final["players"][name]["team"]
         winner = final["winner"]
@@ -133,6 +145,8 @@ class Arena:
                     players={name: vars(p).copy() for name, p in self.players.items()})
 
     def leave(self, name):
+        if type(name) is not str:
+            return False
         if self.phase == "lobby":
             return self.players.pop(name, None) is not None
         if self.phase not in ("finished", "tie_unresolved") or name not in self._remaining:
