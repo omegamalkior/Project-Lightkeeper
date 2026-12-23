@@ -51,6 +51,44 @@ class CameraTraceTests(unittest.TestCase):
         self.frames[2]["focus"][0] += 0.2
         self.assertIn("aim: focus moved during stationary check", check(self.data))
 
+    def test_disappearing_or_substituted_wall(self):
+        self.frames[4].update(focus=[0, 1, -1.1], eye=[0, 1, 2.9], boxes=[])
+        self.assertIn("no consistent fixed wall across the five views", check(self.data))
+        changed = example()
+        changed["frames"][2]["boxes"] = [[[-3, -2, 0.1], [3, 4, 0.2]]]
+        self.assertIn("no consistent fixed wall across the five views", check(changed))
+
+    def test_reordering_and_moving_props_do_not_replace_wall(self):
+        self.frames[1]["boxes"].insert(0, [[4, 1, 2], [5, 2, 3]])
+        self.frames[2]["boxes"].append([[6, 1, 2], [7, 2, 3]])
+        self.assertEqual(check(self.data), [])
+
+    def test_walk_cannot_end_beyond_wall(self):
+        self.frames[4].update(focus=[0, 1, 3], eye=[0, 1, 7])
+        self.assertIn("away: straight walk crosses the fixed wall", check(self.data))
+
+    def test_reversed_aim_is_not_a_clear_third_person_view(self):
+        self.frames[2]["eye"][2] = -1.5
+        self.assertIn("aim: eye moved ahead of the fixed-heading player", check(self.data))
+
+    def test_offset_tolerance_includes_exact_boundary(self):
+        self.frames[3]["eye"][2] = -0.25
+        self.assertEqual(check(self.data), [])
+        self.frames[3]["eye"][2] += 1e-8
+        self.assertIn("release: offset differs from wall", check(self.data))
+        self.data["tolerance"] = 0
+        self.frames[3]["eye"][2] = -0.3 + 1e-12
+        self.assertIn("release: offset differs from wall", check(self.data))
+
+    def test_decimal_corner_and_parallel_contacts_in_both_directions(self):
+        for a, b, box in [
+                ([-0.2, 0.5, 0.5], [1, -0.7, 0.5], [[0.5, 0, 0], [1.5, 1, 1]]),
+                ([0.3, 0, 0.5], [0.3, 1, 0.5], [[0.4, 0, 0], [1, 1, 1]])]:
+            for start, end in ((a, b), (b, a)):
+                with self.subTest(start=start, end=end):
+                    self.assertTrue(intersects(start, end, box, 0.1))
+                    self.assertFalse(intersects(start, end, box, 0.1 - 1e-8))
+
     def test_segment_bounds_and_direction(self):
         box = [[0, 0, 0], [1, 1, 1]]
         self.assertTrue(intersects([3, 1, 1], [-1, 1, 1], box, 0))
