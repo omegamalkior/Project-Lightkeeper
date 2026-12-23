@@ -25,6 +25,7 @@ class Arena:
         self.players = {}
         self.score = {"Red": 0, "Blue": 0}
         self._credited = set()
+        self._final = None
         self._remaining = set()
         self.reason = self.winner = None
 
@@ -92,6 +93,28 @@ class Arena:
         for p in self.players.values():
             p.ready_at = None
         self._credited.clear()
+        # A host credit or timeout can end play outside CombatBridge. Freeze
+        # once, before the last departure clears the live roster.
+        self._final = self.snapshot()
+
+    def result(self):
+        """Return a detached scoreboard, including after the last exit."""
+        final = self._final
+        if final is None:
+            return None
+        # Scores and Slot fields are scalars. Copy the mutable containers once
+        # per reader without recursively visiting each scalar for every seat.
+        return {**final, "score": final["score"].copy(),
+                "players": {name: row.copy() for name, row in final["players"].items()}}
+
+    def standing(self, name):
+        final = self._final
+        if final is None or name not in final["players"]:
+            return None
+        team = final["players"][name]["team"]
+        winner = final["winner"]
+        outcome = "unresolved" if winner is None else ("win" if team == winner else "loss")
+        return {"team": team, "outcome": outcome, "score": final["score"].copy()}
 
     def snapshot(self):
         return dict(phase=self.phase, time=self.time, score=self.score.copy(),

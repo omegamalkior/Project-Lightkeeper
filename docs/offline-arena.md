@@ -7,7 +7,9 @@ python -I -B -m unittest discover -s server/tests -v
 python -I -B tools/check_team_results.py
 ```
 
-The first command exercises an in-memory match and the existing application dispatcher. The second independently checks a small synthetic result record with the server codec. Neither command starts a listener or a game client.
+The first command exercises an in-memory match, the application dispatcher and the five existing result checks. The second runs just those five checks. Neither command starts a listener or a game client.
+
+Two recovery checks run without optional modules. They verify that an actor already down outside the arena receives no arena credit or scheduled return, whether the arena clock advances before or after external recovery. Each case then verifies a fresh arena defeat and one return. These tests cover the arena side only. The caller remains responsible for submitting only confirmed arena defeats to the host's credit method. The separate contact tests require the patrol module as described below.
 
 ## Host and participant roles
 
@@ -25,7 +27,7 @@ The six-per-side fixture uses a target of 100, 600 ticks, two ticks to return an
 
 After admission and start, create one CombatBridge with the match and a distinct actor per player. Each actor exposes hp, shield and hurt(amount). Bind each OfflineSeat to the same bridge with bind_combat. Have the host call bridge.advance before each group of hits and bridge.hit once per accepted damage event. Use unique event IDs across the entire match. From that point on, let the bridge own all health, clock and credit changes. Applying the same damage separately would count it twice.
 
-The bridge ignores friendly hits, duplicates and defeated participants. It only credits a transition to zero health. Returns restore initial health and shield. The synthetic Results request yields a detached snapshot after completion until that seat leaves. The host retains a copy for diagnostics after all exits.
+The bridge ignores friendly hits, duplicates and defeated participants. It only credits a transition to zero health. Returns restore initial health and shield. The arena records the scoreboard once at completion, including when the host supplies the last credit or advances the clock directly. The synthetic Results request yields a detached snapshot until that seat leaves. The host can read the final score and standings even if its first request comes after all exits.
 
 The default suite uses an independent dummy actor. For an optional cross-check, use Python 3.14 from the repository root with a separate trusted checkout of the fork's feature/in-game-patrol branch at 38e73fc. Substitute its server directory in the following snippet. The test uses a disposable database path and imports only the actor implementation from that checkout.
 

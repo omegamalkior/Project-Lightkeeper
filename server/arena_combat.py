@@ -4,7 +4,6 @@ Inputs are already validated by the calling combat system. Never accept damage
 amounts, shooter identities or timestamps directly from a participant.
 """
 
-from copy import deepcopy
 from math import isfinite
 
 
@@ -24,7 +23,6 @@ class CombatBridge:
                 raise ValueError("invalid starting health")
             self._initial[name] = (actor.hp, actor.shield)
         self._hits = set()
-        self._result = None
 
     def advance(self, tick):
         before = {name: p.returns for name, p in self.match.players.items()}
@@ -34,7 +32,7 @@ class CombatBridge:
             if p.returns > before[name]:
                 actor = self.actors[name]
                 actor.hp, actor.shield = self._initial[name]
-        self._capture()
+        self._discard_finished_hits()
         return True
 
     def hit(self, event, source, target, amount):
@@ -62,23 +60,17 @@ class CombatBridge:
             victim.hp, victim.shield = before
             return False
         self._hits.add(event)
-        self._capture()
+        self._discard_finished_hits()
         return True
 
-    def _capture(self):
-        if self._result is None and self.match.phase in ("finished", "tie_unresolved"):
-            self._result = self.match.snapshot()
+    def _discard_finished_hits(self):
+        if self._hits and self.match.phase != "active":
             self._hits.clear()
 
     def result(self):
-        """A detached final scoreboard, still available after the last departure."""
-        return deepcopy(self._result)
+        self._discard_finished_hits()
+        return self.match.result()
 
     def standing(self, name):
-        """Participant perspective. Do not choose a tie policy for an unresolved clock."""
-        if self._result is None or name not in self._result["players"]:
-            return None
-        team = self._result["players"][name]["team"]
-        winner = self._result["winner"]
-        outcome = "unresolved" if winner is None else ("win" if team == winner else "loss")
-        return {"team": team, "outcome": outcome, "score": self._result["score"].copy()}
+        self._discard_finished_hits()
+        return self.match.standing(name)
