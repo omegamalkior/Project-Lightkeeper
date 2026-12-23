@@ -99,6 +99,8 @@ jobs:
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
           python -I -B tools/tests/test_verify_patch_copies.py
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          python -I -B -m unittest discover -s tools -p test_playback_check.py
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
       - name: Save tested loader
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
