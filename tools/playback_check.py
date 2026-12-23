@@ -12,6 +12,7 @@ _RECORD = re.compile(rb"^\s*\d+\.\d+\s+[EWIDT]\s+\d+\s+(loader|jni)\s+(.*)")
 _START = re.compile(
     rb"unimplemented (?:static )?com/netease/messiah/CCLive\.StartLiveWithLocalVideo\("
 )
+_QUOTED = re.compile(rb'"([^"]*)"')
 _LOGIN = re.compile(rb"(?:^|/)Video/Login/login_part1_(in|loop)\.mp4$")
 _OPEN = re.compile(rb"open\((.*), [^,()]*\) failed: errno 2\b")
 _STAT = re.compile(rb"stat\((.*)\) failed\b")
@@ -130,7 +131,7 @@ def summarize(lines):
 
         start = _START.match(message)
         if start:
-            arg = re.match(rb'"([^"]*)"', message[start.end():])
+            arg = _QUOTED.match(message, start.end())
             part = login_part(arg[1]) if arg else None
             if part:
                 result[part]["unhandled_start"] += 1

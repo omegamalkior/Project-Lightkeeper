@@ -36,7 +36,7 @@ seen. A frame report with zero callbacks is recorded explicitly.
 | --- | --- |
 | `requests_intro`, `requests_loop`, `requests_other` | Playback requests grouped by path. No path is printed. |
 | `prepare_notice`, `open_notice`, `buffer_notice` | Notifications sent before the playback attempt. These cannot establish a successful open or a buffered frame. |
-| `media_format`, `sound_format`, `sound_silent` | Reports of dimensions and duration, or of an audio format. `sound_silent` counts `--silent-audio` runs where the audio track format was detected without opening `waveOut`. |
+| `media_format`, `sound_format`, `sound_silent` | Reports of dimensions and duration, or of an audio format. Under `--silent-audio`, current `video_player.c` skips `audio_thread` completely (emitting no `sound` line); `sound_silent` also recognizes builds that log `sound ... (silent)`. |
 | `frame_reports`, `frame_callbacks`, `late_frames` | Summary lines, total frame callbacks and pictures dropped for lateness. Only a display observation can confirm presentation. |
 | `stopped_by_game` | Summaries marked as stopped. The reason for the stop is unknown. A late frame does not count as a user skip. |
 | `read_failed`, `decoder_unavailable`, `decode_failed`, `decode_stopped` | Input read failures, missing decoder support, format failures and interruptions during decode. |

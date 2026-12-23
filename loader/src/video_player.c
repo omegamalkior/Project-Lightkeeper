@@ -70,8 +70,10 @@ static void rewind_reader(IMFSourceReader *r) {
 }
 
 static int64_t now_ms(void) {
-    LARGE_INTEGER c, f;
-    QueryPerformanceCounter(&c); QueryPerformanceFrequency(&f);
+    static LARGE_INTEGER f;
+    if (!f.QuadPart) QueryPerformanceFrequency(&f);
+    LARGE_INTEGER c;
+    QueryPerformanceCounter(&c);
     return c.QuadPart / f.QuadPart * 1000 + c.QuadPart % f.QuadPart * 1000 / f.QuadPart;
 }
 // Until the given time, or false as soon as the video is stopped.
@@ -90,19 +92,21 @@ static DWORD WINAPI audio_thread(void *arg) {
     if (g_opt.silent_audio) return 0;
     struct playback *p = arg;
     const struct video_job *job = p->job;
-    CoInitializeEx(NULL, COINIT_MULTITHREADED);
+    HRESULT com = CoInitializeEx(NULL, COINIT_MULTITHREADED);
     IMFSourceReader *r = open_reader(job, AUDIO);
     IMFMediaType *t = NULL; HWAVEOUT wo = NULL;
     WAVEHDR hdr[AUDIO_BUFFERS] = { 0 };
     HANDLE done = CreateEventW(NULL, FALSE, FALSE, NULL);
-    if (r && SUCCEEDED(ask_format(r, AUDIO, &MFMediaType_Audio, &MFAudioFormat_PCM)) &&
+    if (done && r && SUCCEEDED(ask_format(r, AUDIO, &MFMediaType_Audio, &MFAudioFormat_PCM)) &&
         SUCCEEDED(IMFSourceReader_GetCurrentMediaType(r, AUDIO, &t))) {
         UINT32 rate = 0, channels = 0;
         IMFMediaType_GetUINT32(t, &MF_MT_AUDIO_SAMPLES_PER_SECOND, &rate);
         IMFMediaType_GetUINT32(t, &MF_MT_AUDIO_NUM_CHANNELS, &channels);
-        WAVEFORMATEX wf = { WAVE_FORMAT_PCM, (WORD)channels, rate, rate * channels * 2, (WORD)(channels * 2), 16, 0 };
-        LOGI("video: sound %u Hz, %u channel(s)", rate, channels);
-        if (waveOutOpen(&wo, WAVE_MAPPER, &wf, (DWORD_PTR)done, 0, CALLBACK_EVENT)) { wo = NULL; LOGW("video: no sound output"); }
+        if (rate && channels) {
+            WAVEFORMATEX wf = { WAVE_FORMAT_PCM, (WORD)channels, rate, rate * channels * 2, (WORD)(channels * 2), 16, 0 };
+            LOGI("video: sound %u Hz, %u channel(s)", rate, channels);
+            if (waveOutOpen(&wo, WAVE_MAPPER, &wf, (DWORD_PTR)done, 0, CALLBACK_EVENT)) { wo = NULL; LOGW("video: no sound output"); }
+        } else LOGI("video: no sound track");
     } else LOGI("video: no sound track");
     float volume = -1;
     for (long loop = 0, i = 0; wo && loop < job->loops; loop++) {
@@ -128,13 +132,22 @@ static DWORD WINAPI audio_thread(void *arg) {
             if (SUCCEEDED(IMFSample_ConvertToContiguousBuffer(s, &b))) {
                 BYTE *d; DWORD n;
                 if (SUCCEEDED(IMFMediaBuffer_Lock(b, &d, NULL, &n))) {
-                    if (h->lpData) { waveOutUnprepareHeader(wo, h, sizeof *h); free(h->lpData); }
-                    *h = (WAVEHDR){ .lpData = malloc(n), .dwBufferLength = n };
-                    memcpy(h->lpData, d, n);
-                    IMFMediaBuffer_Unlock(b);
-                    waveOutPrepareHeader(wo, h, sizeof *h);
-                    if (waveOutWrite(wo, h, sizeof *h)) h->dwFlags |= WHDR_DONE;
-                    i++;
+                    if (h->lpData) { waveOutUnprepareHeader(wo, h, sizeof *h); free(h->lpData); h->lpData = NULL; }
+                    BYTE *copy = n ? malloc(n) : NULL;
+                    if (copy) {
+                        memcpy(copy, d, n);
+                        IMFMediaBuffer_Unlock(b);
+                        *h = (WAVEHDR){ .lpData = (LPSTR)copy, .dwBufferLength = n };
+                        if (waveOutPrepareHeader(wo, h, sizeof *h) == MMSYSERR_NOERROR) {
+                            if (waveOutWrite(wo, h, sizeof *h)) h->dwFlags |= WHDR_DONE;
+                            i++;
+                        } else {
+                            free(h->lpData);
+                            *h = (WAVEHDR){ 0 };
+                        }
+                    } else {
+                        IMFMediaBuffer_Unlock(b);
+                    }
                 }
                 IMFMediaBuffer_Release(b);
             }
@@ -150,8 +163,8 @@ static DWORD WINAPI audio_thread(void *arg) {
     }
     if (t) IMFMediaType_Release(t);
     if (r) IMFSourceReader_Release(r);
-    CloseHandle(done);
-    CoUninitialize();
+    if (done) CloseHandle(done);
+    if (SUCCEEDED(com)) CoUninitialize();
     return 0;
 }
 
@@ -166,7 +179,10 @@ static bool get_format(IMFSourceReader *r, struct format *f) {
     if (FAILED(IMFMediaType_GetUINT32(t, &MF_MT_YUV_MATRIX, &f->matrix))) f->matrix = f->h >= 720 ? MFVideoTransferMatrix_BT709 : MFVideoTransferMatrix_BT601;
     IMFMediaType_GetUINT32(t, &MF_MT_VIDEO_NOMINAL_RANGE, &f->range);
     f->matrix |= f->h << 16;  // the height of the planes in memory; the visible one may be smaller (1088 and 1080)
-    if (SUCCEEDED(IMFMediaType_GetBlob(t, &MF_MT_MINIMUM_DISPLAY_APERTURE, (UINT8 *)&area, sizeof area, NULL)) && !area.OffsetX.value && !area.OffsetY.value) {
+    if (SUCCEEDED(IMFMediaType_GetBlob(t, &MF_MT_MINIMUM_DISPLAY_APERTURE, (UINT8 *)&area, sizeof area, NULL)) &&
+        !area.OffsetX.value && !area.OffsetY.value &&
+        area.Area.cx > 0 && area.Area.cy > 0 &&
+        (UINT32)area.Area.cx <= f->w && (UINT32)area.Area.cy <= f->h) {
         f->w = (UINT32)area.Area.cx; f->h = (UINT32)area.Area.cy;
     }
     f->w &= ~1u; f->h &= ~1u;
@@ -187,17 +203,20 @@ static void convert(const struct format *f, const uint8_t *src, LONG pitch, uint
         if (!full) { yu = 118; yv = 229; uu = 1154; uv_ = -129; vv = 1146; vu = -84; }
     }
     UINT32 cw = f->w / 2;
-    for (UINT32 j = 0; j < f->h; j++) {
-        const uint8_t *s = src + (size_t)pitch * j, *c = uv + (size_t)pitch * (j / 2);
-        uint8_t *d = y + (size_t)f->w * j;
+    int y_off = 512 - y0 * ky;
+    for (UINT32 j = 0; j < f->h; j += 2) {
+        const uint8_t *s0 = src + (size_t)pitch * j, *s1 = s0 + (size_t)pitch;
+        const uint8_t *c = uv + (size_t)pitch * (j >> 1);
+        uint8_t *d0 = y + (size_t)f->w * j, *d1 = d0 + (size_t)f->w;
+        uint8_t *du = u + (size_t)cw * (j >> 1), *dv = v + (size_t)cw * (j >> 1);
         for (UINT32 i = 0; i < cw; i++) {
-            int a = c[2 * i] - 128, b = c[2 * i + 1] - 128, add = yu * a + yv * b + 512 - y0 * ky;
-            d[2 * i] = clamp8((s[2 * i] * ky + add) >> 10);
-            d[2 * i + 1] = clamp8((s[2 * i + 1] * ky + add) >> 10);
-            if (!(j & 1)) {
-                u[(size_t)cw * (j / 2) + i] = clamp8(((uu * a + uv_ * b + 512) >> 10) + 128);
-                v[(size_t)cw * (j / 2) + i] = clamp8(((vv * b + vu * a + 512) >> 10) + 128);
-            }
+            int a = c[2 * i] - 128, b = c[2 * i + 1] - 128, add = yu * a + yv * b + y_off;
+            d0[2 * i] = clamp8((s0[2 * i] * ky + add) >> 10);
+            d0[2 * i + 1] = clamp8((s0[2 * i + 1] * ky + add) >> 10);
+            d1[2 * i] = clamp8((s1[2 * i] * ky + add) >> 10);
+            d1[2 * i + 1] = clamp8((s1[2 * i + 1] * ky + add) >> 10);
+            du[i] = clamp8(((uu * a + uv_ * b + 512) >> 10) + 128);
+            dv[i] = clamp8(((vv * b + vu * a + 512) >> 10) + 128);
         }
     }
 }
@@ -205,7 +224,7 @@ static void convert(const struct format *f, const uint8_t *src, LONG pitch, uint
 bool video_play(const struct video_job *job) {
     static INIT_ONCE once = INIT_ONCE_STATIC_INIT;
     if (!InitOnceExecuteOnce(&once, load_mf, NULL, NULL)) { LOGW("video: Media Foundation is not available"); return false; }
-    CoInitializeEx(NULL, COINIT_MULTITHREADED);
+    HRESULT com = CoInitializeEx(NULL, COINIT_MULTITHREADED);
     bool ok = false; struct format f; HANDLE sound = NULL; uint8_t *planes = NULL;
     IMFSourceReader *r = open_reader(job, VIDEO);
     HRESULT hr = r ? ask_format(r, VIDEO, &MFMediaType_Video, &MFVideoFormat_NV12) : E_FAIL;
@@ -214,9 +233,10 @@ bool video_play(const struct video_job *job) {
     struct playback p = { job, now_ms() + LEAD_MS, 0 };
     if (SUCCEEDED(IMFSourceReader_GetPresentationAttribute(r, (DWORD)MF_SOURCE_READER_MEDIASOURCE, &MF_PD_DURATION, &d))) p.length = (int64_t)(d.uhVal.QuadPart / 10000);
     LOGI("video: %ux%u, %.2f s", f.w, f.h, p.length / 1000.0);
+    planes = malloc((size_t)f.w * f.h * 3 / 2);
+    if (!planes) goto end;
     // The movie has its own output device, independent of the OpenSL mixer.
     if (!g_opt.silent_audio) sound = CreateThread(NULL, 0, audio_thread, &p, 0, NULL);
-    planes = malloc((size_t)f.w * f.h * 3 / 2);
     long shown = 0, late = 0;
     ok = true;
     for (long loop = 0; ok && loop < job->loops && !job->stopped(job); loop++) {
@@ -226,8 +246,11 @@ bool video_play(const struct video_job *job) {
             DWORD flags = 0; LONGLONG ts = 0; IMFSample *s = NULL; IMFMediaBuffer *b = NULL;
             hr = IMFSourceReader_ReadSample(r, VIDEO, 0, NULL, &flags, &ts, &s);
             if (FAILED(hr) || flags & MF_SOURCE_READERF_ERROR) { LOGW("video: decoding stopped (0x%lx)", hr); ok = false; if (s) IMFSample_Release(s); break; }
-            if (flags & MF_SOURCE_READERF_CURRENTMEDIATYPECHANGED && get_format(r, &f)) {
-                free(planes); planes = malloc((size_t)f.w * f.h * 3 / 2);
+            if (flags & MF_SOURCE_READERF_CURRENTMEDIATYPECHANGED) {
+                if (!get_format(r, &f)) { ok = false; if (s) IMFSample_Release(s); break; }
+                uint8_t *next = malloc((size_t)f.w * f.h * 3 / 2);
+                if (!next) { ok = false; if (s) IMFSample_Release(s); break; }
+                free(planes); planes = next;
             }
             if (s) {
                 int64_t due = begin + ts / 10000;
@@ -236,7 +259,7 @@ bool video_play(const struct video_job *job) {
                     BYTE *data; DWORD n;
                     if (SUCCEEDED(IMFMediaBuffer_Lock(b, &data, NULL, &n))) {
                         uint8_t *u = planes + (size_t)f.w * f.h, *v = u + (size_t)f.w * f.h / 4;
-                        bool whole = f.stride > 0 && n >= (size_t)f.stride * (f.matrix >> 16) * 3 / 2;
+                        bool whole = f.stride >= (LONG)f.w && (f.matrix >> 16) >= f.h && n >= (size_t)f.stride * (f.matrix >> 16) * 3 / 2;
                         if (whole) convert(&f, data, f.stride, planes, u, v);
                         IMFMediaBuffer_Unlock(b);
                         if (whole && wait_until(job, due)) { job->frame(job, planes, u, v, (int)f.w, (int)f.h); shown++; }
@@ -254,6 +277,6 @@ end:
     if (sound) { WaitForSingleObject(sound, INFINITE); CloseHandle(sound); }  // it uses p and job
     free(planes);
     if (r) IMFSourceReader_Release(r);
-    CoUninitialize();
+    if (SUCCEEDED(com)) CoUninitialize();
     return ok;
 }
