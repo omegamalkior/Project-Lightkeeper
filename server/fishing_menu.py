@@ -70,11 +70,16 @@ class FishingMenu:
     def owned_items(self):
         """Return only fishing stacks for the active role, never receipts or a save."""
         bag = inventory.snapshot(self.db, self.role, self.week)
-        return {int(k): count(v) for k, v in bag["items"].items()
-                if (k == ANGLER_TOKEN or re.fullmatch(r"580[0-9]{4}|581000[1-7]", k))
-                and count(v)}
+        items = bag["items"]
+        return {int(k): items[k] for k in inventory.fishing_keys(items) if count(items[k])}
+
+    def _retire_confirmation(self):
+        # A rejected replacement retires the old quote, not the regular menu.
+        if self.has_confirmation:
+            self.version = None
 
     def propose_sale(self, items):
+        self._retire_confirmation()
         # Inventory sends {item ID: count}, not a price or a receipt. Never
         # turn a repeated, unnumbered network request into a second charge.
         if not isinstance(items, dict) or not 0 < len(items) <= 128:
@@ -85,6 +90,7 @@ class FishingMenu:
         self.publish("", ("sale", stacks))
 
     def propose_purchase(self, shop_id, uid, bundles):
+        self._retire_confirmation()
         if (type(shop_id) is not int or type(uid) is not int or
                 (shop_id, uid) != (FISHING_SHOP, MAKESHIFT_OFFER)):
             raise ValueError("Unsupported shop or offer")
@@ -149,6 +155,7 @@ class FishingMenu:
         pending.write_bytes(("\n".join(lines) + "\n").encode("utf-8"))
         os.replace(pending, self.folder / "offer.txt")
         self.ticket, self.choices = ticket, choices
+        self.has_confirmation = proposal is not None
         self.version = self.db.data
 
     def poll(self):

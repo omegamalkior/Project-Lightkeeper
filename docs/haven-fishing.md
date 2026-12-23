@@ -75,7 +75,7 @@ input. There is no catch generator or automatic shop unlock.
    the operation and quantity. Refresh from `owned_items()` after a commit.
    Do not show a successful trade on a refused or failed save.
 
-The role's existing `equipment_v1` entry holds all stack counts in `items`.
+By default the role's existing `equipment_v1` entry holds stack counts in `items`.
 The `fishing` entry stores period, earnings, bundle usage and receipts. Trades
 preserve weapon copies, primary selection and unrelated item stacks. A new
 angler has empty `weapons` and `primary` maps until a real equipment grant.
@@ -85,7 +85,25 @@ An older fishing-only save can lack those two maps. When the fishing branch
 can already read that save, the next successful transaction fills in the
 missing maps. A stricter reader can reject an older record before fishing
 runs. That case requires migration by the shared save owner. Invalid maps
-are never overwritten.
+are never overwritten. A single missing map also blocks the trade. A rejected
+replacement offer invalidates the earlier confirmation. Ordinary menu choices
+stay usable when the user has no pending confirmation.
+
+### Stores with a separate reward inventory
+
+Some server versions maintain item counts on the avatar. A trusted host
+can pass `fishing_inventory.RewardStacks(store)` to both `FishingMenu` and
+`FishingShop` operations **only** when the store has atomic `transact`
+support and the host has verified the origin of the saved reward items.
+Never select this mode from client input or use character creation fields
+as evidence of ownership. A plain save method is insufficient.
+
+In this mode the avatar's `items` hold fish, tokens and bait. The role's
+existing equipment record keeps the limits and receipts in the same
+transaction. The adapter refuses a fishing stack in the other inventory.
+It never combines balances or migrates conflicting records. A trusted save
+owner must resolve any conflict before another trade. This adapter does
+not install a server handler or send inventory updates to a client.
 
 Legacy prototype balances move only on the first successful transaction. An
 ambiguous second balance is rejected. Direct calls to `sell_stacks` and `buy_makeshift`

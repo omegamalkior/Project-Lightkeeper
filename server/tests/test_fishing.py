@@ -73,7 +73,7 @@ class FishingTests(unittest.TestCase):
         self.shop.sell(self.db, "a", "sale", 1, "5800999", 2)
         path = Path(self.db.path)
         before = path.read_bytes()
-        for cost in (0, -1, 1.5):
+        for cost in (0, -1, 1.5, True, "10", None):
             with self.subTest(cost=cost), patch("fishing.TOKEN_PRICE", cost):
                 with self.assertRaisesRegex(ValueError, "Invalid inventory quantity"):
                     self.default.buy_makeshift(self.db, "a", "buy", 1)

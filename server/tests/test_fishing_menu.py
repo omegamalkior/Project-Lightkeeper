@@ -113,6 +113,103 @@ class FishingInventoryTests(unittest.TestCase):
         self.assertTrue(self.shop.buy_makeshift(self.reload(), "1", "buy", 3))
         self.assertEqual(self.items(), {"5810001": 5})
 
+    def test_partial_loadout_cannot_be_replaced_by_a_purchase(self):
+        self.seed({"2500017": 10}, weapons={"a": 301}, primary={"101": "a"})
+        before = self.save.read_bytes()
+        for missing in ("weapons", "primary"):
+            with self.subTest(missing=missing):
+                db = self.reload()
+                del db.data["equipment_v1"]["1"][missing]
+                live = json.dumps(db.data, sort_keys=True)
+                with self.assertRaisesRegex(ValueError, "^Invalid equipment map$"):
+                    self.shop.buy_makeshift(db, "1", "buy", 3)
+                self.assertEqual(json.dumps(db.data, sort_keys=True), live)
+                self.assertEqual(self.save.read_bytes(), before)
+        self.assertTrue(self.shop.buy_makeshift(self.reload(), "1", "buy", 3))
+        self.assertEqual(self.reload().data["equipment_v1"]["1"]["primary"], {"101": "a"})
+
+    def test_rejected_replacement_invalidates_the_previous_confirmation(self):
+        self.seed({"2500017": 10, "5800999": 2})
+        before = self.save.read_bytes()
+        menu = self.Menu(self.db, 1, self.folder)
+        menu.propose_sale({5800999: 1})
+        sale = self.select("Confirm inventory")
+        with self.assertRaisesRegex(ValueError, "Insufficient fish"):
+            menu.propose_sale({5800999: 3})
+        self.assertIsNone(self.submit(menu, sale))
+        self.assertEqual(self.save.read_bytes(), before)
+
+        menu.propose_purchase(110, 11020, 1)
+        purchase = self.select("Confirm 5")
+        with self.assertRaisesRegex(ValueError, "Unsupported shop"):
+            menu.propose_purchase(110, 0, 1)
+        self.assertIsNone(self.submit(menu, purchase))
+        self.assertEqual(self.save.read_bytes(), before)
+        menu.propose_purchase(110, 11020, 1)
+        self.assertEqual(self.submit(menu, self.select("Confirm 5")), ("purchase", 1))
+        self.assertEqual(self.items(), {"5800999": 2, "5810001": 5})
+
+    def test_reward_stacks_share_one_commit_with_limits_and_gear(self):
+        from fishing_inventory import RewardStacks
+
+        self.db.data["avatars"]["1"]["items"] = {"5800999": 1, "900": 7}
+        self.db.data["avatars"]["2"]["items"] = {"2500017": 90}
+        self.seed({"other": 3}, weapons={"a": 301}, primary={"101": "a"})
+        db = RewardStacks(self.db)
+        menu = self.Menu(db, 1, self.folder)
+        self.assertEqual(menu.owned_items(), {5800999: 1})
+        self.assertTrue(self.shop.record_catch(db, 1, "caught", 3, "5800999"))
+        menu.propose_sale({5800999: 2})
+        self.assertEqual(self.submit(menu, self.select("Confirm inventory")), ("sale", 2))
+        self.assertEqual(menu.owned_items(), {2500017: 10})
+        saved = self.save.read_bytes()
+        with patch.object(os, "replace", side_effect=OSError("test")):
+            with self.assertRaises(OSError):
+                self.shop.buy_makeshift(db, 1, "buy", 3)
+        self.assertEqual(self.save.read_bytes(), saved)
+        self.assertEqual(menu.owned_items(), {2500017: 10})
+        self.assertTrue(self.shop.buy_makeshift(RewardStacks(self.reload()), 1, "buy", 3))
+        reopened = RewardStacks(self.reload())
+        self.assertFalse(self.shop.buy_makeshift(reopened, 1, "buy", 3))
+        self.assertEqual(reopened.data["avatars"]["1"]["items"], {"5810001": 5, "900": 7})
+        self.assertEqual(reopened.data["avatars"]["2"]["items"], {"2500017": 90})
+        owner = reopened.data["equipment_v1"]["1"]
+        self.assertEqual(owner["items"], {"other": 3})
+        self.assertEqual(owner["primary"], {"101": "a"})
+        self.assertEqual(owner["fishing"]["earned"], 10)
+        self.assertEqual(owner["fishing"]["bundles"], 1)
+
+    def test_no_implicit_reward_import_or_split_inventory(self):
+        from fishing_inventory import RewardStacks
+
+        with self.assertRaisesRegex(TypeError, "transactional store"):
+            RewardStacks(object())
+        self.db.data["avatars"]["1"]["items"] = {"2500017": 10}
+        self.db.save()
+        saved = self.save.read_bytes()
+        with self.assertRaisesRegex(ValueError, "Conflicting inventories"):
+            self.shop.record_catch(self.db, 1, "caught", 3, "5800999")
+        self.assertEqual(self.save.read_bytes(), saved)
+        self.seed({"5800999": 1})
+        saved = self.save.read_bytes()
+        for db in (self.db, RewardStacks(self.db)):
+            with self.assertRaisesRegex(ValueError, "Conflicting inventories"):
+                self.Menu(db, 1, self.folder)
+            with self.assertRaisesRegex(ValueError, "Conflicting inventories"):
+                self.shop.buy_makeshift(db, 1, "buy", 3)
+            self.assertEqual(self.save.read_bytes(), saved)
+
+    def test_reward_key_alias_cannot_create_another_balance(self):
+        from fishing_inventory import RewardStacks
+
+        self.db.data["avatars"]["1"]["items"] = {"02500017": 10}
+        self.db.save()
+        saved = self.save.read_bytes()
+        for db in (self.db, RewardStacks(self.db)):
+            with self.assertRaisesRegex(ValueError, "Invalid reward item ID"):
+                self.shop.record_catch(db, 1, "caught", 3, "5800999")
+            self.assertEqual(self.save.read_bytes(), saved)
+
     def test_older_fishing_only_record_changes_only_after_a_commit(self):
         self.seed({"5800999": 2})
         before = self.save.read_bytes()

@@ -78,7 +78,7 @@ class FishingShop:
     def buy_makeshift(self, db, role, receipt, week, bundles=1):
         """Charge the token offer only. Other offers have different prerequisites."""
         _count(bundles, 1)
-        cost = bundles * TOKEN_PRICE
+        cost = bundles * _count(TOKEN_PRICE, 1)
 
         def purchase(bag):
             if inventory.quantity(bag, ANGLER_TOKEN) < cost:
@@ -99,7 +99,8 @@ def _apply(db, role, receipt, week, operation, change):
         raise ValueError("Missing transaction ID")
 
     def stage(state):
-        bag = inventory.stage(state, role, week, receipt, operation)
+        bag = inventory.stage(state, role, week, receipt, operation,
+                              reward_stacks=isinstance(db, inventory.RewardStacks))
         if bag is None:
             return False
         change(bag)
