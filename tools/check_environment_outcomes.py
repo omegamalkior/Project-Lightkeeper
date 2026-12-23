@@ -43,6 +43,16 @@ def check(case):
     return verdict, conflicts, missing
 
 
+def parse_observation(text):
+    def unique_fields(pairs):
+        fields = dict(pairs)
+        if len(fields) != len(pairs):
+            raise ValueError("duplicate JSON field")
+        return fields
+
+    return json.loads(text, object_pairs_hook=unique_fields)
+
+
 def self_test():
     base = dict(target="A1", other="A10", expect_open=True, expect_credits=1, coop=True)
     good = dict(open_visual=True, collision_clear=True, crossed=True,
@@ -76,7 +86,20 @@ def self_test():
         got, conflicts, missing = check(dict(spec, seen=observed))
         if got != want:
             raise AssertionError((label, want, got, conflicts, missing))
-    print(f"{len(trials)} synthetic verdict checks passed. No client was run.")
+    valid = json.dumps(dict(base, seen=good))
+    if check(parse_observation(valid))[0] != "PASS":
+        raise AssertionError("valid JSON")
+    for duplicate in (
+        valid.replace('"crossed": true', '"crossed": false, "crossed": true'),
+        valid.replace('"crossed": true', '"crossed": true, "crossed": null'),
+        valid.replace('"coop": true', '"coop": false, "coop": true'),
+    ):
+        try:
+            parse_observation(duplicate)
+        except ValueError:
+            continue
+        raise AssertionError("accepted duplicate field")
+    print(f"{len(trials)} verdict and 4 parsing checks passed. No client was run.")
 
 
 def main(args):
@@ -85,7 +108,7 @@ def main(args):
         return 0
     if len(args) != 1:
         raise ValueError("pass an observation JSON file or --self-test")
-    result, conflicts, missing = check(json.loads(Path(args[0]).read_text(encoding="utf-8-sig")))
+    result, conflicts, missing = check(parse_observation(Path(args[0]).read_text(encoding="utf-8-sig")))
     print(json.dumps(dict(result=result, conflicts=conflicts, missing=missing)))
     return {"PASS": 0, "FAIL": 1, "UNKNOWN": 2}[result]
 

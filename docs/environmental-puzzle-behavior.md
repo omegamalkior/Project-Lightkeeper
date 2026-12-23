@@ -13,6 +13,9 @@ python -I -B tools/check_environment_outcomes.py --self-test
 python -I -B tools/check_environment_outcomes.py observation.json
 ```
 
+Each JSON field must appear once at most. Repeated fields, including those inside
+`seen`, make the observation invalid (exit 3) regardless of order.
+
 ## Define the trial before observing it
 
 Use two distinct anonymous control labels. Select a single barrier, and decide
