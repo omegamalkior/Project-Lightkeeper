@@ -1,10 +1,19 @@
 """Offline slot changes with synthetic characters and weapon records. -A"""
+from copy import deepcopy
 from pathlib import Path
 import runpy
 import sys
+import tempfile
 from types import SimpleNamespace
 import unittest
 from unittest.mock import Mock, patch
+
+SERVER = Path(__file__).resolve().parents[1]
+if str(SERVER) not in sys.path:
+    sys.path.insert(0, str(SERVER))
+
+from progress import Conflict
+from progress.game import CharacterStore, GameProfile
 
 
 class CharacterSlotTest(unittest.TestCase):
@@ -16,8 +25,10 @@ class CharacterSlotTest(unittest.TestCase):
                                    "Role_roleData": {f"h{role}": {"equips": {}}}},
                                weapon_record=lambda uid, weapon, now: {"weaponID": weapon})
         with patch.dict(sys.modules, gate=gate, combat=SimpleNamespace(table=tables.__getitem__),
-                        abilities=SimpleNamespace(), rewards=SimpleNamespace()):
+                        abilities=SimpleNamespace(),
+                        rewards=SimpleNamespace(item_of=lambda saved, record: record["weaponID"])):
             module = runpy.run_path(str(Path(__file__).resolve().parents[1] / "characters.py"))
+        self.gate = gate
         self.db = gate.DB
         self.save = gate.DB.save
         self.weapons = {uid: {"weaponID": uid.upper()} for uid in ("a", "b", "c")}
@@ -28,20 +39,32 @@ class CharacterSlotTest(unittest.TestCase):
             "h44": {"equips": {"energy": "missing"}}}}
 
         def update(me, path, value):
-            table, key = path
+            target = self.view
+            for key in path[:-1]:
+                target = target[key]
             if value is None:
-                self.view[table].pop(key, None)
+                target.pop(path[-1], None)
             else:
-                self.view[table][key] = value
+                target[path[-1]] = value
 
         self.drawn = []
         self.actor = s = SimpleNamespace(
             avatar_id=1, avatar={"roleid": "11", "role": "h41"}, weapons=self.weapons,
             ammo={"energy": "b"}, slot="energy", spaceno=1, arrived=True,
-            abilities=SimpleNamespace(first=lambda *args: {}, leave=Mock(), become=Mock()),
-            combat=SimpleNamespace(recover=Mock()), set_attr=update, entity_call=Mock(),
+            abilities=SimpleNamespace(first=lambda *args: {}, leave=Mock(), become=Mock(), hold=Mock()),
+            combat=SimpleNamespace(recover=Mock()), quests=SimpleNamespace(event=Mock()),
+            set_attr=update, entity_call=Mock(),
             set_props=lambda me, fields: self.view.update(fields),
             arm=lambda: s.ammo.update(s.equipped), draw=lambda slot: self.drawn.append(s.ammo[slot]))
+
+        def take_weapon(slot, uid):
+            s.equipped[slot] = uid, s.weapons[uid]["weaponID"]
+            if s.ammo:
+                s.ammo[slot] = s.equipped[slot]
+                if slot == s.slot:
+                    s.draw(slot)
+
+        s.take = take_weapon
         self.chars = module["Characters"](s)
         self.chars.role = "h41"
         self.chars.ready(self.view)
@@ -175,6 +198,118 @@ class CharacterSlotTest(unittest.TestCase):
                 self.assertEqual(self.chars.role, "h41")
                 self.assertEqual(self.actor.avatar, previous)
                 self.actor.abilities.leave.assert_not_called()
+
+    def test_equip_transfer_from_active_into_empty_slot_clears_slot_and_draws_remaining(self):
+        self.actor.ammo = {"kinetic": ("a", "A"), "energy": ("b", "B")}
+        self.actor.slot = self.view["Weapon_usingSlot"] = "kinetic"
+        self.chars.equip("h43", "kinetic", "a")
+        self.assertEqual(self.chars.equips["h43"], {"kinetic": "a"})
+        self.assertEqual(self.chars.equips["h41"], {"energy": "b"})
+        self.assertEqual(self.view["Role_roleData"]["h43"]["equips"], {"kinetic": "a"})
+        self.assertEqual(self.view["Role_roleData"]["h41"]["equips"], {"energy": "b"})
+        self.assertEqual(self.view["Equip_weaponUid"], {"energy": "b", "superability": "11h41relic"})
+        self.assertEqual(self.actor.equipped, {"energy": ("b", "B")})
+        self.assertEqual(self.actor.ammo, {"energy": ("b", "B")})
+        self.assertEqual(self.actor.slot, "")
+        self.assertEqual(self.view["Weapon_usingSlot"], "")
+        self.assertEqual(self.drawn, [("b", "B")])
+        self.assertEqual(self.actor.avatar["equips"], {"h43": {"kinetic": "a"}, "h41": {"kinetic": ""}})
+        self.save.assert_called_once()
+        self.actor.quests.event.assert_called_once_with("ChangeEquip", itemID="A")
+
+    def test_equip_transfer_last_weapon_leaves_active_unarmed_and_rearms_only_in_combat(self):
+        self.chars.take("h42")
+        self.drawn.clear()
+        self.save.reset_mock()
+        self.actor.slot = self.view["Weapon_usingSlot"] = "kinetic"
+        self.chars.equip("h43", "kinetic", "c")
+        self.assertEqual(self.chars.equips["h42"], {})
+        self.assertEqual(self.actor.equipped, {})
+        self.assertEqual(self.actor.ammo, {})
+        self.assertEqual(self.actor.slot, "")
+        self.assertEqual(self.view["Weapon_usingSlot"], "")
+        self.assertEqual(self.drawn, [])
+        self.actor.abilities.hold.assert_called_once_with(None)
+        # Re-equipping an empty active character in a non-combat area stays unarmed.
+        self.actor.spaceno = 2
+        self.chars.equip("h42", "kinetic", "a")
+        self.assertEqual(self.actor.equipped, {"kinetic": ("a", "A")})
+        self.assertEqual(self.actor.ammo, {})
+        self.assertEqual(self.drawn, [])
+        # Transfer away again, then re-equip in a combat area to arm and draw.
+        self.chars.equip("h41", "kinetic", "a")
+        self.actor.spaceno = 1
+        self.chars.equip("h42", "kinetic", "a")
+        self.assertEqual(self.actor.ammo, {"kinetic": ("a", "A")})
+        self.assertEqual(self.drawn, [("a", "A")])
+
+    def test_equip_save_failure_and_rejection_keep_roster_and_client_unchanged(self):
+        for present in (True, False):
+            with self.subTest(present=present):
+                if present:
+                    self.actor.avatar["equips"] = {"h41": {"kinetic": "a"}}
+                else:
+                    self.actor.avatar.pop("equips", None)
+                before_avatar = deepcopy(self.actor.avatar)
+                before_equips = {r: dict(slots) for r, slots in self.chars.equips.items()}
+                before_equipped = dict(self.actor.equipped)
+                self.actor.entity_call.reset_mock()
+                self.actor.quests.event.reset_mock()
+                self.save.side_effect = OSError("write failed")
+                with self.assertRaises(OSError):
+                    self.chars.equip("h42", "kinetic", "a")
+                self.assertEqual(self.chars.equips, before_equips)
+                self.assertEqual(self.actor.equipped, before_equipped)
+                self.assertEqual(self.actor.avatar, before_avatar)
+                self.actor.entity_call.assert_not_called()
+                self.actor.quests.event.assert_not_called()
+        self.save.side_effect = None
+        self.save.reset_mock()
+        self.db.profile = SimpleNamespace(transact=Mock(return_value=False))
+        self.chars.equip("h42", "kinetic", "a")
+        self.assertEqual(self.chars.equips["h41"]["kinetic"], "a")
+        self.assertEqual(self.chars.equips["h42"]["kinetic"], "c")
+        self.actor.entity_call.assert_not_called()
+        self.actor.quests.event.assert_not_called()
+        self.save.assert_not_called()
+
+    def test_equip_ignores_unknown_missing_and_unchanged(self):
+        self.chars.equip("h99", "kinetic", "a")
+        self.chars.equip("h41", "kinetic", "missing")
+        self.chars.equip("h41", "kinetic", "a")
+        self.save.assert_not_called()
+        self.actor.entity_call.assert_not_called()
+        self.actor.quests.event.assert_not_called()
+
+    def test_equip_persists_with_character_store_rejects_conflict_and_recovers_previous(self):
+        with tempfile.TemporaryDirectory() as folder:
+            disk = Path(folder) / "gate_db.json"
+            store = CharacterStore(disk)
+            store.add_avatar({"roleid": "11", "role": "h41"})
+            self.gate.DB = store
+            self.actor.avatar = store.avatars()["11"]
+            self.actor.ammo = {"kinetic": ("a", "A"), "energy": ("b", "B")}
+            self.actor.slot = self.view["Weapon_usingSlot"] = "kinetic"
+            before = disk.read_bytes()
+            self.chars.equip("h43", "kinetic", "a")
+            reopened = CharacterStore(disk)
+            self.assertEqual(reopened.avatars()["11"]["equips"], {"h43": {"kinetic": "a"}, "h41": {"kinetic": ""}})
+            recovered = Path(folder) / "recovered.json"
+            GameProfile.recover_to(disk, recovered)
+            self.assertEqual(recovered.read_bytes(), before)
+            # Competing writer invalidates the stale session before another swap.
+            peer = CharacterStore(disk)
+            peer.award_team_xp("11", "peer-event", 25)
+            after_peer = disk.read_bytes()
+            self.actor.entity_call.reset_mock()
+            self.actor.quests.event.reset_mock()
+            with self.assertRaises(Conflict):
+                self.chars.equip("h42", "kinetic", "a")
+            self.assertEqual(disk.read_bytes(), after_peer)
+            self.assertEqual(self.chars.equips["h43"], {"kinetic": "a"})
+            self.assertEqual(self.chars.equips["h42"], {"kinetic": "c"})
+            self.actor.entity_call.assert_not_called()
+            self.actor.quests.event.assert_not_called()
 
 
 if __name__ == "__main__":

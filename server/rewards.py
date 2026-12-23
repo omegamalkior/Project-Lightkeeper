@@ -249,8 +249,12 @@ class Rewards:
         weapons = {uid: weapon for uid, weapon in gear["Backpack_weaponData"].items()
                    if not {uid, weapon["weaponID"]} & {*avatar.get("gone", [])}}  # those he has dismantled
         for role, equips in avatar.get("equips", {}).items():
+            if role not in gear["Role_roleData"]:
+                continue
             for slot, uid in equips.items():
-                if role in gear["Role_roleData"] and (uid in weapons or uid in avatar.get("weapons", {})):
+                if uid == "":
+                    gear["Role_roleData"][role]["equips"].pop(slot, None)
+                elif uid in weapons or uid in avatar.get("weapons", {}):
                     gear["Role_roleData"][role]["equips"][slot] = uid
         wallet, bags = {}, {name: {} for name in BAGS.values()}
         for item, number in numbers(avatar.get("items", {})).items():
@@ -396,25 +400,59 @@ class Rewards:
 
     def break_down(self, uids):
         """The player dismantles weapons and mods for what ItemData says (rewardID), and artifacts for dust."""
-        session, avatar, rewards, exp = self.session, self.session.avatar, [], 0
+        session, avatar = self.session, self.session.avatar
         worn = {uid for equips in session.characters.equips.values() for uid in equips.values()}
-        for bag, (saved, name, grids, _) in RECORDS.items():
-            owned = avatar.setdefault(saved, {})
-            for uid in [uid for uid in uids if uid in self.bags[grids] and uid not in worn]:
+        unique = list(dict.fromkeys(uids))
+        targets = [(bag, saved, name, grids, uid)
+                   for bag, (saved, name, grids, _) in RECORDS.items()
+                   for uid in unique
+                   if uid in self.bags[grids] and uid not in worn
+                   and (uid in session.weapons if bag == WEAPON else uid in avatar.get(saved, {}))]
+        if not targets:
+            return
+        updates = _ClaimUpdates(session)
+        draft = Rewards(updates)
+        draft.bags = self.bags
+        draft._undo = []
+        maps = [avatar] + [avatar[key] for key in ("rewardCounts", "pub_info") if key in avatar]
+        undo = [(mapping, mapping.copy()) for mapping in maps]
+        removed_weapons = []
+        try:
+            dismantle_rewards, exp = [], 0
+            for bag, saved, name, grids, uid in targets:
+                owned = avatar.setdefault(saved, {})
+                draft._remember(owned, uid)
                 record = owned.pop(uid, None)
                 if bag == WEAPON:
-                    weapon = session.weapons.pop(uid)
+                    weapon = session.weapons[uid]
+                    removed_weapons.append(uid)
                     if record is None:  # one that a character began with
                         record = weapon
-                        avatar.setdefault("gone", []).append(uid)
+                        avatar["gone"] = [*avatar.get("gone", []), uid]
                 more, quality = worth(record) if bag == ARTIFACT else (0, GOLDEN)
                 exp += more
                 if quality == GOLDEN:
-                    rewards.append(entry("ItemData", item_of(saved, record)).get("rewardID"))
-                self.put(bag, grids, uid, None)
-                session.set_attr(session.avatar_id, ["Backpack_" + name, uid], None)
-        avatar["latestItems"] = [thing for thing in avatar.get("latestItems", []) if thing not in uids]
-        self.give(*filter(None, rewards), **({DUST_REWARD: dust(exp)} if exp else {}))
+                    dismantle_rewards.append(entry("ItemData", item_of(saved, record)).get("rewardID"))
+                draft.put(bag, grids, uid, None)
+                updates.set_attr(session.avatar_id, ["Backpack_" + name, uid], None)
+            removed = {uid for *_, uid in targets}
+            if "latestItems" in avatar:
+                avatar["latestItems"] = [thing for thing in avatar["latestItems"] if thing not in removed]
+            got = draft._collect(list(filter(None, dismantle_rewards)), {DUST_REWARD: dust(exp)} if exp else {})
+            gate.DB.save()
+        except Exception:
+            for mapping, key, previous in reversed(draft._undo):
+                if previous is _MISSING:
+                    mapping.pop(key, None)
+                else:
+                    mapping[key] = previous
+            for mapping, previous in undo:
+                mapping.clear()
+                mapping.update(previous)
+            raise
+        for uid in removed_weapons:
+            session.weapons.pop(uid, None)
+        self._publish_claim(updates, draft.moved, got)
 
     def random_weapon(self, bundle):
         """Which weapon it is, and its gear level: the highest one that fits the team level."""
@@ -537,8 +575,15 @@ class Rewards:
         for saved, name in (("artifacts", "artifactFragmentData"), ("weapons", "weaponData")):
             record = self.session.avatar.get(saved, {}).get(uid)
             if record and record["isNew"]:  # it tells us twice
-                record["isNew"] = type(record["isNew"])(0)
-                gate.DB.save()
+                previous = record["isNew"]
+                record["isNew"] = type(previous)(0)
+                try:
+                    gate.DB.save()
+                except Exception:
+                    record["isNew"] = previous
+                    raise
+                if saved == "weapons" and uid in self.session.weapons:
+                    self.session.weapons[uid]["isNew"] = record["isNew"]
                 self.session.set_attr(self.session.avatar_id, ["Backpack_" + name, uid, "isNew"], record["isNew"])
 
     def latest(self, thing):

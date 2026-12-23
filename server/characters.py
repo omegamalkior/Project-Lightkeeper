@@ -158,15 +158,72 @@ class Characters:
             session.arm()
             session.draw(next(iter(session.equipped)))
 
+    def _save_equips(self, updates, slot):
+        """Persist weapon slot assignments before changing the live roster or client."""
+        avatar = self.session.avatar
+
+        def apply(equips):
+            for other, mine in updates:
+                equips.setdefault(other, {})[slot] = mine if mine is not None else ""
+
+        profile = getattr(gate.DB, "profile", None)
+        if hasattr(profile, "transact"):
+            def commit(draft):
+                apply(draft.system("avatar").setdefault("equips", {}))
+                return True
+
+            return profile.transact(avatar["roleid"], commit)
+
+        present = "equips" in avatar
+        previous = {r: dict(slots) for r, slots in avatar.get("equips", {}).items() if isinstance(slots, dict)}
+        apply(avatar.setdefault("equips", {}))
+        try:
+            gate.DB.save()
+        except Exception:
+            if present:
+                avatar["equips"] = previous
+            else:
+                avatar.pop("equips", None)
+            raise
+        return True
+
     def equip(self, role, slot, uid):
         """A weapon for one of them. If another one carries it, he gets the old one for it."""
-        session, me, old = self.session, self.session.avatar_id, self.equips[role].get(slot)
-        for other, mine in ((role, uid), *((r, old) for r, worn in self.equips.items() if r != role and worn.get(slot) == uid)):
-            self.equips[other][slot] = session.avatar.setdefault("equips", {}).setdefault(other, {})[slot] = mine
+        session, me = self.session, self.session.avatar_id
+        if role not in self.equips or uid not in session.weapons:
+            return
+        old = self.equips[role].get(slot)
+        others = [r for r, worn in self.equips.items() if r != role and worn.get(slot) == uid]
+        if old == uid and not others:
+            return
+        updates = ((role, uid), *((r, old) for r in others))
+        if not self._save_equips(updates, slot):
+            return
+        for other, mine in updates:
+            if mine is None:
+                self.equips[other].pop(slot, None)
+            else:
+                self.equips[other][slot] = mine
             session.set_attr(me, ["Role_roleData", other, "equips", slot], mine)
             if other == self.role:
                 session.set_attr(me, ["Equip_weaponUid", slot], mine)
-                session.take(slot, mine)
+                if mine is None:
+                    session.equipped.pop(slot, None)
+                    session.ammo.pop(slot, None)
+                    if session.slot == slot:
+                        session.slot = ""
+                        session.set_props(me, {"Weapon_usingSlot": ""})
+                        if session.ammo:
+                            session.draw(next(iter(session.ammo)))
+                    if not session.equipped and hasattr(session.abilities, "hold"):
+                        session.abilities.hold(None)
+                else:
+                    was_empty = not session.equipped
+                    session.take(slot, mine)
+                    if (was_empty and getattr(session, "arrived", False) and not session.ammo
+                            and getattr(session, "spaceno", None)
+                            and not combat.table("SpaceData").get(str(session.spaceno), {}).get("NonCombatArea")):
+                        session.arm()
+                        session.draw(slot)
             session.entity_call("Role.SwitchRoleEquip", other, slot, uid if mine == old else old, mine, eid=me)
-        gate.DB.save()
         session.quests.event("ChangeEquip", itemID=rewards.item_of("weapons", session.weapons[uid]))
