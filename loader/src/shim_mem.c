@@ -169,9 +169,17 @@ static SYSV void *sh_mmap(void *addr, size_t len, int prot, int flags, int fd, i
     if (flags & L_MAP_ANONYMOUS) {
         if ((flags & L_MAP_FIXED) && addr) {
             // Do not race the final decommit's reservation check and release.
+            DWORD win_prot = prot_to_win(prot);
+            bool writable = (prot & L_PROT_WRITE) != 0;
             AcquireSRWLockExclusive(&g_maps_lock);
-            void *p = VirtualAlloc(addr, len, MEM_COMMIT, prot_to_win(prot));
-            if (p) memset(p, 0, len);
+            void *p = VirtualAlloc(addr, len, MEM_COMMIT, writable ? win_prot : PAGE_READWRITE);
+            if (p) {
+                memset(p, 0, len);
+                if (!writable) {
+                    DWORD old;
+                    if (!VirtualProtect(p, len, win_prot, &old)) p = NULL;
+                }
+            }
             ReleaseSRWLockExclusive(&g_maps_lock);
             if (!p) { SET_ERRNO(L_ENOMEM); return L_MAP_FAILED; }
             return p;

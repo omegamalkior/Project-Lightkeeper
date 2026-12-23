@@ -219,6 +219,25 @@ static void last_page_release(bool protect) {
     observed = NULL;
 }
 
+static void fixed_nonwritable(void) {
+    // MAP_FIXED | MAP_ANONYMOUS must zero and protect non-writable pages without faulting.
+    uint8_t *p = map(0, 2 * PAGE_BYTES);
+    CHECK(p != L_MAP_FAILED);
+    p[0] = 0xAA;
+    p[PAGE_BYTES] = 0xBB;
+    CHECK(sh_mmap(p, PAGE_BYTES, L_PROT_READ, L_MAP_PRIVATE | L_MAP_ANONYMOUS | L_MAP_FIXED, -1, 0) == p);
+    CHECK(p[0] == 0);
+    MEMORY_BASIC_INFORMATION mbi;
+    CHECK(VirtualQuery(p, &mbi, sizeof mbi) && mbi.State == MEM_COMMIT && (mbi.Protect & 0xFF) == PAGE_READONLY);
+    CHECK(sh_mmap(p + PAGE_BYTES, PAGE_BYTES, 0, L_MAP_PRIVATE | L_MAP_ANONYMOUS | L_MAP_FIXED, -1, 0) == p + PAGE_BYTES);
+    CHECK(VirtualQuery(p + PAGE_BYTES, &mbi, sizeof mbi) && mbi.State == MEM_COMMIT && (mbi.Protect & 0xFF) == PAGE_NOACCESS);
+    // Recommit a previously decommitted page directly as read-only.
+    CHECK(sh_munmap(p, PAGE_BYTES) == 0 && state(p) == MEM_RESERVE);
+    CHECK(sh_mmap(p, PAGE_BYTES, L_PROT_READ, L_MAP_PRIVATE | L_MAP_ANONYMOUS | L_MAP_FIXED, -1, 0) == p);
+    CHECK(p[0] == 0 && VirtualQuery(p, &mbi, sizeof mbi) && mbi.State == MEM_COMMIT && (mbi.Protect & 0xFF) == PAGE_READONLY);
+    CHECK(sh_munmap(p, 2 * PAGE_BYTES) == 0 && state(p) == MEM_FREE);
+}
+
 static HANDLE all_mapped;
 static volatile LONG ready;
 static DWORD WINAPI churn(void *arg) {
@@ -269,6 +288,7 @@ int main(void) {
     mixed_range(false);
     last_page_release(false);
     last_page_release(true);
+    fixed_nonwritable();
     // An invalid file offset fails in Windows after reserving a slot.
     CHECK(sh_mmap(NULL, PAGE_BYTES, L_PROT_READ, L_MAP_PRIVATE, 7, 1) == L_MAP_FAILED);
     CHECK(!g_map_count && !g_map_slots);
