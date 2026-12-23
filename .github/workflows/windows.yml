@@ -67,6 +67,8 @@ jobs:
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
           python -I -B tools/premix/test.py
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          python -I -B loader/tests/presentation_test.py
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
       - name: Run libc regression tests
         shell: pwsh
         run: |
@@ -94,6 +96,8 @@ jobs:
           python -E -s -B -m unittest tools.test_weather_cues
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
           python -I -B tools/test_camera_trace.py
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          python -I -B tools/tests/test_verify_patch_copies.py
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
       - name: Save tested loader
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
