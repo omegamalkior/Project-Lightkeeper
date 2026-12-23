@@ -229,7 +229,7 @@ class Combat:
     def hit(self, number):
         """A bullet of an enemy has hit the player. The shield catches it first."""
         enemy, now = self.bullets.pop(number, None), time.monotonic()
-        if enemy is None or self.dead or now < self.hurt:
+        if enemy is None or enemy.gun is None or self.dead or not self.life or now < self.hurt:
             return
         self.hurt, damage = now, enemy.gun.damage * self.session.abilities.guard
         caught = min(self.life["shield"], damage * SHIELD_RATE)
@@ -237,7 +237,8 @@ class Combat:
         self.show(shield=self.life["shield"] - caught, hp=max(0.0, self.life["hp"] - left * HEALTH_RATE))
         if self.life["hp"] <= 0:
             # back to the last checkpoint of the mission, or to where no enemy saw him
-            self.die(enemy, self.session.back or (self.session.enemies.safe, self.session.yaw))
+            safe = self.session.enemies.safe or self.session.position or (0.0, 0.0, 0.0)
+            self.die(enemy, self.session.back or (safe, self.session.yaw))
 
     def strength(self, weapon_id, level, explosion, prefab_id, hit, share=1.0):
         """What a hit of the player's weapon costs an enemy, and whether it was a precise one. share: of a blow with a sword."""

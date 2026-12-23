@@ -39,6 +39,8 @@ WALK, RUN, TURN = 1.5, 7.0, math.radians(20)  # metres a second (RUN: from a doo
 STEP = 0.1  # seconds between two positions (UConst.NONPLAYER_SYN_INTERVAL)
 FORGET = 6.0  # seconds without seeing the player until a group goes on
 RETURN, UNSEEN = 180.0, 60.0  # seconds until a group that was killed is back, and how far away the player must be; ours
+_VEC3 = struct.Struct("<BfBfBf")
+_TAG_FLOAT = struct.Struct("<Bf")
 
 
 class Enemy:
@@ -114,6 +116,7 @@ class Enemies:
     """The enemies that a session's player can meet."""
     def __init__(self, session):
         self.session, self.groups = session, []
+        self._by_id = {}  # eid -> Enemy for O(1) lookups on hits, perception, and state sync
         self.safe = None  # where no enemy saw the player the last time
         self.since, self.scripts = 0.0, []  # DRGATE_LEVELS
         self.last_tick = time.monotonic()
@@ -139,6 +142,7 @@ class Enemies:
             if in_space is not None:
                 in_space.pop(eid, None)
         self.groups = []
+        self._by_id.clear()
 
     def arrive(self):
         self.since, self.safe = time.monotonic(), self.session.position
@@ -160,16 +164,28 @@ class Enemies:
 
     def find(self, eid):
         """The enemy with this entity id, or None."""
-        return next((e for group in self.groups for e in group.members if e.eid == eid), None)
+        if not self.groups:
+            return None
+        enemy = self._by_id.get(eid)
+        if enemy is not None:
+            return enemy
+        for group in self.groups:
+            for e in group.members:
+                if e.eid == eid:
+                    self._by_id[eid] = e
+                    return e
+        return None
 
     def add(self, prefab_id, position, yaw=0.0, *hp, door=None):
         """An enemy of a mission. It comes only once, and from its door if it has one."""
         group = Group([prefab_id], position, math.radians(yaw))
         group.once = True
-        group.members.append(self.enemy(prefab_id, door or position, group.yaw, *hp))
-        group.members[0].post = list(position) if door else None
+        enemy = self.enemy(prefab_id, door or position, group.yaw, *hp)
+        enemy.post = list(position) if door else None
+        group.members.append(enemy)
         self.groups.append(group)
-        return group.members[0].eid
+        self._by_id[enemy.eid] = enemy
+        return enemy.eid
 
     def enemy(self, prefab_id, position, yaw, *hp):
         # Validate weapon lookup before allocating an entity in the scene.
@@ -193,10 +209,13 @@ class Enemies:
             camp = CAMPS.get(prefab.get("Property", {}).get("race"), 3)
             staged.append((prefab_id, [x, y, z], hp, camp))
         for prefab_id, pos, hp, camp in staged:
-            group.members.append(self.enemy(prefab_id, pos, group.yaw, hp, camp))
+            enemy = self.enemy(prefab_id, pos, group.yaw, hp, camp)
+            group.members.append(enemy)
+            self._by_id[enemy.eid] = enemy
 
     def remove(self, group):
         for e in group.members:
+            self._by_id.pop(e.eid, None)
             self.session.remove_entity(e.eid)
         group.members, group.alert = [], False
 
@@ -226,7 +245,10 @@ class Enemies:
     def notice(self, group, alert):
         """The group sees the player, or has lost sight of the player."""
         group.alert = alert
+        monsters = self.session.monsters
         for e in group.members:
+            if monsters.get(e.eid, 0) <= 0:
+                continue
             if alert and e.to and not e.post:
                 self.stop(e)
             if alert and e.gun:
@@ -243,23 +265,43 @@ class Enemies:
         previous, self.last_tick = self.last_tick, now
         if self.scripts and now - self.since > 10:  # before, a change of joinEtsData throws them out again
             self.load_level()
-        hidden, changed = True, False
-        for group in self.groups[:]:
+        monsters = self.session.monsters
+        dead = self.session.combat.dead
+        hidden, changed, expired = True, False, None
+        for group in self.groups:
             away = math.dist(player, group.points[0])
-            here = [e for e in group.members if e.eid in self.session.monsters]
-            if group.members and not here:  # the player has killed them all
+            members = group.members
+            if not members:
+                if not group.once and away < NEAR and now > group.back and (away > UNSEEN or not group.back):
+                    self.create(group)
+                    members = group.members
+                if not members:
+                    hidden = hidden and away > UNSEEN / 2
+                    if group.alert:
+                        if now - group.changed > FORGET:
+                            self.notice(group, False)
+                            changed = True
+                    else:
+                        group.changed = now
+                    continue
+            here = [e for e in members if e.eid in monsters]
+            if len(here) != len(members):
+                for e in members:
+                    if e.eid not in monsters:
+                        self._by_id.pop(e.eid, None)
+            if not here:  # the player has killed them all
                 group.back = now + RETURN
                 if group.once:
-                    self.groups.remove(group)
+                    if expired is None:
+                        expired = []
+                    expired.append(group)
             group.members = here
-            if group.once:
-                pass
-            elif here and away > FAR:
+            if not group.once and here and away > FAR:
+                if group.alert:
+                    changed = True
                 self.remove(group)
-            elif not here and away < NEAR and now > group.back and (away > UNSEEN or not group.back):
-                self.create(group)
-            alive = [e for e in group.members if self.session.monsters[e.eid] > 0]
-            seen = [e.notices(player) for e in alive if e.sees & IN_SIGHT and not self.session.combat.dead]
+            alive = [e for e in group.members if monsters[e.eid] > 0]
+            seen = [e.notices(player) for e in alive if e.sees & IN_SIGHT and not dead]
             hidden = hidden and not seen and away > UNSEEN / 2
             if bool(seen) == group.alert:
                 group.changed = now
@@ -281,10 +323,20 @@ class Enemies:
                 elif group.patrol and now > e.wait:
                     x, y, z = random.choice(group.points)
                     self.walk(e, [x + random.uniform(-2, 2), y, z + random.uniform(-2, 2)])
-        if hidden and not self.session.combat.dead:
+        if expired:
+            for group in expired:
+                if group.alert:
+                    changed = True
+                self.groups.remove(group)
+        if hidden and not dead:
             self.safe = player
+        if not changed and any(monsters.get(e.eid, 0) <= 0 for e in self.session.combat.enemies):
+            changed = True
         if changed:
-            self.session.combat.watch([e for group in self.groups if group.alert for e in group.members])
+            self.session.combat.watch([
+                e for group in self.groups if group.alert for e in group.members
+                if monsters.get(e.eid, 0) > 0
+            ])
         if moved:
             self.session.call("update_aoi_info", b"".join(gate.pb_field(1, info) for info in moved), quiet=True)
 
@@ -316,6 +368,6 @@ class Enemies:
 
 def position_info(guid, pos, yaw, speed):
     """PositionInfo {guid, pos, dir, speed, stamp}. The stamp is a clock in ms, of which only 15 bits count."""
-    floats = lambda *v: b"".join(struct.pack("<Bf", i << 3 | 5, x) for i, x in enumerate(v, 1))
-    return (gate.pb_field(1, guid) + gate.pb_field(4, floats(*pos)) + gate.pb_field(5, floats(yaw)) +
-            struct.pack("<Bf", 6 << 3 | 5, speed) + gate.pb_field(7, int(time.time() * 1000) % 0x8000))
+    return (gate.pb_field(1, guid) + gate.pb_field(4, _VEC3.pack(13, pos[0], 21, pos[1], 29, pos[2])) +
+            gate.pb_field(5, _TAG_FLOAT.pack(13, yaw)) + _TAG_FLOAT.pack(53, speed) +
+            gate.pb_field(7, int(time.time() * 1000) % 0x8000))

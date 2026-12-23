@@ -245,6 +245,107 @@ class EnemyCombatStateTests(unittest.TestCase):
         self.assertEqual(len(s.to_come), 1)
         self.assertIs(s.to_come[0][1], wave2)
 
+    def test_tick_drops_despawned_and_dead_alerted_enemies_from_watch_list(self):
+        now = [100.0]
+        clock = SimpleNamespace(monotonic=lambda: now[0], time=lambda: 1000.0)
+        with patch.object(enemies, "time", clock):
+            # Case A: open-world alerted group despawned beyond FAR must leave combat.enemies.
+            s = make_session(now)
+            g = enemies.Group(["unarmed"], [5.0, 0.0, 0.0], 0.0)
+            eid = s.create_monster("unarmed", [5.0, 0.0, 0.0], 0.0, 100.0)
+            enemy = enemies.Enemy(eid, "unarmed", [5.0, 0.0, 0.0], 0.0, s.combat)
+            g.members.append(enemy)
+            g.alert = True
+            s.enemies.groups.append(g)
+            s.combat.watch([enemy])
+            s.position = (200.0, 0.0, 0.0)
+            now[0] += enemies.STEP
+            s.enemies.tick()
+            self.assertEqual(g.members, [])
+            self.assertEqual(s.combat.enemies, [])
+            self.assertIsNone(s.enemies.find(eid))
+
+            # Case B: alerted once-group defeated and removed must not stay in combat.enemies.
+            s2 = make_session(now)
+            eid2 = s2.enemies.add("unarmed", [5.0, 0.0, 0.0], 0.0, 100.0)
+            e2 = s2.enemies.find(eid2)
+            s2.enemies.groups[0].alert = True
+            s2.enemies.groups[0].changed = now[0]
+            s2.combat.watch([e2])
+            s2.remove_entity(eid2)
+            now[0] += enemies.STEP
+            s2.enemies.tick()
+            self.assertEqual(s2.enemies.groups, [])
+            self.assertEqual(s2.combat.enemies, [])
+            self.assertIsNone(s2.enemies.find(eid2))
+
+    def test_notice_skips_dead_corpses_awaiting_delayed_removal(self):
+        now = [100.0]
+        s = make_session(now)
+        living_id = s.enemies.add("unarmed", [5.0, 0.0, 0.0], 0.0, 100.0)
+        corpse_id = s.create_monster("unarmed", [6.0, 0.0, 0.0], 0.0, 0.0)
+        corpse = enemies.Enemy(corpse_id, "unarmed", [6.0, 0.0, 0.0], 0.0, s.combat)
+        s.enemies.groups[0].members.append(corpse)
+        s.props.clear()
+        s.enemies.notice(s.enemies.groups[0], True)
+        self.assertEqual([eid for eid, _ in s.props], [living_id])
+
+    def test_combat_hit_guards_empty_life_missing_gun_and_none_safe_spawn(self):
+        now = [100.0]
+        s = make_session(now)
+        s.combat.life = {}
+        s.combat.bullets[1] = SimpleNamespace(eid=b"m1", gun=SimpleNamespace(damage=10.0))
+        s.combat.hit(1)
+        self.assertFalse(s.combat.dead)
+
+        s.combat.life = {"hp": 50.0, "shield": 0.0}
+        s.combat.bullets[2] = SimpleNamespace(eid=b"m1", gun=None)
+        s.combat.hit(2)
+        self.assertFalse(s.combat.dead)
+
+        s.enemies.safe = None
+        s.back = None
+        s.position = (3.0, 4.0, 5.0)
+        s.combat.bullets[3] = SimpleNamespace(eid=b"m1", gun=SimpleNamespace(damage=500.0))
+        s.combat.hit(3)
+        self.assertTrue(s.combat.dead)
+        self.assertEqual(s.combat.back[0], (3.0, 4.0, 5.0))
+
+    def test_mark_enemy_handles_ungrouped_monster_and_position_info_wire_exact(self):
+        now = [100.0]
+        s = make_session(now)
+        s.step = 6
+        ungrouped = s.create_monster("unarmed", [1.0, 2.0, 3.0], 0.0, 100.0)
+        s.fight = [ungrouped]
+        s.mark_enemy()
+        self.assertEqual(s.marked, ungrouped)
+
+        # Verify precompiled position_info packing matches original struct encoding byte-for-byte.
+        import struct
+        with patch.object(enemies.time, "time", return_value=1234.567):
+            got = enemies.position_info(42, [1.25, -2.5, 3.75], 0.5, 7.0)
+            floats = lambda *v: b"".join(struct.pack("<Bf", i << 3 | 5, x) for i, x in enumerate(v, 1))
+            want = (enemies.gate.pb_field(1, 42) + enemies.gate.pb_field(4, floats(1.25, -2.5, 3.75)) +
+                    enemies.gate.pb_field(5, floats(0.5)) + struct.pack("<Bf", 6 << 3 | 5, 7.0) +
+                    enemies.gate.pb_field(7, int(1234.567 * 1000) % 0x8000))
+            self.assertEqual(got, want)
+
+    def test_find_index_tracks_add_direct_append_remove_and_leave(self):
+        now = [100.0]
+        s = make_session(now)
+        e1_id = s.enemies.add("unarmed", [1.0, 0.0, 0.0], 0.0, 100.0)
+        self.assertIsNotNone(s.enemies.find(e1_id))
+        manual_group = enemies.Group(["unarmed"], [2.0, 0.0, 0.0], 0.0)
+        e2_id = s.create_monster("unarmed", [2.0, 0.0, 0.0], 0.0, 100.0)
+        e2 = enemies.Enemy(e2_id, "unarmed", [2.0, 0.0, 0.0], 0.0, s.combat)
+        manual_group.members.append(e2)
+        s.enemies.groups.append(manual_group)
+        self.assertIs(s.enemies.find(e2_id), e2)
+        s.enemies.remove(manual_group)
+        self.assertIsNone(s.enemies.find(e2_id))
+        s.enemies.leave()
+        self.assertIsNone(s.enemies.find(e1_id))
+
 
 if __name__ == "__main__":
     unittest.main()

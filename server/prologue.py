@@ -412,8 +412,9 @@ class Prologue:
         if alive and alive[0] != self.marked:
             self.end_node()
             self.marked = alive[0]
+            enemy = self.enemies.find(self.marked)
             self.start_node(NODE_TARGET_POS, self.quest, STORY[self.step]["fight"],
-                            self.enemies.find(self.marked).post or self.places[self.marked], 1)
+                            enemy.post if enemy and enemy.post else self.places[self.marked], 1)
 
     def end_node(self):
         if self.node:
