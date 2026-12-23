@@ -19,10 +19,13 @@ def _load_coverage_tool():
     return tool, module
 
 
+FLAGS = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+
+
 def check(exe, root, expected, *args, status=0):
     result = subprocess.run(
         [exe, "--data-root", root, "--show-language", *args],
-        capture_output=True, text=True, timeout=30,
+        capture_output=True, text=True, timeout=30, creationflags=FLAGS,
     )
     if result.returncode != status or result.stdout.strip() != expected:
         raise AssertionError((args, result.returncode, result.stdout, result.stderr))
@@ -56,7 +59,8 @@ def check_packs(exe, temp):
         nonlocal verified_cli_once
         if not verified_cli_once:
             codes = subprocess.check_output(
-                [sys.executable, "-I", "-B", tool, folder, "--verified-codes"], text=True, timeout=30,
+                [sys.executable, "-I", "-B", tool, folder, "--verified-codes"],
+                text=True, timeout=30, creationflags=FLAGS,
             ).strip()
             verified_cli_once = True
         else:
