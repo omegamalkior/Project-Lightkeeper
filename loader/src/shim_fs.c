@@ -934,7 +934,7 @@ typedef struct {
     int fd;
 } l_DIR;
 
-static void dir_collect(l_DIR *d, const wchar_t *dir, bool lower) {
+static void dir_collect(l_DIR *d, const wchar_t *dir, bool lower, size_t dedup_n) {
     wchar_t pat[2100];
     _snwprintf(pat, 2100, L"%ls\\*", dir);
     WIN32_FIND_DATAW fd;
@@ -944,14 +944,21 @@ static void dir_collect(l_DIR *d, const wchar_t *dir, bool lower) {
         char name[256];
         w_to_utf8(fd.cFileName, name, sizeof name);
         bool dup = false;
-        for (size_t i = 0; i < d->n && !dup; i++) dup = !strcmp(d->items[i].name, name);
+        // Entries within one Win32 directory are unique; only deduplicate against the upper layer.
+        for (size_t i = 0; i < dedup_n && !dup; i++) dup = !strcmp(d->items[i].name, name);
         if (dup) continue;
         if (lower && strcmp(name, ".") && strcmp(name, "..")) {
             char child[1400];
             snprintf(child, sizeof child, "%s/%s", d->path, name);
             if (vfs_is_whiteout(child)) continue;
         }
-        if (d->n == d->cap) { d->cap = d->cap ? d->cap * 2 : 64; d->items = realloc(d->items, d->cap * sizeof *d->items); }
+        if (d->n == d->cap) {
+            size_t next_cap = d->cap ? d->cap * 2 : 64;
+            dir_item *items = realloc(d->items, next_cap * sizeof *d->items);
+            if (!items) break;
+            d->items = items;
+            d->cap = next_cap;
+        }
         snprintf(d->items[d->n].name, 256, "%s", name);
         d->items[d->n].type = (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) ? 4 /* DT_DIR */ : 8 /* DT_REG */;
         d->n++;
@@ -968,11 +975,12 @@ static l_DIR *dir_open(const char *path, int fd) {
     const wchar_t *probe = has_up ? up : low;
     if (!(GetFileAttributesW(probe) & FILE_ATTRIBUTE_DIRECTORY)) { SET_ERRNO(L_ENOTDIR); return NULL; }
     l_DIR *d = calloc(1, sizeof *d);
+    if (!d) { SET_ERRNO(L_ENOMEM); return NULL; }
     snprintf(d->path, sizeof d->path, "%s", path);
     d->fd = fd;
     // A read can resolve directly to the lower layer. Keep its child whiteout filter.
-    if (has_up && !(has_low && !wcscmp(up, low))) dir_collect(d, up, false);
-    if (has_low) dir_collect(d, low, true);
+    if (has_up && !(has_low && !wcscmp(up, low))) dir_collect(d, up, false, 0);
+    if (has_low) dir_collect(d, low, true, d->n);
     return d;
 }
 static SYSV l_DIR *sh_opendir(const char *path) {

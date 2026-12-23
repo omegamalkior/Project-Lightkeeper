@@ -102,6 +102,8 @@ def test(exe, cwd):
         (["--fullscreen", "--touch-keys"], 2),
         (["--width", "--fullscreen", "--test-audio"], 2),
         (["--height", "--touch-keys", "--test-audio"], 2),
+        (["--test-audio", "--language", "--silent-audio"], 2),
+        (["--test-audio", "--available-languages", "--silent-audio"], 2),
     ]
     for args, expected in cases:
         run = execute([exe, *args], cwd, 15)

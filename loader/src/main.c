@@ -37,7 +37,8 @@ int main(int argc, char **argv) {
     for (int i = 1; i < argc; i++)
         if (!strcmp(argv[i], "--debug")) {
             const char *root = "runtime";
-            for (int k = 1; k + 1 < argc; k++) if (!strcmp(argv[k], "--data-root")) root = argv[k + 1];
+            for (int k = 1; k + 1 < argc; k++)
+                if (!strcmp(argv[k], "--data-root") && strncmp(argv[k + 1], "--", 2) != 0) root = argv[k + 1];
             CreateDirectoryA(root, NULL);
             return debugger_main(argc, argv, root);
         }

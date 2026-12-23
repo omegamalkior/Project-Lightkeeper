@@ -118,6 +118,7 @@ static DWORD WINAPI player_thread(void *p) {
         }
         LeaveCriticalSection(&o->lock);
         WaitForSingleObject(o->ev, wait);
+        if (o->quit) break;
         player_drain(o, true);
         if (g_log_level >= LOG_DEBUG && GetTickCount64() >= next_report) {
             EnterCriticalSection(&o->lock);
@@ -168,9 +169,21 @@ static SYSV SLresult play_SetPlayState(void *self, uint32_t st) {
     LeaveCriticalSection(&o->lock);
     return SL_OK;
 }
-static SYSV SLresult play_GetPlayState(void *self, uint32_t *st) { *st = OBJ(self)->play_state; return SL_OK; }
-static SYSV SLresult play_GetDuration(void *self, uint32_t *ms) { *ms = 0xFFFFFFFF; return SL_OK; }  // unknown
+static SYSV SLresult play_GetPlayState(void *self, uint32_t *st) {
+    if (!st) return SL_PARAM;
+    sl_obj *o = OBJ(self);
+    EnterCriticalSection(&o->lock);
+    *st = o->play_state;
+    LeaveCriticalSection(&o->lock);
+    return SL_OK;
+}
+static SYSV SLresult play_GetDuration(void *self, uint32_t *ms) {
+    if (!ms) return SL_PARAM;
+    *ms = 0xFFFFFFFF;
+    return SL_OK;  // unknown
+}
 static SYSV SLresult play_GetPosition(void *self, uint32_t *ms) {
+    if (!ms) return SL_PARAM;
     sl_obj *o = OBJ(self);
     EnterCriticalSection(&o->lock);
     *ms = o->bytes_per_sec ? (uint32_t)(o->played_bytes * 1000 / o->bytes_per_sec) : 0;
@@ -232,6 +245,7 @@ static SYSV SLresult bq_Enqueue(void *self, const void *buf, uint32_t size) {
 }
 static SYSV SLresult bq_Clear(void *self) { player_reset(OBJ(self)); return SL_OK; }
 static SYSV SLresult bq_GetState(void *self, uint32_t *state) {  // {count, playIndex}
+    if (!state) return SL_PARAM;
     sl_obj *o = OBJ(self);
     EnterCriticalSection(&o->lock);
     state[0] = (uint32_t)o->count;
@@ -253,7 +267,7 @@ static const void *g_cfg_vt[] = { (void *)sl_ok, (void *)sl_ok, (void *)sl_unsup
 // ---- object (SLObjectItf) ----
 static SYSV SLresult obj_Realize(void *self, uint32_t async) { return SL_OK; }
 static SYSV SLresult obj_Resume(void *self, uint32_t async) { return SL_OK; }
-static SYSV SLresult obj_GetState(void *self, uint32_t *st) { *st = 2; return SL_OK; }  // REALIZED
+static SYSV SLresult obj_GetState(void *self, uint32_t *st) { if (!st) return SL_PARAM; *st = 2; return SL_OK; }  // REALIZED
 static SYSV SLresult obj_GetInterface(void *self, const void *iid, void **out) {
     sl_obj *o = OBJ(self);
     sl_itf *r = NULL;
@@ -271,9 +285,12 @@ static SYSV void obj_AbortAsyncOperation(void *self) {}
 static SYSV void obj_Destroy(void *self) {
     sl_obj *o = OBJ(self);
     if (o->kind == K_PLAYER) {
+        EnterCriticalSection(&o->lock);
         o->play_state = 1;
         player_reset(o);
+        LeaveCriticalSection(&o->lock);
         InterlockedExchange(&o->quit, 1);
+        if (o->ev) SetEvent(o->ev);
         if (o->thread) { WaitForSingleObject(o->thread, INFINITE); CloseHandle(o->thread); }
         if (o->wo && waveOutClose(o->wo) == WAVERR_STILLPLAYING) {
             LOGW("audio: driver still owns buffers, retaining player storage");
@@ -420,6 +437,7 @@ int audio_selftest(void) {
     ((fn_get_itf)VT(pl_obj)[3])(pl_obj, *iid_play, &play);
     ((fn_get_itf)VT(pl_obj)[3])(pl_obj, *iid_bq, &bq);
     static tone_ctx t;
+    memset(&t, 0, sizeof t);
     t.bq = bq;
     ((fn_reg_cb)VT(bq)[3])(bq, tone_cb, &t);
     tone_cb(bq, &t);  // prime two buffers, as games do
