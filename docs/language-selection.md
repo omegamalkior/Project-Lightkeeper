@@ -23,9 +23,11 @@ changing the selection and launching in one step.
 The loader accepts the locale tags above as well as `zh-Hans`, `zh-Hant`,
 `zh-TW` and `es-419`. The two-letter Android country field uses MX for the
 Latin American Spanish option. Each data root has its own
-`drloader-language.txt`. A missing or malformed preference defaults to
-English without rewriting the file. Invalid command-line choices and failed
-saves stop the launch.
+`drloader-language.txt` (plain UTF-8 or UTF-8 with BOM). A missing or
+malformed preference defaults to English without rewriting the file; when an
+inventory is supplied via `--available-languages` or `--language-patch`,
+English must be available in that inventory or launch stops without rewriting
+the file. Invalid command-line choices and failed saves stop the launch.
 
 This sets the Android locale presented at startup. It does not download or
 mount packs, change voice settings or read back a choice from the game's

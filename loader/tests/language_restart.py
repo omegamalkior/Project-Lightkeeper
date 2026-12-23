@@ -139,11 +139,18 @@ def main(exe):
         check(exe, Path(temp) / "second", "en en-US")
         pref.write_bytes(b"hk\r\n")
         check(exe, root, "hk zh-HK")
-        for malformed in [b"", b"ja\x00garbage", b"hk\ncn", b"x" * 40]:
+        pref.write_bytes(b"\xef\xbb\xbfja\r\n")
+        check(exe, root, "ja ja-JP")
+        pref.write_bytes(b"\xef\xbb\xbfzh-Hant\n")
+        check(exe, root, "hk zh-HK")
+        for malformed in [b"", b"\xef\xbb\xbf", b"ja\x00garbage", b"hk\ncn", b"x" * 40]:
             pref.write_bytes(malformed)
             check(exe, root, "en en-US")
             if pref.read_bytes() != malformed:
                 raise AssertionError("An invalid preference was overwritten")
+            err = check(exe, root, "", "--available-languages", "cn", status=2)
+            if "English is not available" not in err or pref.read_bytes() != malformed:
+                raise AssertionError(("Unexpected no-en fallback", err))
         pref.unlink()
         pref.mkdir()
         check(exe, root, "", "--language", "cn", status=2)

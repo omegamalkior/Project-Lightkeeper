@@ -122,6 +122,35 @@ class LanguageIndexTest(unittest.TestCase):
                                 packs={"Patch.mpk": blob}, use_subprocess=True)
         self.assertEqual(output, "en\n")
 
+    def test_utf8_cjk_paths_and_invalid_encodings(self):
+        blob = b"synthetic-cjk-\xe6\x97\xa5\xe6\x9c\xac\xe8\xaa\x9e"
+        digest = hashlib.md5(blob, usedforsecurity=False).hexdigest()
+        index = {
+            f"GameConfig/LangExData/{code}/{stem}{code}.json": [len(blob), 0, digest, 0, 0, 0]
+            for code in ("en", "ja", "cn", "hk", "es_la")
+            for stem in ("", "patch_", "patchGame_")
+        }
+        with tempfile.TemporaryDirectory(prefix="lk_日本語_中文_") as directory:
+            root = Path(directory)
+            (root / "loadJson.txt").write_bytes(json.dumps(index, ensure_ascii=False).encode("utf-8-sig"))
+            (root / "Patch.mpk").write_bytes(blob)
+            run = subprocess.run([sys.executable, "-I", TOOL, directory, "--verified-codes"],
+                                 capture_output=True, text=True, timeout=15)
+            self.assertEqual(run.returncode, 0, run.stderr)
+            self.assertEqual(run.stdout, "en,ja,cn,hk,es_la\n")
+            self.assertNotIn(directory, run.stdout + run.stderr)
+        dup_raw = json.dumps(records())[:-1] + r', "GameConfig/LangExData/ja/\u006aa.json": [1,0,"' + ("0" * 32) + r'",0,0,0]}'
+        self.run_check(dup_raw, 2)
+        fw_index = records()
+        fw_index["GameConfig/LangExData/ja/ja.json"][2] = "\uff10" * 32
+        self.run_check(fw_index, 2, "--verified-codes")
+        with tempfile.TemporaryDirectory() as directory:
+            (Path(directory) / "loadJson.txt").write_bytes('{"日本語":1}'.encode("cp932"))
+            run = subprocess.run([sys.executable, "-I", TOOL, directory],
+                                 capture_output=True, text=True, timeout=15)
+            self.assertEqual(run.returncode, 2)
+            self.assertNotIn("Traceback", run.stderr)
+
 
 if __name__ == "__main__":
     unittest.main()

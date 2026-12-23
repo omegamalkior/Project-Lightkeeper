@@ -52,9 +52,15 @@ static const loader_language *load_choice(const char *path) {
     CloseHandle(file);
     const loader_language *saved = NULL;
     if (ok && count < sizeof buf && !memchr(buf, 0, count)) {
-        while (count && (buf[count - 1] == '\n' || buf[count - 1] == '\r')) count--;
-        buf[count] = 0;
-        saved = lookup(buf);
+        char *start = buf;
+        if (count >= 3 && (unsigned char)buf[0] == 0xEF &&
+            (unsigned char)buf[1] == 0xBB && (unsigned char)buf[2] == 0xBF) {
+            start += 3;
+            count -= 3;
+        }
+        while (count && (start[count - 1] == '\n' || start[count - 1] == '\r')) count--;
+        start[count] = 0;
+        saved = lookup(start);
     }
     if (saved) return saved;
     fprintf(stderr, "Invalid saved language, using English\n");
@@ -81,7 +87,10 @@ static const loader_language *resolve(const loader_language *preferred, const ch
     }
     if (seen[preferred - choices]) return preferred;
     if (!seen[0]) {
-        fprintf(stderr, "Neither %s nor English is available\n", preferred->code);
+        if (preferred == choices)
+            fprintf(stderr, "English is not available\n");
+        else
+            fprintf(stderr, "Neither %s nor English is available\n", preferred->code);
         return NULL;
     }
     fprintf(stderr, "Language %s unavailable, using en for this launch\n", preferred->code);
