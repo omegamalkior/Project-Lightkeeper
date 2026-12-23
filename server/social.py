@@ -181,9 +181,13 @@ def perform(path, actor, action, arg=None, *, expected_view=None):
         require(role(arg) != actor, "cannot target yourself")
     with closing(sqlite3.connect(path)) as db:
         db.execute("PRAGMA foreign_keys=ON")
-        db.executescript(SCHEMA)
+        ready = db.execute("PRAGMA user_version").fetchone()[0] == 1
+        if not ready:
+            db.executescript(SCHEMA)
         with db:
             db.execute("BEGIN" if action == "show" else "BEGIN IMMEDIATE")
+            if not ready and action != "show":
+                db.execute("PRAGMA user_version=1")
             if expected_view is not None:
                 require(expected_view == (actor, snapshot(db, actor)),
                         "Social state changed. Review the updated list and try again.")

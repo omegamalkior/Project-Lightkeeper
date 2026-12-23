@@ -223,3 +223,23 @@ class SocialTests(unittest.TestCase):
         self.assertEqual(self.cli("33", "show")["invitations"], [])
         with self.assertRaisesRegex(ValueError, "officer required"):
             self.do("22 invite 33")
+
+    def test_schema_user_version_fast_path_and_legacy_readonly(self):
+        import os
+        import sqlite3
+        from contextlib import closing
+        self.do("11 unblock 22")
+        self.assertEqual(self.do("11 show")["revisions"], {})
+        with closing(sqlite3.connect(self.db)) as conn:
+            self.assertEqual(conn.execute("PRAGMA user_version").fetchone()[0], 1)
+            conn.execute("PRAGMA user_version=0")
+            conn.commit()
+        os.chmod(self.db, 0o444)
+        try:
+            self.assertEqual(self.do("11 show")["friends"], [])
+        finally:
+            os.chmod(self.db, 0o666)
+        self.do("11 request 22")
+        with closing(sqlite3.connect(self.db)) as conn:
+            self.assertEqual(conn.execute("PRAGMA user_version").fetchone()[0], 1)
+        self.assertEqual(self.do("22 show")["incoming"], ["11"])
