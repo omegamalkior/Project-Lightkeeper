@@ -19,14 +19,31 @@ def positive(value):
     return value
 
 
+def _exact_int_key(container, key):
+    for existing in container:
+        if existing == key:
+            return type(existing) is int
+    return False
+
+
 def _row(table, key):
     if not isinstance(table, Mapping):
         raise Unresolved("Missing table")
-    row = table.get(key)
-    if type(key) is int and str(key) in table:
-        if key in table:
+    if type(key) is int:
+        has_int = key in table
+        has_str = str(key) in table
+        if has_int and has_str:
             raise Unresolved(f"Duplicate numeric key {key}")
-        row = table[str(key)]
+        if has_int:
+            if not _exact_int_key(table, key):
+                raise Unresolved(f"Invalid numeric key {key}")
+            row = table[key]
+        elif has_str:
+            row = table[str(key)]
+        else:
+            row = None
+    else:
+        row = table.get(key)
     if not isinstance(row, Mapping):
         raise Unresolved(f"Missing record for {key}")
     return row
@@ -46,9 +63,12 @@ class Requirement:
 
     def satisfied(self, finished, active_nodes):
         # IsTaskFinish accepts a fully finished task even for a node-specific link.
-        if self.task in finished:
+        if self.task in finished and _exact_int_key(finished, self.task):
             return True
-        return self.node is not None and self.node in active_nodes.get(self.task, ())
+        if self.node is None or self.task not in active_nodes or not _exact_int_key(active_nodes, self.task):
+            return False
+        nodes = active_nodes[self.task]
+        return self.node in nodes and any(type(n) is int and n == self.node for n in nodes)
 
 
 def prerequisites(task):
@@ -89,8 +109,8 @@ class StageReward:
         return f"task/{self.task_id}/step/{self.step}"
 
 
-def _direct_item(row, source, drop_groups):
-    if row.get("number") != source or row.get("deprecated", False):
+def _direct_item(row, source, drop_groups, *, ignore=()):
+    if row.get("number") != source or row.get("deprecated", False) is not False:
         raise Unresolved("Wrong or inactive reward source")
     ref = row.get("dropID")
     if type(ref) is not str or not re.fullmatch(r"[1-9][0-9]*", ref):
@@ -99,7 +119,8 @@ def _direct_item(row, source, drop_groups):
         raise Unresolved("A drop group outranks a numeric item reference")
     if "Rate" in row or "Group" in row:
         raise Unresolved("Conditional or grouped reward")
-    if any(key in row for key in ("rankRange", "levelS", "levelE", "LV", "Weight", "dropCond")):
+    if any(key in row and key not in ignore
+           for key in ("rankRange", "levelS", "levelE", "LV", "Weight", "dropCond")):
         raise Unresolved("Reward depends on a condition or a selection")
     count = row.get("dropWeight")
     if (type(count) not in (int, float) or count <= 0 or

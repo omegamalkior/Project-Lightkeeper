@@ -68,8 +68,6 @@ def route(flow):
 def active_step(flow, task_data):
     """Require an unambiguous active node, even if the map has old finished rows."""
     task, nodes = _accepted(task_data)
-    if str(TASK) in task_data:
-        raise Unresolved("Duplicate journal task")
     active = None
     retained = {}
     for key, entry in nodes.items():
@@ -191,7 +189,7 @@ def _dialogue(ref, catalog, scripts):
         if links in ((), []):
             # Python can match True or 1.0 to integer 1. JSON text keys do
             # not need this scan. Unreachable lines do not affect this path.
-            if integer_keys and any(type(k) is not int and k in ids for k in lookup):
+            if integer_keys and any(type(k) not in (int, str) and k in ids for k in lookup):
                 raise Unresolved("Invalid numeric dialogue key")
             return name, meta["canSkip"], tuple(ids)
         key = _one(links)
@@ -318,8 +316,12 @@ def chapter_review(task_data, flow, chapters, listeners, controls, *, completed,
     if len({g.control for g in goals}) != len(goals):
         raise Unresolved("Repeated chapter target claim")
     # A dependency on the entire quest would block the final objective forever.
-    local = [dict(g.conditions)["stepIdx"] for g in goals if g.event == "TaskStepSuccess"
-             and dict(g.conditions)["taskID"] == TASK]
+    local = []
+    for g in goals:
+        if g.event == "TaskStepSuccess":
+            cond = dict(g.conditions)
+            if cond["taskID"] == TASK:
+                local.append(cond["stepIdx"])
     if len(local) != 1 or local[0] not in task_data[TASK]["finishIdxs"]:
         raise Unresolved("No distinct earlier quest checkpoint for this chapter")
     if any(g.target in claimed and g.target not in completed for g in goals):
@@ -371,9 +373,7 @@ def _weapon_option(row, source, drop_groups):
         raise Unresolved("Expected an inclusive equipment range")
     start, end = map(positive, span)
     base = positive(row.get("LV"))
-    item = _direct_item({k: v for k, v in row.items()
-                         if k not in ("rankRange", "levelS", "levelE", "LV")},
-                        source, drop_groups)
+    item = _direct_item(row, source, drop_groups, ignore=("rankRange", "levelS", "levelE", "LV"))
     if start > end or item.count != 1:
         raise Unresolved("Invalid equipment row")
     return start, end, item, base

@@ -7,7 +7,7 @@ Player input alone must never create an Objective or authorize a reward.
 from collections.abc import Mapping
 from dataclasses import dataclass
 
-from mission_route import (StageReward, Unresolved, active_stage, claim_control,
+from mission_route import (StageReward, Unresolved, _exact_int_key, active_stage, claim_control,
                            prerequisites_met)
 
 
@@ -33,7 +33,11 @@ def _text(*values):
 def _accepted(task_data):
     if not isinstance(task_data, Mapping):
         raise Unresolved("Missing task journal")
-    task = task_data.get(TASK)
+    if str(TASK) in task_data:
+        raise Unresolved("Duplicate journal task")
+    if TASK not in task_data or not _exact_int_key(task_data, TASK):
+        raise Unresolved("The quest is not accepted")
+    task = task_data[TASK]
     if (not isinstance(task, Mapping) or type(task.get("taskID")) is not int or
             task["taskID"] != TASK or type(task.get("taskAcceptStatus")) is not int or
             task["taskAcceptStatus"] != 2):

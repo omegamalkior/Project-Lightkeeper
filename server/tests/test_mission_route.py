@@ -25,6 +25,15 @@ class PrerequisiteTests(unittest.TestCase):
             with self.subTest(ref=bad), self.assertRaises(Unresolved):
                 prerequisites({"frontTask": [bad]})
 
+    def test_reject_bool_and_float_progress_ids(self):
+        self.assertFalse(prerequisites_met({"frontTask": ["1"]}, {True}, {}))
+        self.assertFalse(prerequisites_met({"frontTask": ["1"]}, {1.0}, {}))
+        self.assertFalse(prerequisites_met({"frontTask": ["1:1"]}, set(), {True: [1]}))
+        self.assertFalse(prerequisites_met({"frontTask": ["1:1"]}, set(), {1.0: [1]}))
+        self.assertFalse(prerequisites_met({"frontTask": ["1:1"]}, set(), {1: [True]}))
+        self.assertFalse(prerequisites_met({"frontTask": ["1:1"]}, set(), {1: [1.0]}))
+        self.assertTrue(prerequisites_met({"frontTask": ["1:1"]}, set(), {1: [1]}))
+
 
 class RewardMappingTests(unittest.TestCase):
     def setUp(self):
@@ -57,6 +66,19 @@ class RewardMappingTests(unittest.TestCase):
         with self.assertRaises(Unresolved):
             self.resolve()
 
+    def test_reject_bool_and_float_table_keys(self):
+        for bad_task in (80.0,):
+            self.inputs = {bad_task: {1: {"ID": 80, "step": 1, "reward": ["revised"]}}}
+            with self.assertRaises(Unresolved):
+                self.resolve()
+        for bad_step in (True, 1.0):
+            self.inputs = {80: {bad_step: {"ID": 80, "step": 1, "reward": ["revised"]}}}
+            with self.subTest(step=bad_step), self.assertRaises(Unresolved):
+                self.resolve()
+        self.inputs = {True: {1: {"ID": 1, "step": 1, "reward": ["revised"]}}}
+        with self.assertRaises(Unresolved):
+            resolve_stage(1, 1, self.inputs, self.details, {})
+
     def test_wrong_task_or_missing_stage(self):
         with self.assertRaises(Unresolved):
             resolve_stage(80, 2, self.inputs, self.details, {})
@@ -72,7 +94,8 @@ class RewardMappingTests(unittest.TestCase):
 
     def test_no_fractional_or_weighted_grant(self):
         for changes in ({"dropWeight": 0.75}, {"dropWeight": False}, {"dropWeight": float("inf")},
-                        {"dropWeight": -1}, {"deprecated": True}, {"number": "legacy"},
+                        {"dropWeight": -1}, {"deprecated": True}, {"deprecated": None},
+                        {"deprecated": 0}, {"deprecated": ""}, {"number": "legacy"},
                         {"Rate": 0.1}, {"Group": 3}, {"dropID": "random"}, {"levelE": 3},
                         {"Rate": True}, {"LV": 5}, {"Weight": 1}):
             original = self.details["revised"][2]

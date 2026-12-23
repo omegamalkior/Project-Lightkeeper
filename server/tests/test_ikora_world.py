@@ -82,6 +82,22 @@ class JournalTests(unittest.TestCase):
             with self.assertRaises(Unresolved):
                 self.reward("award")
 
+    def test_journal_rejects_float_or_duplicate_string_task_key(self):
+        self.task["nodeMap"] = {"a": {"nodeID": "talk"}}
+        float_book = {float(TASK): self.task}
+        with self.assertRaises(Unresolved):
+            Objective.from_journal("player", 4, float_book, "talk", self.bindings)
+        dup_book = {TASK: self.task, str(TASK): dict(self.task, nodeMap={})}
+        with self.assertRaises(Unresolved):
+            Objective.from_journal("player", 4, dup_book, "talk", self.bindings)
+        self.task["nodeMap"] = {"first": {"nodeID": "award"}}
+        self.book = {TASK: self.task, str(TASK): dict(self.task)}
+        with self.assertRaises(Unresolved):
+            self.reward("award")
+        self.book = {float(TASK): self.task}
+        with self.assertRaises(Unresolved):
+            self.reward("award")
+
 
 class WorldTests(unittest.TestCase):
     def setUp(self):

@@ -2,8 +2,11 @@
 from copy import deepcopy
 import json
 from pathlib import Path
+import runpy
 import sys
+from types import SimpleNamespace as Row
 import unittest
+from unittest.mock import Mock, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from ikora_flow import (active_step, arrival_target, chapter_review, join_bundle,
@@ -147,6 +150,8 @@ class FlowTests(unittest.TestCase):
         row[str(TASK)] = deepcopy(row[TASK])
         with self.assertRaises(Unresolved):
             active_step(self.flow, row)
+        with self.assertRaises(Unresolved):
+            active_step(self.flow, {float(TASK): self.current_record("talk", [])[TASK]})
 
     def test_join_refuses_a_stale_first_objective_index(self):
         data = book("join", [2])
@@ -528,6 +533,94 @@ class RewardTests(unittest.TestCase):
         self.assertEqual(self.plan(claimed_controls={52}).role.control, 51)
         with self.assertRaises(Unresolved):
             stage_preview(self.join, *args[1:], set())
+
+
+class QuestsIntegrationTests(unittest.TestCase):
+    """Verify read-only resolvers against server/quests.py records across JSON reloads. -G"""
+
+    def setUp(self):
+        self.flow = quest()
+        self.catalog = {"a": {"id": "chat"}, "b": {"id": "second"}}
+        self.scripts = {"chat": script("a", "chat", True), "second": script("b", "second", False)}
+        self.writes = []
+        self.fail_save = False
+        self.graphs = {f"taskData_{TASK}": self.flow}
+
+        def save():
+            if self.fail_save:
+                raise OSError("synthetic write failure")
+            self.writes.append(deepcopy(self.session.avatar))
+
+        gate = Row(DB=Row(save=save), game_table=self.graphs.get)
+        with patch.dict(sys.modules, {"gate": gate, "combat": Row(table=lambda _: {})}):
+            self.qmod = runpy.run_path(str(Path(__file__).resolve().parents[1] / "quests.py"))
+        self.open_session({"quests": {}, "questsDone": {str(PREVIOUS): 1}, "topTask": TASK})
+
+    def open_session(self, saved):
+        def save_quest_award(*_rewards):
+            self.qmod["gate"].DB.save()
+            return lambda end_step: end_step()
+
+        self.session = Row(
+            avatar=deepcopy(saved), avatar_id=b"player", dungeon=False, spaceno=100101,
+            log=Mock(), entity_call=Mock(), set_attr=Mock(), set_props=Mock(),
+            rewards=Row(save_quest_award=save_quest_award),
+        )
+        self.q = self.session.quests = self.qmod["Quests"](self.session)
+        self.q.people = {b"npc": "chair"}
+
+    def test_quests_record_and_json_reload_end_to_end(self):
+        self.assertTrue(self.q.take(TASK))
+        record = {TASK: self.q.record(TASK)}
+        self.assertEqual(active_step(self.flow, record).index, 2)
+        first = talk_objective("player", 1, record, self.flow, self.catalog, self.scripts)
+        self.assertEqual((first.node, first.placement, first.dialogue, first.lines),
+                         ("talk", "chair", "chat", (9, 4)))
+
+        # Advance through Quests.talk / Quests.talked, then reload session & tables via JSON.
+        self.q.talk("a", b"npc")
+        self.q.talked("a")
+        self.open_session(json.loads(json.dumps(self.writes[-1])))
+        flow = json.loads(json.dumps(self.flow))
+        catalog = json.loads(json.dumps(self.catalog))
+        scripts = json.loads(json.dumps(self.scripts))
+        self.graphs[f"taskData_{TASK}"] = flow
+        self.qmod["script"].cache_clear()
+
+        record = {TASK: self.q.record(TASK)}
+        self.assertEqual(active_step(flow, record).index, 7)
+        second = talk_objective("player", 2, record, flow, catalog, scripts)
+        self.assertEqual((second.node, second.placement, second.dialogue, second.can_skip, second.lines),
+                         ("join", None, "second", False, (9, 4)))
+
+        # Verify join_bundle resolves on the reloaded Quests.record output.
+        rt = RewardTests()
+        rt.setUp()
+        bundle = join_bundle(record, flow, rt.details, rt.controls, {}, rt.role, {}, 4, set())
+        self.assertEqual((bundle.step.node, bundle.role.control, bundle.base_level), ("join", 51, 12))
+
+        # Save failure on Quests.finish must roll back cleanly so active_step stays on "join".
+        self.fail_save = True
+        with self.assertRaises(OSError):
+            self.q.finish(TASK, "join")
+        self.fail_save = False
+        self.assertEqual(active_step(flow, {TASK: self.q.record(TASK)}).index, 7)
+
+        # Retry advances to "prepare" (index 3 < 7); reload and verify preparation().
+        self.q.finish(TASK, "join")
+        self.open_session(json.loads(json.dumps(self.writes[-1])))
+        record = {TASK: self.q.record(TASK)}
+        self.assertEqual(active_step(flow, record).index, 3)
+        prep = preparation(record, flow, {7: {"id": 7, "mustTargets": [11, 12]}}, {11}, set())
+        self.assertEqual((prep.target_level, prep.previous_chapter, prep.outstanding), (8, 7, (12,)))
+        with self.assertRaises(Unresolved):
+            preparation(record, flow, {7.0: {"id": 7, "mustTargets": [11, 12]}}, {11}, set())
+
+        # Finishing the final objective records completion and clears active tracking.
+        self.q.finish(TASK, "prepare")
+        self.assertNotIn(str(TASK), self.q.active())
+        self.assertEqual(self.session.avatar["questsDone"][str(TASK)], 1)
+        self.assertNotIn("topTask", self.session.avatar)
 
 
 if __name__ == "__main__":
