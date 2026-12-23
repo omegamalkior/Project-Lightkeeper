@@ -249,9 +249,9 @@ class Enemies:
     def notice(self, group, alert):
         """The group sees the player, or has lost sight of the player."""
         group.alert = alert
-        monsters = self.session.monsters
+        monsters = getattr(self.session, "monsters", None)
         for e in group.members:
-            if monsters.get(e.eid, 0) <= 0:
+            if monsters is not None and monsters.get(e.eid, 0) <= 0:
                 continue
             if alert and e.to and not e.post:
                 self.stop(e)
@@ -266,7 +266,9 @@ class Enemies:
         if player is None:
             self.last_tick = None
             return
-        previous, self.last_tick = self.last_tick, now
+        previous = self.last_tick
+        if previous is None or now > previous:
+            self.last_tick = now
         if self.scripts and now - self.since > 10:  # before, a change of joinEtsData throws them out again
             self.load_level()
         monsters = self.session.monsters

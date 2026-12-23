@@ -365,6 +365,150 @@ class PlayerRecoveryTests(unittest.TestCase):
         self.c.tick(self.clock + self.combat.SHIELD_AFTER + 0.10)
         self.assertEqual(self.c.life["shield"], 23.0)
 
+    def test_14_level_up_preserves_switched_character_recovery_rate(self):
+        self.actor.characters = SimpleNamespace(role="h102")
+        self.actor.avatar = {"teamLevel": 1, "teamExp": 0}
+        self.actor.combat = self.c
+        levels = {1: {"exp": 10}, 2: {"exp": 20}}
+        tables = {
+            "RoleTeamLevelData": {"2": {"baseHp": 97, "baseShield": 23}},
+            "RoleData": {
+                "h308": {"hpAutoRecover": 50.0, "shieldAutoRecover": 125.0},
+                "h102": {"hpAutoRecover": 80.0, "shieldAutoRecover": 200.0},
+            },
+        }
+        with patch.object(self.rewards_mod, "team_levels", return_value=levels), \
+                patch.object(self.rewards_mod, "reward_level", return_value=2), \
+                patch.object(self.combat, "table", side_effect=lambda key: tables.get(key, {})):
+            self.c.recover("h102")
+            self.lethal_hit()
+            self.rewards_mod.Rewards(self.actor).team_xp(10)
+        self.assertEqual(self.c.recovery, {"hp": 80.0, "shield": 200.0})
+        self.assertEqual(self.c.life, {"hp": 0.0, "shield": 0.0})
+
+    def test_15_stale_revive_during_travel_is_ignored_until_arrival(self):
+        self.lethal_hit()
+        self.assertIsNotNone(self.c.back)
+        # Travel starts (enter_space sets arrived=False before Space B finishes loading).
+        self.actor.arrived = False
+        self.c.revive()
+        self.assertTrue(self.c.dead)
+        self.actor.teleport.assert_not_called()
+        states = [
+            call.args[1]
+            for call in self.actor.entity_call.call_args_list
+            if call.args[0] == "State.Handle"
+        ]
+        self.assertEqual(states, [self.combat.STATE_DIE])
+        # Arrival in Space B stands the player up once and clears stale respawn target.
+        self.actor.arrived = True
+        self.actor.spaceno = 12
+        with patch.object(self.combat, "table", return_value={}):
+            self.c.arrive()
+        self.assertFalse(self.c.dead)
+        self.assertIsNone(self.c.back)
+        self.assertEqual(self.c.life, self.full)
+        self.c.revive()
+        self.actor.teleport.assert_not_called()
+
+    def test_16_lethal_hit_without_safe_spot_falls_back_cleanly(self):
+        # Neither mission checkpoint nor enemies.safe is populated yet: fall back to current position.
+        self.actor.back = None
+        self.actor.enemies.safe = None
+        self.actor.position = (11.0, 12.0, 13.0)
+        self.lethal_hit()
+        self.assertEqual(self.c.back, ((11.0, 12.0, 13.0), self.actor.yaw))
+        self.expect_return(((11.0, 12.0, 13.0), self.actor.yaw))
+
+        # Even if position is None, fall back to session.way_back() without crashing or stranding dead.
+        self.clock += self.combat.SAFE + 1.0
+        self.actor.position = None
+        self.actor.way_back = Mock(return_value=([4.0, 5.0, 6.0], 0.75))
+        self.actor.teleport.reset_mock()
+        self.actor.abilities.leave.reset_mock()
+        self.actor.entity_call.reset_mock()
+        self.lethal_hit()
+        self.actor.way_back.assert_called_once()
+        self.expect_return(([4.0, 5.0, 6.0], 0.75))
+
+    def test_17_hit_ignored_while_not_arrived_and_nonfinite_damage_or_heal_rejected(self):
+        # Hit during teleport/travel (arrived=False) must not damage or kill.
+        self.actor.arrived = False
+        self.c.bullets[10] = SimpleNamespace(eid=b"dummy", gun=SimpleNamespace(damage=1e6, skill=1), prefab_id=2)
+        self.c.hit(10)
+        self.assertFalse(self.c.dead)
+        self.assertEqual(self.c.life, self.full)
+        self.actor.set_props.assert_not_called()
+
+        # Non-finite or negative damage must not corrupt hp/shield or update hurt.
+        self.actor.arrived = True
+        for bad_damage in (math.nan, math.inf, -math.inf, -5.0):
+            self.c.bullets[11] = SimpleNamespace(
+                eid=b"dummy", gun=SimpleNamespace(damage=bad_damage, skill=1), prefab_id=2
+            )
+            self.c.hit(11)
+            self.assertFalse(self.c.dead)
+            self.assertEqual(self.c.life, self.full)
+            self.assertEqual(self.c.hurt, 0.0)
+
+        # Negative or non-finite heal must not reduce or corrupt hp.
+        self.c.life["hp"] = 50.0
+        for bad_heal in (-10.0, math.nan, math.inf, -math.inf):
+            self.c.heal(bad_heal)
+            self.assertEqual(self.c.life["hp"], 50.0)
+        self.c.heal(10.0)
+        self.assertEqual(self.c.life["hp"], 60.0)
+
+    def test_18_tick_with_none_position_or_full_health_is_safe(self):
+        self.actor.position = None
+        self.c.tick(self.clock + 10.0)
+        self.assertFalse(self.c.dead)
+        self.actor.set_props.assert_not_called()
+
+        # Steady-state ticks at full health/shield emit no property updates.
+        self.actor.position = (0.0, 10.0, 0.0)
+        self.c.tick(self.clock + 11.0)
+        self.c.tick(self.clock + 12.0)
+        self.actor.set_props.assert_not_called()
+
+    def test_19_box_collection_level_up_while_dead_keeps_zero_bars(self):
+        store = _MemoryStore()
+        combat_mod, rewards_mod = load_modules(store)
+        clock = 100.0
+        self.enterContext(patch.object(combat_mod, "time", SimpleNamespace(monotonic=lambda: clock)))
+        actor = SimpleNamespace(
+            arrived=True,
+            avatar=store.roles["A"],
+            avatar_id=b"A",
+            characters=SimpleNamespace(role="h308"),
+            abilities=SimpleNamespace(guard=1.0, leave=Mock()),
+            entity_call=Mock(),
+            teleport=Mock(),
+            set_props=Mock(),
+            set_attr=Mock(),
+            log=Mock(),
+            back=None,
+            enemies=SimpleNamespace(safe=(7, 8, 9)),
+            yaw=0.25,
+            weapons={},
+        )
+        fight = actor.combat = combat_mod.Combat(actor)
+        fight.props()
+        rew = rewards_mod.Rewards(actor)
+        rew.props({"Role_roleData": {}, "Backpack_weaponData": {}})
+        fight.bullets[1] = SimpleNamespace(eid=b"dummy", gun=SimpleNamespace(damage=1e6, skill=1), prefab_id=2)
+        fight.hit(1)
+        actor.set_props.reset_mock()
+
+        marked = []
+        notify = rew.save_box({"entityRewardIndex": 1}, save_step=True)
+        notify(lambda: marked.append("collected"))
+        self.assertEqual(marked, ["collected"])
+        self.assertEqual(store.writes, 1)
+        self.assertTrue(fight.dead)
+        self.assertEqual(fight.full, {"hp": 97.0, "shield": 23.0})
+        self.assertEqual(fight.life, {"hp": 0.0, "shield": 0.0})
+
 
 if __name__ == "__main__":
     unittest.main()

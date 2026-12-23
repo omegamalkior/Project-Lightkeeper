@@ -249,22 +249,30 @@ class Combat:
         self.session.set_props(self.session.avatar_id, life)
 
     def heal(self, amount):
-        if amount and not self.dead and self.life["hp"] < self.full["hp"]:
+        if amount and amount > 0 and math.isfinite(amount) and not self.dead and self.life["hp"] < self.full["hp"]:
             self.show(hp=min(self.full["hp"], self.life["hp"] + amount))
 
     def hit(self, number):
         """A bullet of an enemy has hit the player. The shield catches it first."""
         enemy, now = self.bullets.pop(number, None), time.monotonic()
-        if enemy is None or enemy.gun is None or self.dead or not self.life or now < self.hurt:
+        if enemy is None or enemy.gun is None or self.dead or not self.life or not self.session.arrived or now < self.hurt:
             return
-        self.hurt, damage = now, enemy.gun.damage * self.session.abilities.guard
+        damage = enemy.gun.damage * self.session.abilities.guard
+        if not math.isfinite(damage) or damage < 0:
+            return
+        self.hurt = now
         caught = min(self.life["shield"], damage * SHIELD_RATE)
         left = damage - caught / SHIELD_RATE
         self.show(shield=self.life["shield"] - caught, hp=max(0.0, self.life["hp"] - left * HEALTH_RATE))
         if self.life["hp"] <= 0:
             # back to the last checkpoint of the mission, or to where no enemy saw him
-            safe = self.session.enemies.safe or self.session.position or (0.0, 0.0, 0.0)
-            self.die(enemy, self.session.back or (safe, self.session.yaw))
+            back = self.session.back
+            if back is None:
+                spot = self.session.enemies.safe
+                if spot is None:
+                    spot = getattr(self.session, "position", None)
+                back = (spot, self.session.yaw) if spot is not None else self.session.way_back()
+            self.die(enemy, back)
 
     def strength(self, weapon_id, level, explosion, prefab_id, hit, share=1.0):
         """What a hit of the player's weapon costs an enemy, and whether it was a precise one. share: of a blow with a sword."""
@@ -286,21 +294,27 @@ class Combat:
         if self.dead or not self.life or not self.session.arrived:
             self.recovery_at = None
             return
-        previous, self.recovery_at = self.recovery_at, now
-        if self.session.position[1] < self.depth:
+        previous = self.recovery_at
+        if previous is None or now > previous:
+            self.recovery_at = now
+        pos = self.session.position
+        if pos is not None and pos[1] < self.depth:
             self.fall(*self.session.way_back())
             return
         # Health has the shorter delay. Most polls need no recovery work.
         if previous is None or now <= previous or now <= self.hurt + HEALTH_AFTER:
+            return
+        life, full = self.life, self.full
+        if life["hp"] >= full["hp"] and (now <= self.hurt + SHIELD_AFTER or life["shield"] >= full["shield"]):
             return
         more = {}
         for name, after in (("hp", HEALTH_AFTER), ("shield", SHIELD_AFTER)):
             # A late poll may span the end of the delay. Only the portion
             # after that boundary counts, and only once per timestamp.
             ready = self.hurt + after
-            if now > ready and self.life[name] < self.full[name]:
+            if now > ready and life[name] < full[name]:
                 elapsed = now - (previous if previous > ready else ready)
-                more[name] = min(self.full[name], self.life[name] + self.recovery[name] * elapsed)
+                more[name] = min(full[name], life[name] + self.recovery[name] * elapsed)
         if more:
             self.show(**more)
 
@@ -311,7 +325,7 @@ class Combat:
             self.die(None, (position, yaw))
 
     def die(self, enemy, back):
-        self.dead, self.killer, self.back = True, enemy, back
+        self.dead, self.killer, self.back, self.recovery_at = True, enemy, back, None
         self.bullets.clear()
         self.session.abilities.leave()
         # DieActionInfoKey: without type, dir, zone and elementType DeadState fails. The client loads the surroundings
@@ -327,7 +341,7 @@ class Combat:
 
     def revive(self):
         """The player has tapped the screen: back on his feet."""
-        if self.dead:
+        if self.dead and self.session.arrived and self.back is not None:
             position, yaw = self.back
             self.session.teleport(position, yaw)
             self.stand_up(yaw)
@@ -335,6 +349,6 @@ class Combat:
     def stand_up(self, yaw):
         self.hurt = time.monotonic() + SAFE
         if self.dead:
-            self.dead, self.killer = False, None
+            self.dead, self.killer, self.back = False, None, None
             self.show(**self.full)
             self.session.entity_call("State.Handle", STATE_REBORN, {"direction": yaw, "pitchAngle": 0.0}, eid=self.session.avatar_id)

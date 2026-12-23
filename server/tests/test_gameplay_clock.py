@@ -195,6 +195,59 @@ class GameplayClockTests(unittest.TestCase):
         self.tick(30000)
         self.assertEqual(fight.life, fight.full)
 
+    def test_non_monotonic_timestamp_does_not_rewind_or_double_apply(self):
+        s = self.scene(destination=300.)
+        self.tick(3000)
+        before = self.actor.pos[:], s.combat.life.copy()
+        self.tick(2900)
+        self.assertEqual((self.actor.pos, s.combat.life), before)
+        self.tick(3000)
+        self.assertEqual((self.actor.pos, s.combat.life), before)
+        self.tick(3100)
+        self.assertAlmostEqual(self.actor.pos[0], before[0][0] + .1 * enemies.WALK)
+        self.assertAlmostEqual(s.combat.life["hp"], before[1]["hp"] + 1.)
+
+    def test_leave_and_dead_level_up_keep_timing_isolated(self):
+        s = self.scene(destination=None)
+        s.full = {}
+        s.in_space = {}
+        self.actor.post = [20., 0., 0.]
+        self.tick(100)
+        s.enemies.leave()
+        # Ten seconds of travel gap before a new runner starts off-cycle at 10550 ms.
+        runner = SimpleNamespace(eid=b"new", pos=[0., 0., 0.], sees=0, to=None, post=[20., 0., 0.])
+        s.monsters[b"new"] = 100.
+        s.guids[b"new"] = 2
+        grp = enemies.Group([], runner.pos, 0.)
+        grp.once = True
+        grp.members.append(runner)
+        s.enemies.groups.append(grp)
+        self.now = self.origin + 10.55
+        s.enemies.ready(b"new")
+        self.tick(10600)
+        self.assertAlmostEqual(runner.pos[0], enemies.RUN * .05)
+        # Dead runner must not restart on late ready and must stay still on tick.
+        s.monsters[b"new"] = 0.
+        self.now = self.origin + 10.65
+        s.enemies.ready(b"new")
+        self.tick(10700)
+        self.assertAlmostEqual(runner.pos[0], enemies.RUN * .05)
+
+
+class PositionInfoWireTests(unittest.TestCase):
+    def test_position_info_wire_format_matches_protobuf_fields(self):
+        import struct
+        fields = []
+        fake_gate = SimpleNamespace(pb_field=lambda n, v: fields.append((n, v)) or b"")
+        fixed = SimpleNamespace(time=lambda: 1234.567)
+        with patch.object(enemies, "gate", fake_gate), patch.object(enemies, "time", fixed):
+            out = enemies.position_info(42, [1.5, -2.25, 3.75], 0.5, 7.0)
+        self.assertEqual(out, struct.pack("<Bf", 6 << 3 | 5, 7.0))
+        self.assertEqual(fields[0], (1, 42))
+        self.assertEqual(fields[1], (4, b"".join(struct.pack("<Bf", i << 3 | 5, v) for i, v in enumerate((1.5, -2.25, 3.75), 1))))
+        self.assertEqual(fields[2], (5, struct.pack("<Bf", 1 << 3 | 5, 0.5)))
+        self.assertEqual(fields[3], (7, int(1234.567 * 1000) % 0x8000))
+
 
 if __name__ == "__main__":
     unittest.main()

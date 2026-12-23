@@ -832,12 +832,30 @@ class GateSession(prologue.Prologue, quests.Handlers):
     def way_back(self, script="", key=""):
         """Where a player comes back, position and yaw: the nearest spot that an area (OfflineLandMineData) names, or
         else the one for everybody who falls out of the place (fallRebornPos)."""
-        area = game_table("Ets2Data/OfflineLandMineData").get(script, {}).get(key, {})
-        spots = [spot["landminePos"] for spot in area.get("revivePosList", [])]
-        if spots:
-            return min(spots, key=lambda p: math.dist(p, area["position"])), math.radians(area.get("teleportAngle", 0.0))
-        *to, yaw = game_table("SpaceData").get(str(self.spaceno), {}).get("fallRebornPos", [*SPAWN, 0.0])
-        return to, yaw
+        if script and key:
+            by_script = game_table("Ets2Data/OfflineLandMineData").get(script)
+            area = by_script.get(key) if isinstance(by_script, dict) else None
+            if isinstance(area, dict):
+                origin = area.get("position")
+                if isinstance(origin, (list, tuple)) and len(origin) == 3 and all(
+                        type(v) in (int, float) and math.isfinite(v) for v in origin):
+                    spots = [
+                        spot["landminePos"]
+                        for spot in (area.get("revivePosList") or ())
+                        if isinstance(spot, dict) and isinstance(spot.get("landminePos"), (list, tuple))
+                        and len(spot["landminePos"]) == 3
+                        and all(type(v) in (int, float) and math.isfinite(v) for v in spot["landminePos"])
+                    ]
+                    if spots:
+                        angle = area.get("teleportAngle", 0.0)
+                        yaw = math.radians(angle) if type(angle) in (int, float) and math.isfinite(angle) else 0.0
+                        return min(spots, key=lambda p: math.dist(p, origin)), yaw
+        place = game_table("SpaceData").get(str(self.spaceno))
+        reborn = place.get("fallRebornPos") if isinstance(place, dict) else None
+        if isinstance(reborn, (list, tuple)) and len(reborn) == 4 and all(
+                type(v) in (int, float) and math.isfinite(v) for v in reborn):
+            return list(reborn[:3]), reborn[3]
+        return list(SPAWN), 0.0
 
     def cs_ClientOfflineLogic__OnLeaveVolumeAfterTime(self, eid, script, key, *rest):
         """The player has been in deep water, in an abyss or out of bounds for too long: this is a death."""
