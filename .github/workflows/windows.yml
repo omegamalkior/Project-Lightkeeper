@@ -119,6 +119,8 @@ jobs:
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
           python -I -B tools/tests/test_livetable.py
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          python -I -B tools/tests/test_gamedata.py
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
           python -I -B tools/tests/test_archive_metadata.py
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
       - name: Verify current revision

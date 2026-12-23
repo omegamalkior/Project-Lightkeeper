@@ -24,6 +24,11 @@ def _positive(value):
     return type(value) is int and 0 < value <= 0x7fffffff
 
 
+def _positive_key(key):
+    return (type(key) is str and key.isascii() and key.isdecimal()
+            and not key.startswith("0") and _positive(int(key)))
+
+
 def _check_costs(costs, level):
     check(type(costs) is list and costs and all(map(_positive, costs))
           and _positive(level) and level <= len(costs) + 1, "Invalid saved XP costs")
@@ -36,6 +41,20 @@ def _validate_game(game):
         check(type(avatar) is dict and avatar.get("roleid") == key and key.strip(),
               "Mismatched character ID")
         check(type(avatar.get("pub_info", {})) is dict, "Invalid public character information")
+        if "bought" in avatar:
+            bought = avatar["bought"]
+            check(type(bought) is dict, "Invalid shop purchase history")
+            for goods, record in bought.items():
+                check(_positive_key(goods) and type(record) is list and len(record) == 2
+                      and type(record[0]) is int and record[0] >= 0
+                      and type(record[1]) is int and record[1] >= 0,
+                      "Invalid shop purchase record")
+        if "wardrobe" in avatar:
+            wardrobe = avatar["wardrobe"]
+            check(type(wardrobe) is dict, "Invalid wardrobe record")
+            for item, since in wardrobe.items():
+                check(_positive_key(item) and type(since) is int and since >= 0,
+                      "Invalid wardrobe entry")
     for section in ("local_missions", "team_progress", "equipment_v1"):
         entries = game.get(section, {})
         check(type(entries) is dict, "Invalid saved section")

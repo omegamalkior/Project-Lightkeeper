@@ -28,7 +28,7 @@ class GateStorageTest(unittest.TestCase):
                 del os.environ[key]
         os.environ.update(DRGATE_DB=str(self.path), DRGATE_TEAM_XP_PER_LEVEL="100")
         self.enterContext(patch.dict(sys.modules))
-        for name in ("gate", "abilities", "characters", "combat", "enemies", "prologue", "quests", "rewards"):
+        for name in ("gate", "abilities", "characters", "combat", "enemies", "prologue", "quests", "rewards", "shops"):
             sys.modules.pop(name, None)
         import gate
         self.gate = gate

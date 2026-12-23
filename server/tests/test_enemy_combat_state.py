@@ -346,6 +346,34 @@ class EnemyCombatStateTests(unittest.TestCase):
         s.enemies.leave()
         self.assertIsNone(s.enemies.find(e1_id))
 
+    def test_arrive_drgate_levels_loads_first_quest_and_guards_missing_quests(self):
+        import os
+        now = [100.0]
+        s = make_session(now)
+        # Stub without .quests must not crash under DRGATE_LEVELS=1.
+        with patch.dict(os.environ, {"DRGATE_LEVELS": "1"}):
+            s.enemies.arrive()
+        self.assertTrue(s.enemies.scripts)
+
+        # Real session with .quests invokes quests.load(quests.FIRST) only when script is missing.
+        s.quests = SimpleNamespace(load=Mock())
+        with patch.dict(os.environ, {"DRGATE_LEVELS": "1"}), patch.object(enemies.quests, "script", return_value={}):
+            s.enemies.arrive()
+        s.quests.load.assert_called_once_with(enemies.quests.FIRST)
+
+        # Existing taskData_10001 script or active dungeon skips duplicate quest load.
+        s.quests.load.reset_mock()
+        with patch.dict(os.environ, {"DRGATE_LEVELS": "1"}), patch.object(enemies.quests, "script", return_value={"nodes": {}}):
+            s.enemies.arrive()
+        s.quests.load.assert_not_called()
+
+        s.enemies.scripts = []
+        s.dungeon = 602201
+        with patch.dict(os.environ, {"DRGATE_LEVELS": "1"}), patch.object(enemies.quests, "script", return_value={}):
+            s.enemies.arrive()
+        s.quests.load.assert_not_called()
+        self.assertEqual(s.enemies.scripts, [])
+
 
 if __name__ == "__main__":
     unittest.main()

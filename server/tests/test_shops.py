@@ -1,0 +1,262 @@
+"""Offline regression checks for server/shops.py atomicity, validation, and limits."""
+import copy
+import json
+import os
+from pathlib import Path
+import sys
+import tempfile
+from types import SimpleNamespace
+import unittest
+from unittest.mock import patch
+
+
+def make_tables():
+    return {
+        "VendorType": {
+            "110": {"showType": "BuyInFishingShop", "scheduleID": 1},
+            "200": {"showType": "BuyInGeneralShop"},
+            "999": {"showType": "EventShop", "eventNo": 42},
+        },
+        "VendorItem": {
+            "11020": {"shop": 110, "currency": 2500017, "currencyNum": 10, "itemId": 5810001, "count": 5, "purchaseLimit": 2, "refreshType": 2},
+            "20001": {"shop": 200, "currency": 1001, "currencyNum": 25, "itemId": 2001, "count": 2, "purchaseLimit": 3, "refreshType": 1},
+            "20002": {"shop": 200, "currency": 1001, "currencyNum": 15, "itemId": 3001, "count": 1, "purchaseLimit": 1, "refreshType": 4},
+            "20003": {"shop": 200, "currency": 1001, "currencyNum": 0, "itemId": 2001, "count": 1, "purchaseLimit": 1, "refreshType": 1},
+            "20004": {"shop": 200, "currency": 1001, "currencyNum": 10, "itemId": 4001, "count": 1, "purchaseLimit": -1},
+            "20090": {"shop": 200, "currency": 1001, "currencyNum": -100, "itemId": 2001, "count": 1, "purchaseLimit": -1},
+            "20091": {"shop": 200, "currency": 1001, "currencyNum": True, "itemId": 2001, "count": 1, "purchaseLimit": -1},
+            "20092": {"shop": 200, "currency": 1001, "currencyNum": 10, "itemId": 2001, "count": 0, "purchaseLimit": -1},
+            "20093": {"shop": 200, "currency": 1001, "currencyNum": 10, "itemId": 2001, "count": -1, "purchaseLimit": -1},
+            "20094": {"shop": 200, "currency": 9999999, "currencyNum": 1, "itemId": 2001, "count": 1, "purchaseLimit": -1},
+            "20095": {"shop": 200, "purchaseLimit": -1},
+            "20096": {"shop": 200, "currency": 1001, "currencyNum": 10, "itemId": 8888, "count": 1, "purchaseLimit": -1},
+        },
+        "ItemData": {
+            "1001": {"itemType": 1, "possessItemLimit": 999999},
+            "2001": {"itemType": 2, "possessItemLimit": 999},
+            "2500017": {"itemType": 2, "possessItemLimit": 999999},
+            "5810001": {"itemType": 2, "possessItemLimit": 999},
+            "3001": {"itemType": 3},
+            "4001": {"itemType": 4, "weaponItemID": 4001, "perk": [11, 22]},
+            "8888": {"itemType": 99},
+        },
+        "ItemTypeData": {
+            "1": {"itemClass": "glimmer"},
+            "2": {"itemClass": "material"},
+            "3": {"itemClass": "dressGhost"},
+            "4": {"itemClass": "weapon"},
+            "99": {"itemClass": "unsupported"},
+        },
+        "ItemClassData": {
+            "glimmer": {"bagType": 20},
+            "material": {"bagType": 40},
+            "weapon": {"bagType": 30},
+        },
+        "RoleTeamLevelData": {"1": {"exp": 100}},
+        "WeaponData": {"w_shop": {"itemID": 4001}},
+    }
+
+
+class ShopsTests(unittest.TestCase):
+    def setUp(self):
+        self.root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        self.save = self.root / "gate_db.json"
+        self.enterContext(patch.dict(os.environ, DRGATE_DB=str(self.save)))
+        self.enterContext(patch.object(sys, "path", [str(Path(__file__).resolve().parents[1]), *sys.path]))
+        self.enterContext(patch.dict(sys.modules))
+        for name in ("gate", "abilities", "characters", "combat", "enemies", "prologue", "quests", "rewards", "shops",
+                     "fishing", "fishing_inventory"):
+            sys.modules.pop(name, None)
+        import gate
+        import rewards
+        import shops
+        self.gate = gate
+        self.rewards = rewards
+        self.shops = shops
+        self.tables = make_tables()
+        self.enterContext(patch.object(gate, "game_table", side_effect=lambda name: self.tables.get(name, {})))
+        self.enterContext(patch.object(rewards.combat, "table", side_effect=lambda name: self.tables.get(name, {})))
+        self._clear_caches()
+        self.db = gate.DB
+        self.db.add_avatar({"roleid": "1000000001", "name": "Buyer", "items": {"1001": 100, "2500017": 30}})
+
+    def _clear_caches(self):
+        for fn in (self.rewards.entry, self.rewards.items, self.rewards.team_levels, self.rewards._weapons_by_item):
+            fn.cache_clear()
+
+    def make_session(self):
+        notices = []
+        avatar = self.gate.DB.avatars()["1000000001"]
+        session = SimpleNamespace(
+            avatar=avatar,
+            avatar_id=b"1000000001",
+            weapons={},
+            set_attr=lambda *a: notices.append(("set_attr", a)),
+            set_props=lambda *a: notices.append(("set_props", a)),
+            entity_call=lambda *a, **k: notices.append(("entity_call", a)),
+            log=lambda *a: notices.append(("log", a)),
+            combat=SimpleNamespace(props=lambda: {}),
+        )
+        session.rewards = self.rewards.Rewards(session)
+        props = session.rewards.props({"Role_roleData": {}, "Backpack_weaponData": {}})
+        session.weapons = props["Backpack_weaponData"]
+        session.shops = self.shops.Shops(session)
+        return session, notices
+
+    def test_successful_wallet_and_material_purchases_persist_and_order_notices(self):
+        session, notices = self.make_session()
+        session.shops.buy(200, 20001, 2)
+        reopened = self.gate.GateDb(self.save)
+        av = reopened.avatars()["1000000001"]
+        self.assertEqual(av["items"]["1001"], 50)
+        self.assertEqual(av["items"]["2001"], 4)
+        self.assertEqual(av["bought"]["20001"][0], 2)
+        kinds = [n[0] if n[0] != "entity_call" else n[1][0] for n in notices]
+        buy_idx = kinds.index("ShopVendor.BuyResult")
+        recv_idx = kinds.index("Item.OnReceiveItems")
+        self.assertLess(buy_idx, recv_idx)
+        self.assertIn(("entity_call", ("ShopVendor.BuyResult", 200, 20001, 2, True, 0)), notices)
+
+        # Material-for-material purchase (Fishing Association Makeshift Bait offer 11020)
+        notices.clear()
+        session.shops.buy(110, 11020, 2)
+        av2 = self.gate.GateDb(self.save).avatars()["1000000001"]
+        self.assertEqual(av2["items"]["2500017"], 10)
+        self.assertEqual(av2["items"]["5810001"], 10)
+        self.assertEqual(av2["bought"]["11020"][0], 2)
+        # Third bundle exceeds weekly purchaseLimit=2 -> rejected with no state change
+        notices.clear()
+        before = self.save.read_bytes()
+        session.shops.buy(110, 11020, 1)
+        self.assertEqual(self.save.read_bytes(), before)
+        self.assertEqual(notices, [("entity_call", ("ShopVendor.BuyResult", 110, 11020, 1, False, 0))])
+
+    def test_failed_save_rolls_back_currency_bags_limits_wardrobe_and_weapons(self):
+        session, notices = self.make_session()
+        before_bytes = self.save.read_bytes()
+        before_items = copy.deepcopy(session.avatar["items"])
+        before_bags = copy.deepcopy(session.rewards.bags)
+        before_weapons = copy.deepcopy(session.weapons)
+
+        # Test rollback across wallet->material, material->material, wardrobe, and weapon purchases
+        for shop, goods, times in ((200, 20001, 1), (110, 11020, 1), (200, 20002, 1), (200, 20004, 1)):
+            with self.subTest(shop=shop, goods=goods):
+                notices.clear()
+                with patch.object(os, "replace", side_effect=OSError("disk full")):
+                    with self.assertRaisesRegex(OSError, "disk full"):
+                        session.shops.buy(shop, goods, times)
+                self.assertEqual(self.save.read_bytes(), before_bytes)
+                self.assertEqual(session.avatar["items"], before_items)
+                self.assertNotIn("bought", session.avatar)
+                self.assertNotIn("wardrobe", session.avatar)
+                self.assertNotIn("weapons", session.avatar)
+                self.assertEqual(session.rewards.bags, before_bags)
+                self.assertEqual(session.weapons, before_weapons)
+                self.assertFalse(session.rewards.moved)
+                self.assertEqual(notices, [])
+
+        # Retry after disk recovers succeeds cleanly with full balance intact (wardrobe + weapon)
+        session.shops.buy(200, 20002, 1)
+        session.shops.buy(200, 20004, 1)
+        av = self.gate.GateDb(self.save).avatars()["1000000001"]
+        self.assertEqual(av["items"]["1001"], 75)
+        self.assertIn("3001", av["wardrobe"])
+        self.assertEqual(av["bought"]["20002"][0], 1)
+        self.assertEqual(len(av["weapons"]), 1)
+        self.assertEqual(len(session.weapons), 1)
+
+    def test_invalid_times_malformed_rows_and_negative_price_exploits_rejected(self):
+        session, notices = self.make_session()
+        before_bytes = self.save.read_bytes()
+        before_items = copy.deepcopy(session.avatar["items"])
+        bad_calls = [
+            (200, 20001, True),
+            (200, 20001, False),
+            (200, 20001, 0),
+            (200, 20001, -1),
+            (200, 20001, 1.5),
+            (200, 20001, "1"),
+            (True, 20001, 1),
+            (200, True, 1),
+            (200, 0, 1),
+            (200, -1, 1),
+            (None, 77777, 1),
+            (200, 20090, 1),  # negative currencyNum exploit
+            (200, 20091, 1),  # bool currencyNum
+            (200, 20092, 1),  # zero count
+            (200, 20093, 1),  # negative count
+            (200, 20094, 1),  # unknown currency (would KeyError in pay)
+            (200, 20095, 1),  # missing fields
+            (200, 20096, 1),  # item does not fit any bag
+            (110, 20001, 1),  # wrong shop for goods
+        ]
+        for shop, goods, times in bad_calls:
+            with self.subTest(shop=shop, goods=goods, times=times):
+                notices.clear()
+                session.shops.buy(shop, goods, times)
+                self.assertEqual(self.save.read_bytes(), before_bytes)
+                self.assertEqual(session.avatar["items"], before_items)
+                self.assertNotIn("bought", session.avatar)
+                self.assertEqual(notices, [("entity_call", ("ShopVendor.BuyResult", shop, goods, times, False, 0))])
+
+    def test_free_offer_and_missing_or_malformed_tables_handled_safely(self):
+        session, notices = self.make_session()
+        # Free offer (currencyNum=0) succeeds without touching currency balance
+        session.shops.buy(200, 20003, 1)
+        av = self.gate.GateDb(self.save).avatars()["1000000001"]
+        self.assertEqual(av["items"]["1001"], 100)
+        self.assertEqual(av["items"]["2001"], 1)
+
+        # Missing VendorType / VendorItem tables do not crash open(), props(), or buy()
+        self.tables = {}
+        self._clear_caches()
+        notices.clear()
+        session.shops.open()
+        self.assertIn(("set_props", (b"1000000001", {"ShopVendor_openShopData": {}, "ShopVendor_shopRefreshData": {}})), notices)
+        self.assertIn(("entity_call", ("ShopVendor.ReceiveGoodsInfo", {})), notices)
+        notices.clear()
+        session.shops.buy(200, 20001, 1)
+        self.assertEqual(notices, [("entity_call", ("ShopVendor.BuyResult", 200, 20001, 1, False, 0))])
+
+        # Malformed VendorType / VendorItem rows skipped safely in open()
+        self.tables = {
+            "VendorType": {"bad": {"showType": "X"}, "110": "not-a-dict", "200": {"showType": "OK"}},
+            "VendorItem": {"bad": {"shop": 200}, "20001": "not-a-dict", "20002": {"missing_shop": 1}, "20003": {"shop": 200}},
+        }
+        notices.clear()
+        session.shops.open()
+        self.assertIn(("entity_call", ("ShopVendor.ReceiveGoodsInfo", {20003: {}})), notices)
+
+    def test_buy_uses_o1_count_without_rebuilding_all_bought_records(self):
+        session, _ = self.make_session()
+        with patch.object(session.shops, "bought", side_effect=AssertionError("buy() must not scan all bought records")):
+            session.shops.buy(200, 20001, 1)
+        self.assertEqual(self.gate.GateDb(self.save).avatars()["1000000001"]["bought"]["20001"][0], 1)
+
+    def test_fishing_split_ledger_guard_blocks_double_makeshift_after_shop_buy(self):
+        import fishing
+        import fishing_inventory as inv
+        session, _ = self.make_session()
+        session.shops.buy(110, 11020, 2)
+        reopened = self.gate.GateDb(self.save)
+        with self.assertRaisesRegex(ValueError, "Conflicting shop purchase ledger"):
+            fishing.FishingShop().buy_makeshift(inv.RewardStacks(reopened), "1000000001", "r1", 1, 1)
+
+    def test_bought_skips_malformed_saved_entries_and_handles_rollover(self):
+        session, _ = self.make_session()
+        current_day = self.shops.period(self.shops.DAY)
+        session.avatar["bought"] = {
+            "20001": [2, current_day],
+            "11020": [1, 0],  # stale period
+            "not_a_number": [1, current_day],
+            "20002": "corrupt",
+            "20003": [True, current_day],
+        }
+        counts = session.shops.bought()
+        self.assertEqual(counts["dailyRecord"], {20001: 2})
+        self.assertEqual(counts["weekRecord"], {})
+        self.assertEqual(counts["lifeRecord"], {})
+
+
+if __name__ == "__main__":
+    unittest.main()

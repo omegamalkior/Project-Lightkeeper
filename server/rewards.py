@@ -40,6 +40,8 @@ ORNAMENT = "dressRole"  # how a character looks: the same, but with more to it (
 # Cards for duels, other pictures for them, and their backs: the property, and the number in clsParam
 DUEL = {"destinyCard": ("DestinyCard_cardData", "cardID"), "destinyCardFace": ("DestinyCard_cardFaceData", "cardFaceID"),
         "destinyCardBack": ("DestinyCard_cardBackData", "cardBackID")}
+_FIT_CLASSES = frozenset((*WALLET, *WARDROBE, ORNAMENT, TEAM_XP))
+_MAX_UNPACK_DEPTH = 16
 COUNTS = {0: "lifeCounts", 1: "dailyCounts"}  # UConst.RewardRefreshType
 LATEST = 30  # places under LATEST ACQUISITIONS in the inventory
 # Bundles that the live server opened by itself ("Random Destination Weapon"). For the legendary one the game has a list
@@ -189,18 +191,25 @@ def roll(reward, level):
     return +found
 
 
-def unpacked(things, level):
+def unpacked(things, level, _seen=frozenset(), _depth=0):
     """The same things, but with what is in the bundles that the live server opens by itself (directUse)."""
     found = collections.Counter()
     for (item, gear), number in things.items():
-        if number <= 0:
+        if type(number) is not int or number <= 0:
             continue
-        inside = (entry("ItemData", item).get("directUse") and entry("ItemData", item).get("clsParam")) or {}
-        if "reward" in inside:
+        data = entry("ItemData", item)
+        inside = data.get("clsParam") if data.get("directUse") else None
+        if isinstance(inside, dict) and "reward" in inside:
+            sub = inside["reward"]
+            if sub in _seen or _depth >= _MAX_UNPACK_DEPTH:
+                continue
+            next_seen = _seen | {sub}
             for _ in range(number):
-                found += unpacked(roll(inside["reward"], level), level)
-        elif "itemDict" in inside:
-            found += collections.Counter({(int(i), None): n * number for i, n in inside["itemDict"].items()})
+                found += unpacked(roll(sub, level), level, next_seen, _depth + 1)
+        elif isinstance(inside, dict) and isinstance(inside.get("itemDict"), dict):
+            for i, n in inside["itemDict"].items():
+                if (type(i) is int or (isinstance(i, str) and i.isdigit())) and type(n) is int and n > 0:
+                    found[int(i), None] += n * number
         else:
             found[item, gear] += number
     return found
@@ -248,6 +257,7 @@ def new_weapon(item, gear):
     weapon, data = _weapons_by_item().get(item, (None, {}))
     if weapon is None:
         return None
+    gear = gear if type(gear) is int and gear > 0 else 1
     groups = [entry("PerkDropData", key).get("PerkDropGroup") for key, _ in data.get("AccPerk", [])]
     perks = [weighted(group)["perkID"] for group in groups if group]
     return dict(gate.weapon_record("", weapon, int(time.time())), level=gear, perkList=perks, isNew=1)
@@ -287,7 +297,14 @@ def dust(exp):
 def fits(item):
     """Whether there is a place for this item (Rewards.give)."""
     cls, bag, _ = items().get(item, (None, None, 0))
-    return bool(cls in (*WALLET, *WARDROBE, *DUEL, ORNAMENT, TEAM_XP) or bag in BAGS or bag in RECORDS or entry("ItemData", item).get("weaponItemID"))
+    if cls in DUEL:
+        params = entry("ItemData", item).get("clsParam")
+        return isinstance(params, dict) and params.get(DUEL[cls][1]) is not None
+    if cls in _FIT_CLASSES or bag in BAGS or bag in RECORDS or item in (RARE_WEAPON, LEGENDARY_WEAPON):
+        return True
+    data = entry("ItemData", item)
+    inside = data.get("clsParam") if data.get("directUse") else None
+    return bool(data.get("weaponItemID") or (isinstance(inside, dict) and ("reward" in inside or "itemDict" in inside)))
 
 
 def numbers(d):
@@ -385,9 +402,11 @@ class Rewards:
         props.update({"Backpack_" + bag: bag_property(grids) for bag, grids in bags.items()})
         props.update({name: {} for name in WARDROBE.values()}, Dress_dressBag={}, DestinyCard_cardData={}, DestinyCard_cardFaceData={},
                      DestinyCard_cardBackData={0: {"new": 0}})
-        for item, since in numbers(avatar.get("wardrobe", {})).items():
-            name, key, value = self.place(item, since)
-            props[name][key] = value
+        raw_wardrobe = avatar.get("wardrobe", {})
+        for item, since in (numbers(raw_wardrobe).items() if isinstance(raw_wardrobe, dict) else ()):
+            if placed := self.place(item, since):
+                name, key, value = placed
+                props[name][key] = value
         self.bags = bags
         self.new_day(tell=False)
         props.update({"Reward_" + kind: {int(control): times for control, (times, _) in self.counts(kind).items()}
@@ -430,7 +449,8 @@ class Rewards:
                     picks = [self.add_record(WEAPON, weapon, gear or 1, entry("ItemData", item).get("perk")) for _ in range(number)]
                     shown[RECORDS[WEAPON][3]] += filter(None, picks)
                 elif bag in RECORDS:
-                    shown[RECORDS[bag][3]] += filter(None, [self.add_record(bag, item, gear) for _ in range(number)])
+                    level = self.gear() if bag == WEAPON and (type(gear) is not int or gear <= 0) else gear
+                    shown[RECORDS[bag][3]] += filter(None, [self.add_record(bag, item, level) for _ in range(number)])
                 elif cls == TEAM_XP:
                     if type(number) is int and number > 0:
                         self.team_xp(number)
@@ -438,14 +458,23 @@ class Rewards:
                 elif cls in WALLET or bag in BAGS:
                     shown[BAG_OTHER][item] += self.add(cls, bag, item, number, most)
                 elif cls in WARDROBE or cls in DUEL or cls == ORNAMENT:
-                    wardrobe = avatar.setdefault("wardrobe", {})
-                    if str(item) not in wardrobe:
-                        self._remember(wardrobe, str(item))
-                        wardrobe[str(item)] = int(time.time())
-                    since = wardrobe[str(item)]
-                    name, key, value = self.place(item, since)
+                    raw_wardrobe = avatar.get("wardrobe")
+                    key_str = str(item)
+                    if isinstance(raw_wardrobe, dict) and key_str in raw_wardrobe:
+                        continue
+                    since = int(time.time())
+                    placed = self.place(item, since)
+                    if placed is None:
+                        session.log(f"reward {reward}: {number} x item {item} ({cls}) left out")
+                        continue
+                    if not isinstance(raw_wardrobe, dict):
+                        self._remember(avatar, "wardrobe")
+                        raw_wardrobe = avatar["wardrobe"] = {}
+                    self._remember(raw_wardrobe, key_str)
+                    raw_wardrobe[key_str] = since
+                    name, key, value = placed
                     session.set_attr(session.avatar_id, [name, key], value)
-                    shown[BAG_OTHER][item] += number
+                    shown[BAG_OTHER][item] += 1
                 else:
                     session.log(f"reward {reward}: {number} x item {item} ({cls}) left out")
         return got
@@ -477,12 +506,19 @@ class Rewards:
 
     def place(self, item, since):
         """Where something of the wardrobe is kept: the property, the key and the value."""
-        cls = items()[item][0]
+        cls = items().get(item, (None,))[0]
         if cls in DUEL:
             name, number = DUEL[cls]
-            key = entry("ItemData", item)["clsParam"][number]
+            params = entry("ItemData", item).get("clsParam")
+            if not isinstance(params, dict) or number not in params:
+                return None
+            key = params[number]
             return name, key, {"cardID": key} if number == "cardID" else {"new": 1}
-        return ("Dress_dressBag", item, {"time": since}) if cls == ORNAMENT else (WARDROBE[cls], item, since)
+        if cls == ORNAMENT:
+            return "Dress_dressBag", item, {"time": since}
+        if cls in WARDROBE:
+            return WARDROBE[cls], item, since
+        return None
 
     def add(self, cls, bag, item, number, most):
         """More of something that is only a number. Returns how many fit."""
@@ -501,47 +537,99 @@ class Rewards:
 
     def pay(self, item, number):
         """The player gives so many of something away. False if he does not have them."""
-        if number < 0:
+        if type(number) is not int or number < 0:
             return False
         cls, bag, _ = items().get(item, (None, None, 0))
-        owned = self.session.avatar.setdefault("items", {})
-        left = owned.get(str(item), 0) - number
-        if left < 0:
+        if cls not in WALLET and bag not in BAGS:
             return False
-        if number:
-            self._remember(owned, str(item))
-            owned[str(item)] = left
-            if cls in WALLET:
-                self.session.set_attr(self.session.avatar_id, ["Currency_currencyData", item], left)
-            elif bag in BAGS:
-                self.put(bag, BAGS[bag], item, left or None)
-        if not left:
-            self._remember(owned, str(item))
-            owned.pop(str(item), None)
+        if not number:
+            return True
+        owned = self.session.avatar.get("items")
+        key = str(item)
+        had = owned.get(key, 0) if isinstance(owned, dict) else 0
+        if type(had) is not int or had < number:
+            return False
+        left = had - number
+        self._remember(owned, key)
+        if left:
+            owned[key] = left
+        else:
+            owned.pop(key, None)
+        if cls in WALLET:
+            self.session.set_attr(self.session.avatar_id, ["Currency_currencyData", item], left)
+        else:
+            self.put(bag, BAGS[bag], item, left or None)
         return True
 
     def use(self, item, number, how):
         """The player opens chests or bundles in the inventory. how: what he takes, where he has the choice ({"index":
         {key in RewardDetail: how many}})."""
-        reward, chosen = (entry("ItemData", item).get("clsParam") or {}).get("reward"), how.get("index", {})
-        drops, found = entry("RewardDetail", reward), collections.Counter()
-        if number < 1 or not drops or chosen and not (sum(chosen.values()) == number and {str(i) for i in chosen} <= {*drops}):
+        params = entry("ItemData", item).get("clsParam")
+        reward = params.get("reward") if isinstance(params, dict) else None
+        chosen = how.get("index") if isinstance(how, dict) else None
+        if chosen is None:
+            chosen = {}
+        drops = entry("RewardDetail", reward)
+        def _valid_drop(row):
+            if not isinstance(row, dict):
+                return False
+            did, weight = row.get("dropID"), row.get("dropWeight")
+            if type(weight) not in (int, float) or weight <= 0:
+                return False
+            if (type(did) is int and did > 0) or (isinstance(did, str) and did.isdigit()):
+                return True
+            return isinstance(did, str) and bool(did) and bool(entry("RewardDrop", did))
+
+        valid_chosen = (
+            isinstance(chosen, dict)
+            and (not chosen or (
+                all(type(times) is int and times > 0 for times in chosen.values())
+                and sum(chosen.values()) == number
+                and {str(i) for i in chosen} <= {*drops}
+                and all(_valid_drop(drops[str(i)]) for i in chosen)
+            ))
+        )
+        if type(number) is not int or number < 1 or not isinstance(how, dict) or not drops or not valid_chosen:
             self.session.log(f"cannot open {number} x item {item}: {how}")
             return
-        if not self.pay(item, number):
-            return
+        found = collections.Counter()
         for index, times in chosen.items():
             drop = drops[str(index)]
-            found[int(drop["dropID"]), drop.get("LV")] += int(drop["dropWeight"]) * times
+            did, weight, gear = drop["dropID"], int(drop["dropWeight"]), drop.get("LV")
+            amount = weight * times
+            if amount <= 0:
+                continue
+            if type(did) is int or (isinstance(did, str) and did.isdigit()):
+                found[int(did), gear] += amount
+            else:
+                picks = list(entry("RewardDrop", did).values())
+                for pick in (weighted(picks) for _ in range(amount)):
+                    found[pick["itemID"], gear] += pick["item_count"]
         for _ in range(0 if chosen else number):
             found += roll(reward, self.session.avatar.get("teamLevel", 1))
-        self.session.entity_call("Item.OnUseItem", {item: number}, True, eid=self.session.avatar_id)
-        self.give(OpenChooseBoxItem=found)
+        claim = self._commit_claim(
+            (),
+            more={"OpenChooseBoxItem": found} if found else {},
+            save_step=True,
+            stage=lambda draft: draft.pay(item, number),
+        )
+        if claim is None:
+            return
+        self._publish_claim(
+            *claim,
+            end_step=lambda: self.session.entity_call("Item.OnUseItem", {item: number}, True, eid=self.session.avatar_id),
+        )
 
     def gear(self):
         """The gear level of something new: the highest one that fits the team level."""
-        levels = [int(level) for level in combat.table("WeaponLevelAttr").get("3", {"1": {}})] or [1]
-        return max((n for n in levels if n <= max(1, self.session.avatar.get("teamLevel", 1))), default=min(levels))
+        raw = combat.table("WeaponLevelAttr").get("3")
+        levels = ([int(level) for level in raw if type(level) is int or (isinstance(level, str) and level.isdigit())]
+                  if isinstance(raw, dict) else [])
+        if not levels:
+            return 1
+        team = self.session.avatar.get("teamLevel", 1)
+        cap = max(1, team if type(team) is int else 1)
+        return max((n for n in levels if n <= cap), default=min(levels))
 
     def add_record(self, bag, item, gear, perks=None):
         saved, name, grids, _ = RECORDS[bag]
@@ -564,7 +652,7 @@ class Rewards:
 
     def put(self, bag, name, thing, number):
         """So many of it are in that bag now; None: it is gone."""
-        grids = self.bags[name]
+        grids = self.bags.setdefault(name, {})
         self._remember(grids, thing)
         if number is None:
             grids.pop(thing, None)
@@ -712,7 +800,7 @@ class Rewards:
         claim = self._commit_claim(rewards, save_step=True)
         return lambda end_step: self._publish_claim(*claim, end_step=end_step)
 
-    def _commit_claim(self, rewards, *, more=None, save_step=False):
+    def _commit_claim(self, rewards, *, more=None, save_step=False, stage=None):
         updates = _ClaimUpdates(self.session)
         draft = Rewards(updates)
         draft.bags = self.bags
@@ -721,14 +809,10 @@ class Rewards:
         # save() serializes the live avatar. Keep the small top-level maps and
         # their identities. The draft tracks individual counts and bag entries.
         avatar = self.session.avatar
-        maps = [avatar] + [avatar[key] for key in ("rewardCounts", "pub_info") if key in avatar]
+        maps = [avatar] + [avatar[key] for key in ("rewardCounts", "pub_info", "bought") if key in avatar]
         undo = [(mapping, mapping.copy()) for mapping in maps]
-        try:
-            got = draft._collect(rewards, more or {})
-            # An exhausted limit can still expire old daily counters.
-            if save_step or got or updates.changes:
-                gate.DB.save()
-        except Exception:
+
+        def rollback():
             for mapping, key, previous in reversed(draft._undo):
                 if previous is _MISSING:
                     mapping.pop(key, None)
@@ -737,6 +821,17 @@ class Rewards:
             for mapping, previous in undo:
                 mapping.clear()
                 mapping.update(previous)
+
+        try:
+            if stage is not None and not stage(draft):
+                rollback()
+                return None
+            got = draft._collect(rewards, more or {})
+            # An exhausted limit can still expire old daily counters.
+            if save_step or got or updates.changes:
+                gate.DB.save()
+        except Exception:
+            rollback()
             raise
 
         return updates, draft.moved, got

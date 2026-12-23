@@ -37,21 +37,61 @@ class Shops:
         The client has their names and prices in its own tables; what is on sale comes from the server:
         ReceiveGoodsInfo, and ShopVendor_shopRefreshData for a shop whose goods change (scheduleID)."""
         session = self.session
-        shops = {int(key): shop for key, shop in gate.game_table("VendorType").items() if "eventNo" not in shop}
+        vendor_types = gate.game_table("VendorType")
+        vendor_items = gate.game_table("VendorItem")
+        shops = {}
+        if isinstance(vendor_types, dict):
+            for key, shop in vendor_types.items():
+                if isinstance(key, str) and key.isascii() and key.isdigit() and isinstance(shop, dict) and "eventNo" not in shop:
+                    shops[int(key)] = shop
         goods = {shop: [] for shop in shops}
-        for key, item in gate.game_table("VendorItem").items():
-            goods.get(item["shop"], []).append(int(key))
+        if isinstance(vendor_items, dict):
+            for key, item in vendor_items.items():
+                if isinstance(key, str) and key.isascii() and key.isdigit() and isinstance(item, dict):
+                    bucket = goods.get(item.get("shop"))
+                    if bucket is not None:
+                        bucket.append(int(key))
         changing = {key: goods[key] for key, shop in shops.items() if "scheduleID" in shop}
         session.set_props(session.avatar_id, {"ShopVendor_openShopData": dict.fromkeys(shops, 1), "ShopVendor_shopRefreshData": changing})
         session.entity_call("ShopVendor.ReceiveGoodsInfo", {g: {} for key in goods for g in goods[key]}, eid=session.avatar_id)
 
+    def _count(self, goods, refresh):
+        """Current-period purchase count for one goods ID in O(1)."""
+        if refresh not in RECORDS:
+            return 0
+        saved = self.session.avatar.get("bought")
+        if not isinstance(saved, dict):
+            return 0
+        record = saved.get(str(goods))
+        if not isinstance(record, (list, tuple)) or len(record) != 2:
+            return 0
+        times, when = record
+        if type(times) is not int or times < 0 or type(when) is not int:
+            return 0
+        return times if when == period(refresh) else 0
+
     def bought(self):
         """What counts towards a limit today: {property: {goods: how often the player has bought them}}."""
         counts = {name: {} for name in RECORDS.values()}
-        for goods, (times, when) in self.session.avatar.get("bought", {}).items():
-            refresh = rewards.entry("VendorItem", goods).get("refreshType")
-            if refresh in RECORDS and when == period(refresh):
-                counts[RECORDS[refresh]][int(goods)] = times
+        saved = self.session.avatar.get("bought")
+        if not isinstance(saved, dict):
+            return counts
+        periods = {}
+        for goods, record in saved.items():
+            if (not isinstance(goods, str) or not (goods.isascii() and goods.isdigit())
+                    or not isinstance(record, (list, tuple)) or len(record) != 2):
+                continue
+            times, when = record
+            if type(times) is not int or times <= 0 or type(when) is not int:
+                continue
+            row = rewards.entry("VendorItem", goods)
+            refresh = row.get("refreshType") if isinstance(row, dict) else None
+            if refresh in RECORDS:
+                current = periods.get(refresh)
+                if current is None:
+                    current = periods[refresh] = period(refresh)
+                if when == current:
+                    counts[RECORDS[refresh]][int(goods)] = times
         return counts
 
     def props(self):
@@ -60,15 +100,85 @@ class Shops:
 
     def buy(self, shop, goods, times):
         """The player buys something, one or more times. The answer closes the dialog."""
-        session, data = self.session, rewards.entry("VendorItem", goods)
-        name, most = RECORDS.get(data.get("refreshType")), data.get("purchaseLimit", 0)
-        total = self.bought().get(name, {}).get(goods, 0) + times
-        fine = (data.get("shop") == shop and times > 0 and (most == -1 or total <= most) and rewards.fits(data["itemId"])
-                and session.rewards.pay(data["currency"], data["currencyNum"] * times))
-        if fine and name:
-            session.avatar.setdefault("bought", {})[str(goods)] = [total, period(data["refreshType"])]
-            session.set_attr(session.avatar_id, ["ShopVendor_" + name, goods], total)
-        session.entity_call("ShopVendor.BuyResult", shop, goods, times, fine, 0, eid=session.avatar_id)
-        if fine:
-            source = gate.game_table("VendorType").get(str(shop), {}).get("showType", "BuyInShop")
-            session.rewards.give(**{source: {(data["itemId"], data.get("weaponLevel")): data["count"] * times}})
+        session = self.session
+        avatar = getattr(session, "avatar", None)
+        if not isinstance(avatar, dict) or session.avatar_id is None:
+            return
+
+        def reject():
+            session.entity_call("ShopVendor.BuyResult", shop, goods, times, False, 0, eid=session.avatar_id)
+
+        if type(shop) is not int or type(goods) is not int or goods <= 0 or type(times) is not int or times <= 0:
+            return reject()
+        data = rewards.entry("VendorItem", goods)
+        if not isinstance(data, dict) or data.get("shop") != shop:
+            return reject()
+        currency = data.get("currency")
+        unit_price = data.get("currencyNum")
+        item_id = data.get("itemId")
+        unit_count = data.get("count")
+        most = data.get("purchaseLimit", 0)
+        weapon_level = data.get("weaponLevel")
+        refresh = data.get("refreshType")
+        if (type(currency) is not int or type(unit_price) is not int or unit_price < 0
+                or type(item_id) is not int or type(unit_count) is not int or unit_count <= 0
+                or type(most) is not int or (most != -1 and most < 0)
+                or (weapon_level is not None and (type(weapon_level) is not int or weapon_level < 0))):
+            return reject()
+        name = RECORDS.get(refresh)
+        if name and "bought" in avatar and not isinstance(avatar["bought"], dict):
+            return reject()
+        total = self._count(goods, refresh) + times
+        if (most != -1 and total > most) or not rewards.fits(item_id):
+            return reject()
+        cost = unit_price * times
+        if cost > 0:
+            cls, bag, _ = rewards.items().get(currency, (None, None, 0))
+            if cls not in rewards.WALLET and (bag not in rewards.BAGS or rewards.BAGS[bag] not in session.rewards.bags):
+                return reject()
+            owned = avatar.get("items")
+            had = owned.get(str(currency), 0) if isinstance(owned, dict) else 0
+            if type(had) is not int or had < cost:
+                return reject()
+
+        vendor_types = gate.game_table("VendorType")
+        shop_row = vendor_types.get(str(shop), {}) if isinstance(vendor_types, dict) else {}
+        source = shop_row.get("showType", "BuyInShop") if isinstance(shop_row, dict) else "BuyInShop"
+
+        updates = rewards._ClaimUpdates(session)
+        draft = rewards.Rewards(updates)
+        draft.bags = session.rewards.bags
+        draft._undo = []
+        maps = [avatar] + [avatar[key] for key in ("items", "bought", "wardrobe", "rewardCounts", "pub_info")
+                           if key in avatar and isinstance(avatar[key], dict)]
+        undo = [(mapping, mapping.copy()) for mapping in maps]
+        try:
+            if cost > 0 and not draft.pay(currency, cost):
+                raise ValueError("Insufficient funds")
+            if name:
+                avatar.setdefault("bought", {})[str(goods)] = [total, period(refresh)]
+                updates.set_attr(session.avatar_id, ["ShopVendor_" + name, goods], total)
+            split = len(updates.changes)
+            got = draft._collect((), {source: {(item_id, weapon_level): unit_count * times}})
+            gate.DB.save()
+        except Exception:
+            for mapping, key, previous in reversed(draft._undo):
+                if previous is rewards._MISSING:
+                    mapping.pop(key, None)
+                else:
+                    mapping[key] = previous
+            for mapping, previous in undo:
+                mapping.clear()
+                mapping.update(previous)
+            raise
+
+        if updates.weapons:
+            session.weapons.update(updates.weapons)
+        for bag, things in draft.moved.items():
+            session.rewards.moved[bag].extend(things)
+        for send, args in updates.changes[:split]:
+            send(*args)
+        session.entity_call("ShopVendor.BuyResult", shop, goods, times, True, 0, eid=session.avatar_id)
+        for send, args in updates.changes[split:]:
+            send(*args)
+        session.rewards._announce(got)

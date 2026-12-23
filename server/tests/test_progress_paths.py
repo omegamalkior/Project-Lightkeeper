@@ -180,6 +180,58 @@ class RecoveryPaths(unittest.TestCase):
             self.assertEqual(CharacterStore(exp_main).avatars()["11"]["name"], "Wolf-main")
             self.assertEqual(CharacterStore(exp_noext).avatars()["11"]["name"], "Wolf-noext")
 
+    def test_bought_and_wardrobe_round_trip_and_reject_corrupted_shapes(self):
+        path = self.root / "shop-wardrobe.json"
+        db = CharacterStore(path)
+        db.add_avatar({
+            "roleid": "11",
+            "bought": {"10001": [2, 20445], "11020": [1, 0]},
+            "wardrobe": {"99001": 1766500000, "999999": 2500000000},
+        })
+        reopened = CharacterStore(path)
+        av = reopened.avatars()["11"]
+        self.assertEqual(av["bought"], {"10001": [2, 20445], "11020": [1, 0]})
+        self.assertEqual(av["wardrobe"], {"99001": 1766500000, "999999": 2500000000})
+
+        before = path.read_bytes()
+        bad_bought = (
+            [], None, {"bad": [1, 0]}, {"0": [1, 0]}, {"01001": [1, 0]},
+            {"10001": 1}, {"10001": [1]}, {"10001": [1, 2, 3]},
+            {"10001": [True, 0]}, {"10001": [1, False]},
+            {"10001": [-1, 0]}, {"10001": [1, -1]},
+        )
+        for bad in bad_bought:
+            with self.subTest(bought=bad):
+                reopened.avatars()["11"]["bought"] = bad
+                with self.assertRaises(InvalidSave):
+                    reopened.save()
+                self.assertEqual(path.read_bytes(), before)
+                self.assertEqual(reopened.avatars()["11"]["bought"],
+                                 {"10001": [2, 20445], "11020": [1, 0]})
+                corrupt = self.root / "corrupt-bought.json"
+                corrupt.write_text(json.dumps({"avatars": {"11": {"roleid": "11", "bought": bad}}}),
+                                   encoding="utf-8")
+                with self.assertRaises(InvalidSave):
+                    CharacterStore(corrupt)
+
+        bad_wardrobe = (
+            [], None, {"bad": 1}, {"0": 1}, {"099001": 1},
+            {"99001": True}, {"99001": -1}, {"99001": "1766500000"}, {"99001": [1]},
+        )
+        for bad in bad_wardrobe:
+            with self.subTest(wardrobe=bad):
+                reopened.avatars()["11"]["wardrobe"] = bad
+                with self.assertRaises(InvalidSave):
+                    reopened.save()
+                self.assertEqual(path.read_bytes(), before)
+                self.assertEqual(reopened.avatars()["11"]["wardrobe"],
+                                 {"99001": 1766500000, "999999": 2500000000})
+                corrupt = self.root / "corrupt-wardrobe.json"
+                corrupt.write_text(json.dumps({"avatars": {"11": {"roleid": "11", "wardrobe": bad}}}),
+                                   encoding="utf-8")
+                with self.assertRaises(InvalidSave):
+                    CharacterStore(corrupt)
+
 
 if __name__ == "__main__":
     unittest.main()

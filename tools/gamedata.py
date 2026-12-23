@@ -14,6 +14,7 @@ import csv, glob, os, subprocess, sys
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 RUNTIME = os.path.join(HERE, '..', 'runtime')
+NO_WINDOW = getattr(subprocess, 'CREATE_NO_WINDOW', 0) if sys.platform == 'win32' else 0
 TABLES = {  # what the emulator has them for
     'places, people and chests': 'SpaceData DestinationMapData DungeonData BasePrefab/NpcPrefab Ets2Data/NpcEtsExportData '
                                  'Ets2Data/OfflineTreasureBoxData Ets2Data/OfflineAudioPrefabData Ets2Data/OfflineLandMineData',
@@ -36,38 +37,89 @@ SCRIPT = 'RedSea_Human_Battle'  # one of the level scripts; livetable.py finds t
 
 def path(*names): return os.path.normpath(os.path.join(RUNTIME, *names))
 def table(name): return path('tables', name + '.json')
+def _present(file_path): return os.path.isfile(file_path) and os.path.getsize(file_path) > 0
+
+
+def _subproc_kwargs(**kwargs):
+    if NO_WINDOW:
+        kwargs['creationflags'] = NO_WINDOW
+    return kwargs
 
 
 def tool(what, name, *args):
     print(f'{what} ({name}) ...', flush=True)
-    return subprocess.run([sys.executable, '-I', os.path.join(HERE, name), *map(str, args)]).returncode == 0
+    return subprocess.run(
+        [sys.executable, '-I', '-B', os.path.join(HERE, name), *map(str, args)],
+        **_subproc_kwargs(),
+    ).returncode == 0
 
 
 def find_pid():
-    rows = subprocess.run(['tasklist', '/FI', 'IMAGENAME eq drloader.exe', '/FO', 'CSV', '/NH'], capture_output=True, text=True).stdout
-    pids = [row[1] for row in csv.reader(rows.splitlines()) if len(row) > 1]
-    if len(pids) != 1: sys.exit('Start the game first and stand in Haven.' if not pids else f'Which one? PID: {" ".join(pids)}')
+    proc = subprocess.run(
+        ['tasklist', '/FI', 'IMAGENAME eq drloader.exe', '/FO', 'CSV', '/NH'],
+        **_subproc_kwargs(capture_output=True, text=True),
+    )
+    if proc.returncode != 0:
+        sys.exit('Could not inspect running drloader.exe processes.')
+    pids = [row[1].strip() for row in csv.reader(proc.stdout.splitlines())
+            if len(row) > 1 and row[0].strip().lower() == 'drloader.exe' and row[1].strip().isdigit()]
+    if len(pids) != 1:
+        sys.exit('Start the game first and stand in Haven.' if not pids else f'Which one? PID: {" ".join(pids)}')
     return pids[0]
 
 
-pid = sys.argv[1] if len(sys.argv) > 1 else find_pid()
-names = [name for group in TABLES.values() for name in group.split()]
-os.makedirs(path('tables'), exist_ok=True)
-dump = path('gamedata_dump.json')
-if not tool('The scripts of the game, about two minutes', 'pydump.py', pid, dump):
-    sys.exit('The scripts of the game could not be read. Does the player stand in Haven?')
-tool('Its tables', 'tables.py', dump, *(n for n in names if n not in LIVE), SKILLS + '/*', '--out', path('tables'))
-tool('The names of its calls', 'rpcnames.py', dump, path('rpc_names.json'))
-os.remove(dump)
-for name, module in LIVE.items(): tool(name, 'livetable.py', pid, module, '--out', table(name))
-tool('The level scripts', 'livetable.py', pid, SCRIPT, '--levels', path('levels'))
+def _parse_pid(argv):
+    if not argv:
+        return find_pid()
+    if len(argv) != 1 or not argv[0].isdigit() or int(argv[0]) <= 0:
+        sys.exit('usage: gamedata.py [PID]')
+    return argv[0]
 
-print()
-for what, group in TABLES.items():
-    missing = [name for name in group.split() if not os.path.exists(table(name))]
-    print(f'{what}: ' + (f'still missing: {" ".join(missing)}' if missing else 'complete'))
-levels, skills = (len(glob.glob(path(*p, '*.json'))) for p in (['levels'], ['tables', *SKILLS.split('/')]))
-print(f'level scripts: {levels}, skills of the enemies: {skills}')
-if not levels or not skills:
-    print('Next: close the game and the emulator. Start the emulator with DRGATE_LEVELS=1 ($env:DRGATE_LEVELS = "1") and the\n'
-          'game, stand in Haven for a minute, and run this again.')
+
+def _remove_if_exists(file_path):
+    try:
+        os.remove(file_path)
+    except FileNotFoundError:
+        pass
+
+
+def main(argv=None):
+    pid = _parse_pid(sys.argv[1:] if argv is None else list(argv))
+    names = [name for group in TABLES.values() for name in group.split()]
+    os.makedirs(path('tables'), exist_ok=True)
+    dump = path('gamedata_dump.json')
+    keep_dump = False
+    failed = []
+    try:
+        if not tool('The scripts of the game, about two minutes', 'pydump.py', pid, dump):
+            sys.exit('The scripts of the game could not be read. Does the player stand in Haven?')
+        if not tool('Its tables', 'tables.py', dump, *(n for n in names if n not in LIVE), SKILLS + '/*', '--out', path('tables')):
+            failed.append('tables.py')
+        if not tool('The names of its calls', 'rpcnames.py', dump, path('rpc_names.json')):
+            failed.append('rpcnames.py')
+        if failed:
+            keep_dump = True
+            print(f'NOTE: {", ".join(failed)} failed; keeping {dump} so you can retry without re-dumping.', file=sys.stderr)
+    finally:
+        if not keep_dump:
+            _remove_if_exists(dump)
+
+    for name, module in LIVE.items():
+        tool(name, 'livetable.py', pid, module, '--out', table(name))
+    tool('The level scripts', 'livetable.py', pid, SCRIPT, '--levels', path('levels'))
+
+    print()
+    for what, group in TABLES.items():
+        missing = [name for name in group.split() if not _present(table(name))]
+        print(f'{what}: ' + (f'still missing: {" ".join(missing)}' if missing else 'complete'))
+    levels = sum(1 for p in glob.glob(path('levels', '*.json')) if _present(p))
+    skills = sum(1 for p in glob.glob(path('tables', *SKILLS.split('/'), '*.json')) if _present(p))
+    print(f'level scripts: {levels}, skills of the enemies: {skills}')
+    if not levels or not skills:
+        print('Next: close the game and the emulator. Start the emulator with DRGATE_LEVELS=1 ($env:DRGATE_LEVELS = "1") and the\n'
+              'game, stand in Haven for a minute, and run this again.')
+    return 1 if failed else 0
+
+
+if __name__ == '__main__':
+    raise SystemExit(main())
