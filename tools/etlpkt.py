@@ -3,7 +3,8 @@
 # it and the raw frame. We look for IPv4 headers touching the given address, take the timestamp from
 # the nearest event header, drop the copies pktmon logs at each layer and print a summary.
 import struct, sys, datetime, collections
-data = open(sys.argv[1], 'rb').read()
+with open(sys.argv[1], 'rb') as fh:
+    data = fh.read()
 ip = bytes(int(x) for x in (sys.argv[2] if len(sys.argv) > 2 else '34.86.93.193').split('.'))
 GUID = bytes.fromhex('d9804f4dbdc8734dbb5b19c90402c5ac')  # {4d4f80d9-c8bd-4d73-bb5b-19c90402c5ac}
 
@@ -27,9 +28,13 @@ while p >= 0:
                 if (src == ip) == (off == 12):
                     direction = 'in' if src == ip else 'out'
                     proto = 'tcp' if pkt[9] == 6 else 'udp'
+                    if len(pkt) < (40 if proto == 'tcp' else 28):
+                        continue
                     sp, dp = struct.unpack_from('>HH', pkt, 20)
                     if proto == 'tcp':
                         doff = (pkt[32] >> 4) * 4; flags = pkt[33]; seq = struct.unpack_from('>I', pkt, 24)[0]
+                        if doff < 20 or 20 + doff > len(pkt):
+                            continue
                         payload = pkt[20 + doff:]
                     else:
                         flags = 0; seq = 0; payload = pkt[28:]

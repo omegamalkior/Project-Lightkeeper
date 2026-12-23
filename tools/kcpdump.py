@@ -7,15 +7,19 @@
 #    the last (parity) concatenate to ordinary segments
 # Push segments are put in sn order per direction and joined over frg into messages.
 import pickle, struct, sys, datetime, collections
-pk = pickle.load(open(sys.argv[1], 'rb')); rip = bytes(map(int, sys.argv[2].split('.'))); rport = int(sys.argv[3])
+with open(sys.argv[1], 'rb') as fh:
+    pk = pickle.load(fh)
+rip = bytes(map(int, sys.argv[2].split('.'))); rport = int(sys.argv[3])
 nshow = int(sys.argv[4]) if len(sys.argv) > 4 else 40
 def ft(t): return (datetime.datetime(1601, 1, 1) + datetime.timedelta(microseconds=t / 10)).strftime('%H:%M:%S.%f')[:-3]
 dgrams = []
 for t, ip in pk:
     if len(ip) < 28 or ip[9] != 17: continue
-    sp, dp = struct.unpack_from('>HH', ip, 20)
-    if ip[16:20] == rip and dp == rport: dgrams.append((t, 'C>S', ip[28:]))
-    elif ip[12:16] == rip and sp == rport: dgrams.append((t, 'S>C', ip[28:]))
+    hl = (ip[0] & 15) * 4
+    if hl < 20 or len(ip) < hl + 8: continue
+    sp, dp = struct.unpack_from('>HH', ip, hl)
+    if ip[16:20] == rip and dp == rport: dgrams.append((t, 'C>S', ip[hl + 8:]))
+    elif ip[12:16] == rip and sp == rport: dgrams.append((t, 'S>C', ip[hl + 8:]))
 dgrams.sort(key=lambda r: r[0])
 
 stats = collections.Counter(); handshake = []; push = {'C>S': {}, 'S>C': {}}
@@ -24,6 +28,8 @@ def segments(t, d, b):
     off = 0
     while off + 24 <= len(b):
         conv, cmd, frg, wnd, ts, sn, una, ln = struct.unpack_from('<IBBHIIII', b, off)
+        if cmd in (0x56, 0x52): ln = 0  # client ACKs carry ln=1 with no payload (see server/gate.py)
+        if ln > len(b) - off - 24: break
         data = b[off + 24: off + 24 + ln]
         stats[(d, hex(cmd))] += 1
         if cmd == 0x51: push[d].setdefault(sn, (t, frg, data))
@@ -45,14 +51,15 @@ print('handshake:')
 for t, d, b in handshake: print(' ', ft(t), d, b.hex())
 print('segment counts:', dict(stats))
 for d in ('C>S', 'S>C'):
-    segs = push[d]; msgs = []; cur = b''; t0 = None
+    segs = push[d]; msgs = []; cur = bytearray(); t0 = None
     for sn in sorted(segs):
         t, frg, data = segs[sn]
-        t0 = t0 or t; cur += data
-        if frg == 0: msgs.append((t0, sn, cur)); cur = b''; t0 = None
+        t0 = t0 or t; cur.extend(data)
+        if frg == 0: msgs.append((t0, sn, bytes(cur))); cur.clear(); t0 = None
     sizes = collections.Counter(len(m) for _, _, m in msgs)
     missing = (max(segs) + 1 - len(segs)) if segs else 0
     print(f'\n{d}: {len(segs)} push segments (sn gaps {missing}), {len(msgs)} messages; commonest sizes {sizes.most_common(8)}')
     for t, sn, m in msgs[:nshow]:
         print(f'  {ft(t)} sn {sn:5} len {len(m):6} {m[:40].hex()}')
-pickle.dump({'handshake': handshake, 'push': push}, open(sys.argv[1] + '.kcp.pkl', 'wb'))
+with open(sys.argv[1] + '.kcp.pkl', 'wb') as fh:
+    pickle.dump({'handshake': handshake, 'push': push}, fh)
