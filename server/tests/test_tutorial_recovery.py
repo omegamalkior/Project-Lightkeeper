@@ -36,11 +36,10 @@ class TutorialRecovery(unittest.TestCase):
             shutil.copyfile(SERVER / (name + ".py"), cls.code / (name + ".py"))
             sys.modules.pop(name, None)
         cls.enterClassContext(patch.object(sys, "path", [str(cls.code)] + sys.path))
-        cls.enterClassContext(patch.dict(os.environ))
-        for key in list(os.environ):
-            if key.startswith("DRGATE_"):
-                del os.environ[key]
-        os.environ["DRGATE_DB"] = str(root / "empty.json")
+        # Clearing and restoring the process environment can drop empty values on Windows.
+        env = {k: v for k, v in os.environ.items() if not k.startswith("DRGATE_")}
+        env["DRGATE_DB"] = str(root / "empty.json")
+        cls.enterClassContext(patch.object(os, "environ", env))
         import gate
         cls.gate = gate
         gate.prologue.STORY = STEPS
@@ -133,16 +132,61 @@ class TutorialRecovery(unittest.TestCase):
                 self.assertNotIn("prologue_step", other)
                 self.assertEqual(session.step, int(change == "none"))
 
-    def test_fresh_profile_still_respects_the_existing_opt_in(self):
+    def assert_creator_offer(self, db, key):
+        # A blank name is expected on a pending choice, never proof of completion.
+        listed = db.avatars()
+        self.assertEqual(list(listed), [key])
+        role = listed[key]
+        self.assertEqual((role["roleid"], role["login_step"], role["name"]), (key, 29, ""))
+        self.assertFalse(role.get("noName"))
+        self.assertNotIn("prologue_step", role)
+        for field in ("bodyType", "voice", "pronoun"):
+            self.assertIs(type(role["pub_info"].get(field)), int)
+
+    def test_fresh_creator_offer_survives_relisting(self):
         self.assertFalse(self.gate.PROLOGUE)
-        for enabled, expected in ((False, 29), (True, 10)):
-            with self.subTest(enabled=enabled), patch.object(self.gate, "PROLOGUE", enabled):
-                db = self.gate.GateDb(str(self.code.parent / f"fresh-{enabled}.json"))
-                db.offer_character()
-                db.offer_character()
-                only, = db.data["avatars"].values()
-                self.assertEqual(only["login_step"], expected)
-                self.assertNotIn("prologue_step", only)
+        db = self.gate.GateDb(str(self.path.with_suffix(".fresh.json")))
+        db.offer_character()
+        key, = db.data["avatars"]
+        self.assert_creator_offer(db, key)
+        # Leaving before confirmation must not start over, even if the option changes.
+        with patch.object(self.gate, "PROLOGUE", True), patch.object(db, "save") as save:
+            db.offer_character()
+            self.assert_creator_offer(db, key)
+            save.assert_not_called()
+
+    def test_optional_prologue_precedes_the_same_creator_offer(self):
+        db = self.gate.GateDb(str(self.path.with_suffix(".fresh.json")))
+        with patch.object(self.gate, "DB", db), patch.object(self.gate, "PROLOGUE", True):
+            db.offer_character()
+            key, = db.data["avatars"]
+            db.offer_character()
+            self.assertEqual(list(db.avatars()), [key])
+            role = db.avatars()[key]
+            self.assertEqual(role["login_step"], 10)
+            self.assertNotIn("prologue_step", role)
+            session = player(self.gate, role)
+            for _ in STEPS:
+                session.next_step()
+            self.assertEqual(role["login_step"], 10)
+            session.next_step()
+            db.offer_character()
+            self.assert_creator_offer(db, key)
+
+    def test_returning_profiles_are_not_fresh_even_without_a_name(self):
+        for name in ("Example", ""):
+            with self.subTest(name=name):
+                db = self.gate.GateDb(str(self.path.with_suffix(f".returning-{bool(name)}.json")))
+                db.add_avatar(dict(roleid="42", name=name, noName=not name, login_step=30))
+                with patch.object(db, "save") as save:
+                    for enabled in (False, True):
+                        with patch.object(self.gate, "PROLOGUE", enabled):
+                            db.offer_character()
+                            listed = db.avatars()
+                            self.assertEqual(list(listed), ["42"])
+                            role = listed["42"]
+                            self.assertEqual((role["login_step"], role["name"]), (30, name))
+                    save.assert_not_called()
 
     def test_quest_save_after_interrupted_finish_keeps_the_checkpoint(self):
         quests = self.gate.quests.Quests(self.session)
