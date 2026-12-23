@@ -1,5 +1,7 @@
 """Synthetic, offline regression tests for playback_check."""
 
+import codecs
+import io
 import json
 import unittest
 
@@ -108,6 +110,95 @@ class PlaybackCheckTests(unittest.TestCase):
             b"2.100 I 7 loader echo video: CCLive.OnNotify not exported",
         ]
         self.assertEqual(summarize(lines), summarize([]))
+
+
+class CurrentPlayerTests(unittest.TestCase):
+    @staticmethod
+    def log(*messages):
+        return summarize(b"  1.500 I     7 loader     video: " + msg + b"\r\n" for msg in messages)
+
+    finish = b"-> OnNotify(onPlayCompleted, finish)"
+
+    def test_failed_start_can_still_notify_completion(self):
+        result = self.log(INTRO + b", 1 loop(s)", b"-> OnNotify(prepare)", b"-> OnNotify(open)",
+                          b"-> OnNotify(buffer:100)", b"cannot be decoded (0x12ab)",
+                          b"not played", self.finish)
+        self.assertEqual(result["completion_notice"], 1)
+        self.assertEqual(result["player"], {
+            "requests_intro": 1, "prepare_notice": 1, "open_notice": 1, "buffer_notice": 1,
+            "decode_failed": 1, "not_played": 1,
+        })
+        self.assertEqual(result["not_played"], {"intro": 0, "loop": 0, "other": 0})
+        self.assertEqual(result["video_presentation"], "unverified")
+        self.assertNotIn("login_part", json.dumps(result))
+
+    def test_late_frames_and_game_stop_are_not_a_user_skip(self):
+        result = self.log(LOOP + b", -1 loop(s)", b"640x360, 3.50 s",
+                          b"sound 48000 Hz, 2 channel(s)", b"8 pictures shown, 2 skipped",
+                          b"1 pictures shown, 0 skipped, stopped by the game")
+        self.assertEqual(result["player"], {
+            "requests_loop": 1, "media_format": 1, "sound_format": 1,
+            "frame_reports": 2, "frame_callbacks": 9, "late_frames": 2, "stopped_by_game": 1,
+        })
+        self.assertEqual(result["completion_notice"], 0)
+        self.assertEqual(result["video_presentation"], "unverified")
+
+    def test_zero_frame_report_is_distinct_from_no_report(self):
+        report = self.log(b"0 pictures shown, 0 skipped")
+        self.assertEqual(report["player"], {"frame_reports": 1, "frame_callbacks": 0, "late_frames": 0})
+        self.assertEqual(report["video_presentation"], "unverified")
+        self.assertNotIn("player", self.log(self.finish))
+
+    def test_multiple_requests_do_not_own_pathless_outcomes(self):
+        result = self.log(INTRO + b", 1 loop(s)", b"sample, two.mp4, 0 loop(s)",
+                          b"not played", self.finish, self.finish, b"-> OnNotify(onPlayCompleted)")
+        self.assertEqual(result["player"], {"requests_intro": 1, "requests_other": 1, "not_played": 1})
+        self.assertEqual(result["completion_notice"], 3)
+        self.assertEqual(result["not_played"], {"intro": 0, "loop": 0, "other": 0})
+        self.assertEqual(result["video_presentation"], "unverified")
+        self.assertNotIn("sample", json.dumps(result))
+
+    def test_current_player_failure_modes(self):
+        result = self.log(b"read of 64 at 4294967296 gave -1", b"decoding stopped (0x1)",
+                          b"no sound output", b"no sound track", b"Media Foundation is not available",
+                          b"no thread to play it; the game will wait for it",
+                          b"the engine lacks a CCLive function: no videos")
+        self.assertEqual(result["player"], {
+            "read_failed": 1, "decode_stopped": 1, "no_sound_output": 1, "no_sound_track": 1,
+            "decoder_unavailable": 1, "play_thread_failed": 1, "player_unavailable": 1,
+        })
+        self.assertEqual(result["report_thread_failed"], 0)
+        self.assertEqual(result["video_presentation"], "unverified")
+
+    def test_only_exact_loader_markers_are_counted(self):
+        ignored = self.log(self.finish + b" extra", b"not played:", b"0 pictures shown, 2 skipped ...",
+                           b"1 pictures shown, " + b"9" * 5000 + b" skipped",
+                           b"bad, loop(s)", b"640x360, unknown s", b"read of 10 at 0 gave 0 extra",
+                           b"volume 0")
+        self.assertEqual(ignored, summarize([]))
+        self.assertEqual(summarize([b"1.100 I 7 jni video: " + self.finish]), summarize([]))
+
+    def test_windows_log_encodings_keep_first_request_and_finish(self):
+        from playback_check import summarize_log_file
+        log = ("0.100 I 7 loader video: sample, 1 loop(s)\r\n"
+               "0.150 W 7 loader video: not played\r\n"
+               "0.200 I 7 loader video: -> OnNotify(onPlayCompleted, finish)")
+        for codec, signature in (("utf-8", b""), ("utf-8-sig", b""),
+                                 ("utf-16-le", codecs.BOM_UTF16_LE),
+                                 ("utf-16-be", codecs.BOM_UTF16_BE)):
+            with self.subTest(codec=codec):
+                stream = io.BytesIO(signature + log.encode(codec))
+                result = summarize_log_file(stream)
+                self.assertFalse(stream.closed)
+                self.assertEqual(result["player"], {"requests_other": 1, "not_played": 1})
+                self.assertEqual(result["completion_notice"], 1)
+                self.assertEqual(result["video_presentation"], "unverified")
+
+    def test_a_signature_is_only_special_at_the_file_start(self):
+        from playback_check import summarize_log_file
+        row = b"0.100 I 7 loader video: not played"
+        for body in (b"", codecs.BOM_UTF8, codecs.BOM_UTF16_LE, b"unrelated\n" + codecs.BOM_UTF8 + row):
+            self.assertEqual(summarize_log_file(io.BytesIO(body)), summarize([]))
 
 
 class PlaybackEventTests(unittest.TestCase):
@@ -230,3 +321,27 @@ class PlaybackEventTests(unittest.TestCase):
                               self.event("return", 117))
         self.assertEqual(r["issues"], {"frame_regression": 1, "unknown_caption": 1})
         self.assertEqual(r["sequence"], "inconsistent")
+
+    def test_non_json_numbers_are_invalid_even_in_ignored_fields(self):
+        from playback_check import summarize_events
+        for value in (b"NaN", b"Infinity", b"-Infinity"):
+            row = b'{"run":1,"ms":1,"event":"notice","extra":' + value + b'}'
+            with self.subTest(value=value), self.assertRaises(ValueError):
+                summarize_events([row])
+
+    def test_invalid_fields_do_not_depend_on_event_order(self):
+        start, skip = self.event("start", 1), self.event("skip", 1)
+        for bad in (self.event("frame", 1), self.event("caption", 1, cue=-1),
+                    self.event("start", 1, captions_ms=False)):
+            for prefix in ([], [start], [start, skip]):
+                with self.subTest(event=bad["event"], prior=len(prefix)), self.assertRaises(ValueError):
+                    self.check_events(*prefix, bad)
+        result = self.check_events(self.event("caption", 1, cue=0), start, skip)
+        self.assertEqual(result["issues"], {"before_start": 1})
+
+    def test_explicit_unknown_plan_behaves_like_an_absent_plan(self):
+        tail = [self.event("skip", 103), self.event("return", 104)]
+        missing = self.check_events(self.event("start", 100), *tail)
+        unknown = self.check_events(self.event("start", 100, captions_ms=None), *tail)
+        self.assertEqual(unknown, missing)
+        self.assertIsNone(unknown["captions"]["missing"])

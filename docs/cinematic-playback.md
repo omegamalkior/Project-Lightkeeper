@@ -7,7 +7,9 @@ separately. A changing game window also includes ordinary UI draws.
 ## Inspect a local run
 
 Use the log from one completed loader run. Keep the original log private.
-The script reads it locally and prints fixed field names and counts.
+The reader accepts the original bytes and Windows text exports marked as
+UTF-8 or UTF-16. It prints fixed field names and counts. Unmarked files
+are read as bytes. It does not guess an encoding.
 
 ```powershell
 python -I -B tools/playback_check.py runtime/drloader.log
@@ -24,11 +26,30 @@ python -I -B tools/playback_check.py runtime/drloader.log
 | `notify_unavailable` | The notification entry point was missing. | This is a registration warning. |
 | `report_thread_failed` | The completion worker could not start. | Check for a waiting client separately. |
 
-A loader with the CCLive placeholder can report completion for a single
-play without decoding a frame. A loop can remain on a still background.
-A notice can also appear without its start in a filtered log. Never match
-it to the nearest start by time alone. Keep the older unhandled JNI counts
-separate from the explicit unplayed-file counts.
+### Interpreting the current player
+
+When the loader reports player activity, a `player` object includes the
+counters observed in this log. Missing counters mean no matching line was
+seen. A frame report with zero callbacks is recorded explicitly.
+
+| Player counters | What they measure |
+| --- | --- |
+| `requests_intro`, `requests_loop`, `requests_other` | Playback requests grouped by path. No path is printed. |
+| `prepare_notice`, `open_notice`, `buffer_notice` | Notifications sent before the playback attempt. These cannot establish a successful open or a buffered frame. |
+| `media_format`, `sound_format` | Reports of dimensions and duration, or of an audio format. |
+| `frame_reports`, `frame_callbacks`, `late_frames` | Summary lines, total frame callbacks and pictures dropped for lateness. Only a display observation can confirm presentation. |
+| `stopped_by_game` | Summaries marked as stopped. The reason for the stop is unknown. A late frame does not count as a user skip. |
+| `read_failed`, `decoder_unavailable`, `decode_failed`, `decode_stopped` | Input read failures, missing decoder support, format failures and interruptions during decode. |
+| `no_sound_track`, `no_sound_output` | Missing audio tracks and unavailable audio output are separate observations. |
+| `player_unavailable`, `play_thread_failed` | Missing player functions and failure to start a playback worker. |
+| `not_played` | Explicit failures without a path. These stay separate from the older per-path totals. |
+
+A single-play request can issue a completion notification even after an
+input or decoder failure. Both notification formats count toward the
+top-level `completion_notice`. The older placeholder can also notify without
+decoding. Never assign a pathless outcome or notification to the nearest
+request by time alone. A frame summary does not establish control return
+or saved progress.
 
 These are message counts. Log level and repetition limits affect which calls
 are visible. Method lookup, the final method summary and the stdio echo are
@@ -37,7 +58,7 @@ excluded. Exit zero means the log was read. The script always reports
 
 ## What to test next
 
-Two isolated offline runs on one local setup each showed an intro open
+Two historical runs on a loader without the player showed an intro open
 failure and an unhandled start. The loop was probed. Neither run showed a
 loop start. The updater later failed without receiving data. The sequence
 does not establish that the movie caused the update failure.
@@ -93,7 +114,8 @@ Keep filenames, account information, caption text and source logs out.
 - `caption` identifies a zero-based `cue` in the start's optional
   `captions_ms` list. Each target is an offset from start. The report
   counts early and late onsets and shows the largest absolute difference.
-  A missing plan leaves coverage unknown. An empty plan specifies no cues.
+  An absent or null plan leaves coverage unknown. An empty plan specifies
+  no cues.
 - The first `complete` or `skip` ends the attempt. Repeats and conflicts
   are errors. A skip can precede the first frame. For a skip, only captions
   due strictly before it are required. A natural finish requires all cues.
@@ -104,15 +126,18 @@ Keep filenames, account information, caption text and source logs out.
 
 Exit 0 means consistent event order and required observations. Exit 1
 means incomplete or inconsistent evidence, or a file read error. Exit 2
-means invalid input such as repeated fields or mixed attempts. Timing
-differences are measurements with no assumed tolerance. This check cannot
-establish display output, sound, synchronization or saved progress.
+means invalid input such as repeated fields, non-finite number tokens or
+mixed attempts. Required fields are checked even outside the valid event
+order. Timing differences are measurements with no assumed tolerance.
+This check cannot establish display output, sound, synchronization or
+saved progress.
 `video_presentation` remains `unverified` even for a consistent sequence.
 
 ## Local update checks before a story test
 
-With `--server` omitted, the launcher now reads two installed records through
-the loader's normal read-only file lookup. It accepts just the in-memory
+On the branch with installed-record support, the offline launcher can read
+two installed records through the normal read-only file lookup.
+It accepts just the in-memory
 requests for `patchmd5_android64_emulator.txt` and
 `hotfix_login_middle_file.txt` in the emulator's global update list. The game
 receives the original bytes and performs its own checks. The loader leaves
