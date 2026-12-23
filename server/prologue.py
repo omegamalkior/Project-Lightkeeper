@@ -216,6 +216,9 @@ def hits_in(data):
 class Prologue:
     """Part of GateSession. Its state is made by prologue_init."""
 
+    # A delayed restore selects an index before that step accepts completions.
+    _step_owner = None
+
     def prologue_init(self):
         self.monsters = {}  # enemies: entity id -> hp
         self.marked = None  # the enemy the mark is on
@@ -239,24 +242,45 @@ class Prologue:
         self.equipped = {}  # slot -> (uid, weapon)
 
     # ---- the story ----
-    def next_step(self, number=None):
+    def _active_prologue(self):
+        # Late callbacks can outlive the role screen or a replacement of the same role.
+        return (self.avatar.get("login_step") == gate.LOGIN_STEP_M1
+                and gate.DB.data["avatars"].get(self.avatar.get("roleid")) is self.avatar)
+
+    def _save_progress(self, number):
+        """Commit before retiring the current objective. None means the role screen."""
+        avatar = self.avatar
+        previous = avatar.copy()
+        if number is None:
+            avatar["login_step"] = gate.LOGIN_STEP_M2DONE
+            avatar.pop("prologue_step", None)
+        else:
+            avatar["prologue_step"] = number
+        try:
+            gate.DB.save()
+        except BaseException:
+            # Keep the object held by the session, including for later unrelated saves.
+            avatar.clear()
+            avatar.update(previous)
+            raise
+
+    def next_step(self, number=None, *, restoring=False):
         """Go on to the next step of STORY (or to step `number`)."""
-        self.end_node()
-        self.unfreeze()
-        for monster in self.helpers:
-            self.remove_entity(monster)
-        self.helpers, self.to_come = [], []
-        self.step = self.step + 1 if number is None else number
-        if self.step >= len(STORY):
+        number = self.step + 1 if number is None else number
+        if number >= len(STORY):
             self.finish()
             return
-        step = STORY[self.step]
+        if not self._active_prologue():
+            return
+        step = STORY[number]
+        if "back" in step and (not restoring or self.avatar.get("prologue_step") != number):
+            self._save_progress(number)
+        self._retire_step()
+        self.step = number
         self.quest = step.get("quest", self.quest)
         self.back, self.floor = step.get("back", self.back), step.get("floor", self.floor)
         self.log(f"prologue: step {self.step} {json.dumps(step)[:200]}")
         if "back" in step:  # a checkpoint fills the reserve
-            self.avatar["prologue_step"] = self.step
-            gate.DB.save()
             for slot, ammo in self.ammo.items():
                 ammo[3] = magazine(ammo[1])[1]
                 self.show_ammo(slot)
@@ -276,12 +300,27 @@ class Prologue:
         elif "fight" in step:
             self.fight, self.to_come = self.enter(step["enemies"]), list(step.get("help", []))
             self.mark_enemy()
+        self._step_owner = self.avatar
         self.later(step.get("timeout", 300 if "movie" in step else 0), self.step, self.next_step)
 
     def enter(self, enemies):
         """The enemies of a fight, with the health of the tables."""
         return [self.enemies.add(prefab, place, yaw, *(hp or [combat.health(prefab, self.combat.scene, self.combat.level)]), door=door(place))
                 for prefab, place, yaw, *hp in enemies]
+
+    def _step_open(self):
+        return 0 <= self.step < len(STORY) and self._step_owner is self.avatar
+
+    def _retire_step(self):
+        # Keep the current objective and its helpers available if the write fails.
+        if self._step_open() and "movie" in STORY[self.step]:
+            self.set_attr(self.avatar_id, ["Movie_curMovie", "movieID"], "")
+        self._step_owner = None
+        self.end_node()
+        self.unfreeze()
+        for monster in self.helpers:
+            self.remove_entity(monster)
+        self.helpers, self.to_come = [], []
 
     def unfreeze(self):
         """The scene of the sword leaves the player frozen, holding it, until the server says otherwise: the first
@@ -293,16 +332,25 @@ class Prologue:
     def finish(self):
         """The mission is over: the player logs in again and gets the role screen. The client does it by itself when
         it is put out for this reason (UConst.AvatarKickoutReason, LoginManager.OnUnDoneAvatarLogin)."""
+        if not self._active_prologue():
+            return
+        self._save_progress(None)
+        self._retire_step()
+        self.step = len(STORY)
         self.log("prologue: end of the story")
-        self.avatar["login_step"] = gate.LOGIN_STEP_M2DONE
-        self.avatar.pop("prologue_step", None)
-        gate.DB.save()
         self.entity_call("OnKickout", "M2Done", eid=self.avatar_id)
 
     def later(self, seconds, step, what):
-        """what() after some seconds, if the story is still at that step."""
+        """A timer belongs to the role and checkpoint that scheduled it."""
         if seconds:
-            asyncio.get_running_loop().call_later(seconds, lambda: self.step == step and what())
+            avatar = self.avatar
+            checkpoint = avatar.get("prologue_step")
+
+            def run():
+                if self.step == step and self.avatar is avatar and avatar.get("prologue_step") == checkpoint:
+                    what()
+
+            asyncio.get_running_loop().call_later(seconds, run)
 
     def play_movie(self, movie):
         """The client listens to the fields of Movie_curMovie, not to the property. movieType 0 is a TimelineMovieData key."""
@@ -310,8 +358,7 @@ class Prologue:
         self.set_attr(self.avatar_id, ["Movie_curMovie", "movieID"], movie)
 
     def cs_Movie__PlayMontageOver(self, eid, movie, *rest):
-        self.set_attr(self.avatar_id, ["Movie_curMovie", "movieID"], "")
-        if 0 <= self.step < len(STORY) and STORY[self.step].get("movie") == movie:
+        if movie and self._step_open() and STORY[self.step].get("movie") == movie:
             self.next_step()
 
     def start_node(self, kind, title, text, position, reach):
@@ -323,6 +370,16 @@ class Prologue:
 
     def resume(self, number):
         """Go on from a checkpoint after a new login, with what the player had found by then."""
+        if not self._active_prologue():
+            return
+        saved = self.avatar.get("prologue_step")
+        # A story edit can move a saved index between checkpoints. Accept only
+        # the current checkpoint at or immediately before that index.
+        if (type(saved) is not int or type(number) is not int or not 0 <= number < len(STORY)
+                or number > saved or "back" not in STORY[number]
+                or (number != saved and checkpoint(saved) != number)):
+            return
+        self._step_owner = None
         self.step, wait = number, 0
         for step in STORY[:number]:
             self.quest = step.get("quest", self.quest)
@@ -337,7 +394,7 @@ class Prologue:
                 self.create_militia()
         if self.zev_at and "zev" not in STORY[number]:
             self.move_zev(self.zev_at)
-        self.later(wait or 0.1, number, functools.partial(self.next_step, number))
+        self.later(wait or 0.1, number, functools.partial(self.next_step, number, restoring=True))
 
     def create_militia(self):
         for name, place in MILITIA.items():
@@ -358,7 +415,7 @@ class Prologue:
             self.node = None
 
     def cs_Task__TryFinishEtsTaskNode(self, eid, node, *rest):
-        if node == self.node and "go" in STORY[self.step]:
+        if node and node == self.node and self._step_open() and "go" in STORY[self.step]:
             self.next_step()
 
     def on_game_update_pos_info(self, f):

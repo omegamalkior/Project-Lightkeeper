@@ -1,0 +1,475 @@
+"""Offline checkpoint tests using the real store and a two-step synthetic story."""
+import json
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import sys
+import tempfile
+import unittest
+from unittest.mock import Mock, call, patch
+
+
+SERVER = Path(__file__).resolve().parents[1]
+MODULES = ("gate", "prologue", "mpack", "abilities", "characters", "combat", "enemies", "quests", "rewards")
+STEPS = [{"quest": "first"}, {"quest": "second", "back": [0, 0, 0], "floor": 1}]
+
+
+def player(gate, avatar):
+    # Exercise only the state transitions. There is no connection, timer or client.
+    session = object.__new__(gate.GateSession)
+    session.prologue_init()
+    session.avatar, session.avatar_id = avatar, 1
+    session.log, session.entity_call, session.set_props, session.later = (Mock() for _ in range(4))
+    return session
+
+
+class TutorialRecovery(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        # Even module-level lookups must see an empty runtime, never a local installation.
+        root = Path(cls.enterClassContext(tempfile.TemporaryDirectory(dir=SERVER / "tests")))
+        cls.code = root / "server"
+        cls.code.mkdir()
+        cls.enterClassContext(patch.dict(sys.modules))
+        for name in MODULES:
+            shutil.copyfile(SERVER / (name + ".py"), cls.code / (name + ".py"))
+            sys.modules.pop(name, None)
+        # The fork's character store uses a package. Only stage its source modules.
+        if (SERVER / "progress").is_dir():
+            package = cls.code / "progress"
+            package.mkdir()
+            for source in (SERVER / "progress").glob("*.py"):
+                shutil.copyfile(source, package / source.name)
+            for name in tuple(sys.modules):
+                if name == "progress" or name.startswith("progress."):
+                    del sys.modules[name]
+        cls.enterClassContext(patch.object(sys, "path", [str(cls.code)] + sys.path))
+        # Clearing and restoring the process environment can drop empty values on Windows.
+        env = {k: v for k, v in os.environ.items() if not k.startswith("DRGATE_")}
+        env["DRGATE_DB"] = str(root / "empty.json")
+        cls.enterClassContext(patch.object(os, "environ", env))
+        import gate
+        cls.gate = gate
+        gate.prologue.STORY = STEPS
+
+    def setUp(self):
+        self.path = self.code.parent / (self._testMethodName + ".json")
+        self.db = self.gate.DB = self.gate.GateDb(str(self.path))
+        self.db.add_avatar(dict(roleid="42", login_step=10, prologue_step=0, level=8, showedSeasonID=5))
+        # The store can copy new entries. Use the same live handle as the session.
+        self.avatar = self.db.data["avatars"]["42"]
+        self.session = player(self.gate, self.avatar)
+        self.session.next_step(0)
+
+    def test_failed_write_cannot_advance_a_later_save(self):
+        for target in (1, len(STEPS)):
+            with self.subTest(target=target):
+                self.avatar.update(login_step=10)
+                self.avatar.pop("prologue_step", None)
+                self.db.save()
+                self.session = player(self.gate, self.avatar)
+                self.session.next_step(0)
+                original = self.path.read_bytes()
+                self.session.node, self.session.frozen = 7, True
+                with patch.object(os, "replace", side_effect=OSError("write interrupted")):
+                    with self.assertRaisesRegex(OSError, "write interrupted"):
+                        self.session.next_step(target)
+                self.assertEqual(self.path.read_bytes(), original)
+                self.assertIs(self.db.data["avatars"]["42"], self.avatar)
+                self.db.save()  # unrelated write must not serialize speculative progress
+                self.assertEqual(self.path.read_bytes(), original)
+                self.assertEqual((self.session.step, self.session.quest), (0, "first"))
+                self.assertEqual((self.session.node, self.session.frozen), (7, True))
+                self.session.entity_call.assert_not_called()
+                self.session.next_step(target)
+                saved = json.loads(self.path.read_bytes())["avatars"]["42"]
+                self.assertEqual(saved, self.avatar)
+                self.assertEqual(saved["login_step"], 10 if target == 1 else 29)
+                self.assertEqual(saved.get("prologue_step"), 1 if target == 1 else None)
+
+    def test_restore_refills_without_rewriting_the_checkpoint(self):
+        self.session.next_step(1)
+        original = self.path.read_bytes()
+        restored = player(self.gate, self.avatar)
+        restored.ammo = {"slot": ["id", "item", 1, 0]}
+        restored.show_ammo = Mock()
+        with patch.object(self.gate.prologue, "magazine", return_value=(1, 8)), \
+                patch.object(self.db, "save", wraps=self.db.save) as save:
+            restored.resume(1)
+            restored.later.call_args.args[2]()
+            save.assert_not_called()
+        self.assertEqual(restored.ammo["slot"][3], 8)
+        restored.show_ammo.assert_called_once_with("slot")
+        self.assertEqual((restored.quest, restored.floor), ("second", 1))
+        self.assertEqual(self.path.read_bytes(), original)
+
+    def test_delayed_resume_cannot_replace_a_changed_checkpoint(self):
+        self.session.next_step(1)
+        restored = player(self.gate, self.avatar)
+        del restored.later  # exercise the real scheduling guard, without waiting
+        loop = Mock()
+        with patch.object(self.gate.prologue.asyncio, "get_running_loop", return_value=loop):
+            restored.resume(1)
+        callback = loop.call_later.call_args.args[1]
+        self.avatar["prologue_step"] = 0
+        self.db.save()
+        with patch.object(self.db, "save") as save:
+            callback()
+            save.assert_not_called()
+        self.assertEqual(self.avatar["prologue_step"], 0)
+        self.assertEqual(restored.quest, "first")
+
+    def test_same_step_timer_is_bound_to_its_role_and_checkpoint(self):
+        self.db.add_avatar(dict(roleid="43", login_step=10))
+        original, other = (self.db.data["avatars"][key] for key in ("42", "43"))
+        for change in ("role", "checkpoint", "none"):
+            with self.subTest(change=change):
+                original["prologue_step"] = 0
+                session = player(self.gate, original)
+                session.next_step(0)
+                loop = Mock()
+                with patch.object(self.gate.prologue.asyncio, "get_running_loop", return_value=loop):
+                    self.gate.prologue.Prologue.later(session, 1, 0, session.next_step)
+                if change == "role":
+                    session.avatar = other
+                elif change == "checkpoint":
+                    original.pop("prologue_step")
+                with patch.object(self.db, "save") as save:
+                    loop.call_later.call_args.args[1]()
+                    self.assertEqual(save.call_count, int(change == "none"))
+                self.assertNotIn("prologue_step", other)
+                self.assertEqual(session.step, int(change == "none"))
+
+    def assert_creator_offer(self, db, key):
+        # A blank name is expected on a pending choice, never proof of completion.
+        listed = db.avatars()
+        self.assertEqual(list(listed), [key])
+        role = listed[key]
+        self.assertEqual((role["roleid"], role["login_step"], role["name"]), (key, 29, ""))
+        self.assertFalse(role.get("noName"))
+        self.assertNotIn("prologue_step", role)
+        for field in ("bodyType", "voice", "pronoun"):
+            self.assertIs(type(role["pub_info"].get(field)), int)
+
+    def test_fresh_creator_offer_survives_relisting(self):
+        self.assertFalse(self.gate.PROLOGUE)
+        db = self.gate.GateDb(str(self.path.with_suffix(".fresh.json")))
+        db.offer_character()
+        key, = db.data["avatars"]
+        self.assert_creator_offer(db, key)
+        # Leaving before confirmation must not start over, even if the option changes.
+        with patch.object(self.gate, "PROLOGUE", True), patch.object(db, "save") as save:
+            db.offer_character()
+            self.assert_creator_offer(db, key)
+            save.assert_not_called()
+
+    def test_optional_prologue_precedes_the_same_creator_offer(self):
+        db = self.gate.GateDb(str(self.path.with_suffix(".fresh.json")))
+        with patch.object(self.gate, "DB", db), patch.object(self.gate, "PROLOGUE", True):
+            db.offer_character()
+            key, = db.data["avatars"]
+            db.offer_character()
+            self.assertEqual(list(db.avatars()), [key])
+            role = db.avatars()[key]
+            self.assertEqual(role["login_step"], 10)
+            self.assertNotIn("prologue_step", role)
+            session = player(self.gate, role)
+            for _ in STEPS:
+                session.next_step()
+            self.assertEqual(role["login_step"], 10)
+            session.next_step()
+            db.offer_character()
+            self.assert_creator_offer(db, key)
+
+    def test_returning_profiles_are_not_fresh_even_without_a_name(self):
+        for name in ("Example", ""):
+            with self.subTest(name=name):
+                db = self.gate.GateDb(str(self.path.with_suffix(f".returning-{bool(name)}.json")))
+                db.add_avatar(dict(roleid="42", name=name, noName=not name, login_step=30))
+                with patch.object(db, "save") as save:
+                    for enabled in (False, True):
+                        with patch.object(self.gate, "PROLOGUE", enabled):
+                            db.offer_character()
+                            listed = db.avatars()
+                            self.assertEqual(list(listed), ["42"])
+                            role = listed["42"]
+                            self.assertEqual((role["login_step"], role["name"]), (30, name))
+                    save.assert_not_called()
+
+    def test_quest_save_after_interrupted_finish_keeps_the_checkpoint(self):
+        quests = self.gate.quests.Quests(self.session)
+        active = quests.active()
+        active["41"] = {"node": 3}
+        self.avatar["questsDone"] = {"40": 1}
+        self.session.next_step(1)
+        with patch.object(os, "replace", side_effect=OSError("interrupted")):
+            with self.assertRaises(OSError):
+                self.session.next_step()
+        self.session.cs_Task__SetTopTask(1, 41)
+        saved = json.loads(self.path.read_bytes())["avatars"]["42"]
+        self.assertEqual((saved["login_step"], saved.get("prologue_step")), (10, 1))
+        self.assertEqual((saved["topTask"], saved["quests"]), (41, {"41": {"node": 3}}))
+        # A transactional store may refresh nested objects. Check the live record
+        # and prove that a new edit survives the retry, even after a refresh.
+        self.assertEqual(quests.active(), active)
+        self.assertIs(quests.active(), self.db.data["avatars"]["42"]["quests"])
+        quests.active()["41"]["node"] = 4
+        self.session.next_step()
+        self.assertEqual(quests.props()["Task_finishedTaskRecord"], {40: 1})
+        self.assertEqual(json.loads(self.path.read_bytes())["avatars"]["42"]["quests"], {"41": {"node": 4}})
+
+    def test_completed_or_replaced_role_ignores_late_callbacks(self):
+        for step in (20, 29, 30, 10):
+            with self.subTest(step=step):
+                self.avatar.update(login_step=step, prologue_step=0)
+                # Reopening the same role gives it a new owner without registering it twice.
+                db = self.gate.GateDb(str(self.path)) if step == 10 else self.db
+                self.session = player(self.gate, self.avatar)
+                previous = dict(self.avatar)
+                with patch.object(self.gate, "DB", db), patch.object(db, "save") as save:
+                    self.session.next_step(1)
+                    self.session.finish()
+                save.assert_not_called()
+                self.assertEqual(self.avatar, previous)
+                self.session.entity_call.assert_not_called()
+
+    def test_finish_emits_once_and_keeps_the_season_writer_attached(self):
+        with patch.object(self.db, "save", wraps=self.db.save) as save:
+            self.session.next_step(1)
+            self.session.next_step()
+            self.session.finish()
+            self.assertEqual(save.call_count, 2)
+        self.session.entity_call.assert_called_once()
+        self.assertIs(self.db.data["avatars"]["42"], self.avatar)
+        self.session.cs_Season__SetShowedSeason(1)
+        saved = json.loads(self.path.read_bytes())["avatars"]["42"]
+        self.assertEqual(saved, dict(roleid="42", login_step=29, level=8, showedSeasonID=self.gate.SEASON))
+
+    def test_trigger_reload_returns_to_last_checkpoint_not_an_unfinished_step(self):
+        steps = [{"go": "start", "at": [0, 0, 0]}, dict(STEPS[1], go="saved", at=[1, 0, 0]),
+                 {"go": "incomplete", "at": [2, 0, 0]}]
+        path = self.path.with_suffix(".fresh.json")
+        db = self.gate.GateDb(str(path))
+        with patch.object(self.gate, "DB", db), patch.object(self.gate, "PROLOGUE", True), \
+                patch.object(self.gate.prologue, "STORY", steps):
+            db.offer_character()
+            (key, role), = db.avatars().items()
+            self.assertEqual(role["login_step"], 10)
+            self.assertNotIn("prologue_step", role)
+            active = player(self.gate, role)
+            active.next_step()
+            first = active.node
+            active.cs_Task__TryFinishEtsTaskNode(1, first)
+            checkpoint = active.node
+            active.cs_Task__TryFinishEtsTaskNode(1, first)
+            self.assertEqual((active.step, active.node), (1, checkpoint))
+            active.cs_Task__TryFinishEtsTaskNode(1, checkpoint)
+            self.assertEqual((active.step, role["prologue_step"]), (2, 1))
+            on_disk = path.read_bytes()
+            db = self.gate.DB = self.gate.GateDb(str(path))
+            db.offer_character()
+            self.assertEqual(list(db.avatars()), [key])
+            restored = player(self.gate, db.avatars()[key])
+            restored.cs_Space__OnTeleportDoneSec(1)
+            restored.cs_Space__OnTeleportDoneSec(1)
+            restored.later.assert_called_once()
+            restored.later.call_args.args[2]()
+            self.assertEqual((restored.step, restored.node), (1, checkpoint))
+            self.assertEqual(path.read_bytes(), on_disk)
+
+    def test_trigger_reloads_a_checkpoint_shifted_by_a_story_update(self):
+        steps = [STEPS[0], STEPS[1], {"quest": "between"}, {"quest": "later", "back": [2, 0, 0]}]
+        with patch.object(self.gate.prologue, "STORY", steps):
+            for saved, expected in ((2, 1), (9, 3)):
+                with self.subTest(saved=saved):
+                    self.avatar["prologue_step"] = saved
+                    self.db.save()
+                    restored = player(self.gate, self.avatar)
+                    restored.cs_Space__OnTeleportDoneSec(1)
+                    restored.later.assert_called_once()
+                    with patch.object(self.db, "save", wraps=self.db.save) as save:
+                        restored.later.call_args.args[2]()
+                        save.assert_called_once()
+                    self.assertEqual(restored.step, expected)
+                    self.assertEqual(json.loads(self.path.read_bytes())["avatars"]["42"]["prologue_step"], expected)
+
+    def test_trigger_preserves_cleanup_until_the_checkpoint_commits(self):
+        session = self.session
+        session.remove_entity = Mock()
+        session.helpers, session.to_come = ["active"], ["waiting"]
+        with patch.object(os, "replace", side_effect=OSError("interrupted")):
+            with self.assertRaises(OSError):
+                session.next_step(1)
+        session.remove_entity.assert_not_called()
+        self.assertEqual((session.helpers, session.to_come), (["active"], ["waiting"]))
+        session.next_step(1)
+        session.remove_entity.assert_called_once_with("active")
+        self.assertEqual((session.helpers, session.to_come), ([], []))
+        session.helpers, session.to_come = ["last"], ["waiting"]
+        session.next_step()
+        self.assertEqual(session.remove_entity.call_count, 2)
+        session.remove_entity.assert_called_with("last")
+        self.assertEqual((session.helpers, session.to_come), ([], []))
+
+    def test_shifted_checkpoint_keeps_reinforcements_until_finish_is_saved(self):
+        wave = dict(STEPS[1], fight=True, enemies=["first"], help=["waiting"])
+        self.avatar["prologue_step"] = 2
+        self.db.save()
+        restored = player(self.gate, self.avatar)
+        restored.enter = Mock(return_value=["active"])
+        restored.mark_enemy, restored.remove_entity = Mock(), Mock()
+        with patch.object(self.gate.prologue, "STORY", [STEPS[0], wave]):
+            restored.cs_Space__OnTeleportDoneSec(1)
+            restored.later.call_args.args[2]()
+            restored.enter.assert_called_once_with(["first"])
+            restored.mark_enemy.assert_called_once_with()
+            self.assertEqual((restored.step, restored.fight, restored.to_come), (1, ["active"], ["waiting"]))
+            self.assertIsNot(restored.to_come, wave["help"])
+            restored.helpers = ["left", "right"]
+            before = self.path.read_bytes()
+            self.assertEqual(json.loads(before)["avatars"]["42"]["prologue_step"], 1)
+            replace = os.replace
+
+            def interrupt(source, target):
+                if Path(target) == self.path:
+                    raise OSError("primary interrupted")
+                return replace(source, target)
+
+            with patch.object(os, "replace", side_effect=interrupt):
+                with self.assertRaisesRegex(OSError, "primary interrupted"):
+                    restored.next_step()
+            self.assertEqual(self.path.read_bytes(), before)
+            self.assertEqual((restored.step, restored.helpers, restored.to_come), (1, ["left", "right"], ["waiting"]))
+            restored.remove_entity.assert_not_called()
+            restored.entity_call.assert_not_called()
+            restored.next_step()
+            restored.finish()
+            self.assertEqual(restored.remove_entity.call_args_list, [call("left"), call("right")])
+            self.assertEqual((restored.helpers, restored.to_come), ([], []))
+            restored.entity_call.assert_called_once()
+            saved = self.gate.GateDb(str(self.path)).data["avatars"]["42"]
+            self.assertEqual(saved["login_step"], 29)
+            self.assertNotIn("prologue_step", saved)
+
+    def test_duplicate_movie_trigger_leaves_the_next_step_active(self):
+        session = self.session
+        session.set_attr = Mock()
+        with patch.object(self.gate.prologue, "STORY", [{"movie": "first"}, {"movie": "second"}]):
+            session.next_step(0)
+            session.cs_Movie__PlayMontageOver(1, "first")
+            self.assertEqual(session.step, 1)
+            self.assertEqual(session.set_attr.call_args.args[-1], "second")
+            session.set_attr.reset_mock()
+            session.cs_Movie__PlayMontageOver(1, "first")
+            session.set_attr.assert_not_called()
+            self.assertEqual(session.step, 1)
+            session.cs_Movie__PlayMontageOver(1, "second")
+            session.cs_Movie__PlayMontageOver(1, "second")
+            session.set_attr.assert_called_once()
+            session.entity_call.assert_called_once()
+            self.assertEqual(self.avatar["login_step"], 29)
+
+    def test_incomplete_objective_ignores_an_empty_movie_trigger(self):
+        session = self.session
+        session.set_attr = Mock()
+        with patch.object(self.gate.prologue, "STORY", [{"go": "target", "at": [1, 0, 0]}, STEPS[1]]):
+            session.next_step(0)
+            node = session.node
+            before = self.path.read_bytes()
+            session.cs_Task__TryFinishEtsTaskNode(1, "different")
+            session.cs_Movie__PlayMontageOver(1, None)
+            self.assertEqual((session.step, session.node), (0, node))
+            self.assertEqual(self.path.read_bytes(), before)
+            session.set_attr.assert_not_called()
+            session.cs_Task__TryFinishEtsTaskNode(1, node)
+            session.cs_Task__TryFinishEtsTaskNode(1, node)
+            self.assertEqual((session.step, self.avatar["prologue_step"]), (1, 1))
+
+    def test_trigger_from_another_character_cannot_save_progress(self):
+        with patch.object(self.gate.prologue, "STORY", [{"go": "target", "at": [1, 0, 0]}, STEPS[1]]):
+            self.session.next_step(0)
+            self.db.add_avatar(dict(roleid="43", login_step=10))
+            other = self.db.data["avatars"]["43"]
+            before = self.path.read_bytes()
+            self.session.avatar = other
+            self.session.cs_Task__TryFinishEtsTaskNode(1, self.session.node)
+            self.assertEqual(self.session.step, 0)
+            self.assertNotIn("prologue_step", other)
+            self.assertEqual(self.path.read_bytes(), before)
+
+    def test_checkpoint_cannot_complete_before_its_delayed_restore(self):
+        for kind in ("go", "movie"):
+            with self.subTest(kind=kind):
+                target = {"go": "target", "at": [1, 0, 0]} if kind == "go" else {"movie": "second"}
+                steps = [STEPS[0], dict(STEPS[1], **target)]
+                with patch.object(self.gate.prologue, "STORY", steps):
+                    self.avatar.update(login_step=10, prologue_step=1)
+                    self.db.save()
+                    before = self.path.read_bytes()
+                    restored = player(self.gate, self.avatar)
+                    restored.set_attr = Mock()
+                    restored.resume(1)
+                    begin = restored.later.call_args.args[2]
+                    if kind == "go":
+                        restored.cs_Task__TryFinishEtsTaskNode(1, None)
+                    else:
+                        restored.cs_Movie__PlayMontageOver(1, "second")
+                    self.assertEqual(self.path.read_bytes(), before)
+                    restored.entity_call.assert_not_called()
+                    restored.set_attr.assert_not_called()
+                    begin()
+                    if kind == "go":
+                        self.assertIsNotNone(restored.node)
+                        restored.cs_Task__TryFinishEtsTaskNode(1, restored.node)
+                        restored.cs_Task__TryFinishEtsTaskNode(1, None)
+                    else:
+                        restored.cs_Movie__PlayMontageOver(1, "second")
+                    self.assertEqual(self.avatar["login_step"], 29)
+                    self.assertNotIn("prologue_step", self.avatar)
+
+    def test_interrupted_checkpoint_keeps_its_trigger_retryable(self):
+        session = self.session
+        session.set_attr = Mock()
+        with patch.object(self.gate.prologue, "STORY", [{"movie": "first"}, STEPS[1]]):
+            session.next_step(0)
+            session.set_attr.reset_mock()
+            before = self.path.read_bytes()
+            with patch.object(os, "replace", side_effect=OSError("interrupted")):
+                with self.assertRaises(OSError):
+                    session.cs_Movie__PlayMontageOver(1, "first")
+            self.assertEqual(self.path.read_bytes(), before)
+            self.assertEqual(session.step, 0)
+            session.set_attr.assert_not_called()
+            session.cs_Movie__PlayMontageOver(1, "first")
+            session.set_attr.assert_called_once()
+            self.assertEqual(json.loads(self.path.read_bytes())["avatars"]["42"]["prologue_step"], 1)
+
+    def test_restart_from_checkpoint_and_again_at_role_choice(self):
+        # First process reaches a checkpoint. Each restart imports a fresh store.
+        self.session.next_step(1)
+        for phase in ("resume", "pending"):
+            subprocess.run([sys.executable, "-I", "-B", str(Path(__file__).resolve()), phase],
+                           cwd=self.code, check=True, env=dict(os.environ, DRGATE_DB=str(self.path)),
+                           creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+
+
+if __name__ == "__main__" and len(sys.argv) == 2 and sys.argv[1] in ("resume", "pending"):
+    if not os.environ.get("DRGATE_DB") or Path(os.environ["DRGATE_DB"]).parent != Path.cwd().parent:
+        raise SystemExit("restart requires the isolated test folder")
+    sys.path.insert(0, os.getcwd())
+    import gate
+    gate.prologue.STORY = STEPS
+    saved = gate.DB.data["avatars"]["42"]
+    if sys.argv[1] == "resume":
+        assert (saved["login_step"], saved["prologue_step"]) == (10, 1)
+        session = player(gate, saved)
+        session.cs_Space__OnTeleportDoneSec(1)
+        session.later.call_args.args[2]()  # run the selected continuation without a timer
+        assert (session.step, session.quest) == (1, "second")
+        session.next_step()
+        session.cs_Season__SetShowedSeason(1)
+    else:
+        assert saved == dict(roleid="42", login_step=29, level=8, showedSeasonID=gate.SEASON)
+elif __name__ == "__main__":
+    unittest.main()
