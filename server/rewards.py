@@ -524,9 +524,9 @@ class Rewards:
         """More of something that is only a number. Returns how many fit."""
         owned = self.session.avatar.setdefault("items", {})
         had = owned.get(str(item), 0)
-        if had < most:
+        if most <= 0 or had < most:
             self._remember(owned, str(item))
-            owned[str(item)] = min(had + number, most)
+            owned[str(item)] = had + number if most <= 0 else min(had + number, most)
             if cls in WALLET:
                 self.session.set_attr(self.session.avatar_id, ["Currency_currencyData", item], owned[str(item)])
                 self.moved[bag].append(item)

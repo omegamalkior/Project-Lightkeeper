@@ -1,6 +1,5 @@
-"""Offline regression checks for server/shops.py atomicity, validation, and limits."""
+"""Offline regression checks for server/shops.py atomicity, validation, caps, and limits."""
 import copy
-import json
 import os
 from pathlib import Path
 import sys
@@ -20,9 +19,13 @@ def make_tables():
         "VendorItem": {
             "11020": {"shop": 110, "currency": 2500017, "currencyNum": 10, "itemId": 5810001, "count": 5, "purchaseLimit": 2, "refreshType": 2},
             "20001": {"shop": 200, "currency": 1001, "currencyNum": 25, "itemId": 2001, "count": 2, "purchaseLimit": 3, "refreshType": 1},
-            "20002": {"shop": 200, "currency": 1001, "currencyNum": 15, "itemId": 3001, "count": 1, "purchaseLimit": 1, "refreshType": 4},
+            "20002": {"shop": 200, "currency": 1001, "currencyNum": 15, "itemId": 3001, "count": 1, "purchaseLimit": -1},
             "20003": {"shop": 200, "currency": 1001, "currencyNum": 0, "itemId": 2001, "count": 1, "purchaseLimit": 1, "refreshType": 1},
             "20004": {"shop": 200, "currency": 1001, "currencyNum": 10, "itemId": 4001, "count": 1, "purchaseLimit": -1},
+            "20005": {"shop": 200, "currency": 1001, "currencyNum": 10, "itemId": 4002, "count": 1, "purchaseLimit": -1},
+            "20006": {"shop": 200, "currency": 1001, "currencyNum": 10, "itemId": 4003, "count": 1, "purchaseLimit": 2, "refreshType": 1},
+            "20007": {"shop": 200, "currency": 1001, "currencyNum": 10, "itemId": 2002, "count": 1, "purchaseLimit": 3, "refreshType": 1},
+            "20008": {"shop": 200, "currency": 1001, "currencyNum": 5, "itemId": 2003, "count": 3, "purchaseLimit": -1},
             "20090": {"shop": 200, "currency": 1001, "currencyNum": -100, "itemId": 2001, "count": 1, "purchaseLimit": -1},
             "20091": {"shop": 200, "currency": 1001, "currencyNum": True, "itemId": 2001, "count": 1, "purchaseLimit": -1},
             "20092": {"shop": 200, "currency": 1001, "currencyNum": 10, "itemId": 2001, "count": 0, "purchaseLimit": -1},
@@ -33,11 +36,15 @@ def make_tables():
         },
         "ItemData": {
             "1001": {"itemType": 1, "possessItemLimit": 999999},
-            "2001": {"itemType": 2, "possessItemLimit": 999},
+            "2001": {"itemType": 2, "possessItemLimit": 10},
+            "2002": {"itemType": 2, "directUse": True, "clsParam": {"itemDict": {"2001": 2}}, "possessItemLimit": 99},
+            "2003": {"itemType": 2, "possessItemLimit": 0},  # 0 means unlimited in Rewards.add()
             "2500017": {"itemType": 2, "possessItemLimit": 999999},
             "5810001": {"itemType": 2, "possessItemLimit": 999},
             "3001": {"itemType": 3},
             "4001": {"itemType": 4, "weaponItemID": 4001, "perk": [11, 22]},
+            "4002": {"itemType": 4},
+            "4003": {"itemType": 4},
             "8888": {"itemType": 99},
         },
         "ItemTypeData": {
@@ -52,8 +59,12 @@ def make_tables():
             "material": {"bagType": 40},
             "weapon": {"bagType": 30},
         },
-        "RoleTeamLevelData": {"1": {"exp": 100}},
-        "WeaponData": {"w_shop": {"itemID": 4001}},
+        "RoleTeamLevelData": {"1": {"exp": 100}, "15": {"exp": 500}},
+        "WeaponLevelAttr": {"3": {"1": {}, "10": {}, "20": {}}},
+        "WeaponData": {
+            "w_shop": {"itemID": 4001},
+            "w_random": {"itemID": 4002},
+        },
     }
 
 
@@ -78,7 +89,12 @@ class ShopsTests(unittest.TestCase):
         self.enterContext(patch.object(rewards.combat, "table", side_effect=lambda name: self.tables.get(name, {})))
         self._clear_caches()
         self.db = gate.DB
-        self.db.add_avatar({"roleid": "1000000001", "name": "Buyer", "items": {"1001": 100, "2500017": 30}})
+        self.db.add_avatar({
+            "roleid": "1000000001",
+            "name": "Buyer",
+            "teamLevel": 15,
+            "items": {"1001": 100, "2500017": 30},
+        })
 
     def _clear_caches(self):
         for fn in (self.rewards.entry, self.rewards.items, self.rewards.team_levels, self.rewards._weapons_by_item):
@@ -133,6 +149,9 @@ class ShopsTests(unittest.TestCase):
 
     def test_failed_save_rolls_back_currency_bags_limits_wardrobe_and_weapons(self):
         session, notices = self.make_session()
+        # Give wardrobe offer 20002 a life limit to verify bought tracking too
+        self.tables["VendorItem"]["20002"] = dict(self.tables["VendorItem"]["20002"], purchaseLimit=1, refreshType=4)
+        self._clear_caches()
         before_bytes = self.save.read_bytes()
         before_items = copy.deepcopy(session.avatar["items"])
         before_bags = copy.deepcopy(session.rewards.bags)
@@ -155,15 +174,66 @@ class ShopsTests(unittest.TestCase):
                 self.assertFalse(session.rewards.moved)
                 self.assertEqual(notices, [])
 
-        # Retry after disk recovers succeeds cleanly with full balance intact (wardrobe + weapon)
+        # Retry after disk recovers succeeds cleanly with full balance intact (wardrobe + fixed weapon + scaled weapon)
         session.shops.buy(200, 20002, 1)
         session.shops.buy(200, 20004, 1)
+        session.shops.buy(200, 20005, 1)
         av = self.gate.GateDb(self.save).avatars()["1000000001"]
-        self.assertEqual(av["items"]["1001"], 75)
+        self.assertEqual(av["items"]["1001"], 65)
         self.assertIn("3001", av["wardrobe"])
         self.assertEqual(av["bought"]["20002"][0], 1)
-        self.assertEqual(len(av["weapons"]), 1)
-        self.assertEqual(len(session.weapons), 1)
+        self.assertEqual(len(av["weapons"]), 2)
+        self.assertEqual(len(session.weapons), 2)
+        levels = sorted(w["level"] for w in av["weapons"].values())
+        self.assertEqual(levels, [1, 10])
+
+    def test_possess_item_limit_and_ungrantable_items_reject_without_charging(self):
+        session, notices = self.make_session()
+        # possessItemLimit=0 (unlimited, offer 20008 -> 3x item 2003) must succeed cleanly!
+        session.shops.buy(200, 20008, 2)
+        self.assertEqual(self.gate.GateDb(self.save).avatars()["1000000001"]["items"]["2003"], 6)
+        self.assertEqual(self.gate.GateDb(self.save).avatars()["1000000001"]["items"]["1001"], 90)
+
+        # Bring stackable item 2001 (possessItemLimit=10) to 9
+        session.avatar["items"]["2001"] = 9
+        session.rewards.bags[self.rewards.BAGS[40]][2001] = 9
+        self.gate.DB.save()
+        before_bytes = self.save.read_bytes()
+        before_items = copy.deepcopy(session.avatar["items"])
+
+        # Buying 2 units (offer 20001, count=2) at 9/10 would clamp 1 unit -> must reject without charging!
+        notices.clear()
+        session.shops.buy(200, 20001, 1)
+        self.assertEqual(self.save.read_bytes(), before_bytes)
+        self.assertEqual(session.avatar["items"], before_items)
+        self.assertNotIn("bought", session.avatar)
+        self.assertEqual(notices, [("entity_call", ("ShopVendor.BuyResult", 200, 20001, 1, False, 0))])
+
+        # Free 1-unit offer (20003, count=1) fits exactly to 10/10
+        notices.clear()
+        session.shops.buy(200, 20003, 1)
+        self.assertEqual(self.gate.GateDb(self.save).avatars()["1000000001"]["items"]["2001"], 10)
+
+        # Unlock wardrobe ghost 3001 once (offer 20002, purchaseLimit=-1); second buy must reject without charging!
+        session.shops.buy(200, 20002, 1)
+        self.assertEqual(session.avatar["items"]["1001"], 75)
+
+        # At 10/10 cap, direct stackable AND directUse bundle (20007 -> 2x 2001) AND missing-WeaponData weapon (20006)
+        # AND already-owned wardrobe item (20002) must all reject cleanly without charging currency or consuming limits!
+        before_bytes = self.save.read_bytes()
+        before_items = copy.deepcopy(session.avatar["items"])
+        before_bought = copy.deepcopy(session.avatar["bought"])
+        for goods in (20001, 20007, 20006, 20002):
+            with self.subTest(goods=goods):
+                notices.clear()
+                session.shops.buy(200, goods, 1)
+                self.assertEqual(self.save.read_bytes(), before_bytes)
+                self.assertEqual(session.avatar["items"], before_items)
+                self.assertEqual(session.avatar["bought"], before_bought)
+                self.assertEqual(
+                    [n for n in notices if n[0] != "log"],
+                    [("entity_call", ("ShopVendor.BuyResult", 200, goods, 1, False, 0))],
+                )
 
     def test_invalid_times_malformed_rows_and_negative_price_exploits_rejected(self):
         session, notices = self.make_session()
@@ -176,7 +246,10 @@ class ShopsTests(unittest.TestCase):
             (200, 20001, -1),
             (200, 20001, 1.5),
             (200, 20001, "1"),
+            (200, 20001, None),
             (True, 20001, 1),
+            (0, 20001, 1),
+            (-1, 20001, 1),
             (200, True, 1),
             (200, 0, 1),
             (200, -1, 1),
@@ -218,10 +291,12 @@ class ShopsTests(unittest.TestCase):
         session.shops.buy(200, 20001, 1)
         self.assertEqual(notices, [("entity_call", ("ShopVendor.BuyResult", 200, 20001, 1, False, 0))])
 
-        # Malformed VendorType / VendorItem rows skipped safely in open()
+        # Malformed VendorType / VendorItem rows (including bool shop=True & leading-zero keys) skipped safely
         self.tables = {
-            "VendorType": {"bad": {"showType": "X"}, "110": "not-a-dict", "200": {"showType": "OK"}},
-            "VendorItem": {"bad": {"shop": 200}, "20001": "not-a-dict", "20002": {"missing_shop": 1}, "20003": {"shop": 200}},
+            "VendorType": {"bad": {"showType": "X"}, "0": {"showType": "Z"}, "01": {"showType": "Z"},
+                           "1": {"showType": "One"}, "110": "not-a-dict", "200": {"showType": "OK"}},
+            "VendorItem": {"bad": {"shop": 200}, "0200": {"shop": 200}, "20000": {"shop": True},
+                           "20001": "not-a-dict", "20002": {"missing_shop": 1}, "20003": {"shop": 200}},
         }
         notices.clear()
         session.shops.open()
@@ -249,6 +324,8 @@ class ShopsTests(unittest.TestCase):
             "20001": [2, current_day],
             "11020": [1, 0],  # stale period
             "not_a_number": [1, current_day],
+            "020003": [1, current_day],  # leading zero rejected
+            "0": [1, current_day],
             "20002": "corrupt",
             "20003": [True, current_day],
         }
