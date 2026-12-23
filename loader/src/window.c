@@ -74,11 +74,15 @@ bool text_input_active(void);
 void text_input_char(uint32_t codepoint);
 void text_input_key(unsigned vk);
 
+static HANDLE g_social_panel;
+static void social_close(void) {
+    if (g_social_panel) { CloseHandle(g_social_panel); g_social_panel = NULL; }
+}
+
 // Keep launch buffers and stack probes off the normal window message path.
 static __declspec(noinline) void social_open(HWND owner) {
-    static HANDLE panel;
-    if (panel && WaitForSingleObject(panel, 0) == WAIT_TIMEOUT) return;
-    if (panel) { CloseHandle(panel); panel = NULL; }
+    if (g_social_panel && WaitForSingleObject(g_social_panel, 0) == WAIT_TIMEOUT) return;
+    social_close();
     wchar_t python[1024], script[1024], line[2200];
     DWORD a = GetEnvironmentVariableW(L"LIGHTKEEPER_PYTHONW", python, 1024);
     DWORD b = GetEnvironmentVariableW(L"LIGHTKEEPER_PANEL", script, 1024);
@@ -96,7 +100,7 @@ static __declspec(noinline) void social_open(HWND owner) {
         return;
     }
     CloseHandle(pi.hThread);
-    panel = pi.hProcess;
+    g_social_panel = pi.hProcess;
 }
 
 static HWND g_hwnd;
@@ -247,6 +251,7 @@ static LRESULT CALLBACK wndproc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
         return 0;
     case WM_NCDESTROY:
         event_stop(h);
+        social_close();
         break;
     case WM_APP + 64: {
         extern volatile LONG g_vk_capture_now;
@@ -364,6 +369,7 @@ static DWORD WINAPI window_thread(void *p) {
         DispatchMessageW(&msg);
     }
     event_stop(g_hwnd);
+    social_close();
     return 0;
 }
 
@@ -373,8 +379,16 @@ bool window_open(int w, int h, bool fullscreen) {
     g_req_w = w; g_req_h = h;
     SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
     g_ready = CreateEventW(NULL, TRUE, FALSE, NULL);
-    CloseHandle(CreateThread(NULL, 0, window_thread, &a, 0, NULL));
+    if (!g_ready) { LOGE("window: CreateEvent failed (%lu)", GetLastError()); return false; }
+    HANDLE th = CreateThread(NULL, 0, window_thread, &a, 0, NULL);
+    if (!th) {
+        LOGE("window: CreateThread failed (%lu)", GetLastError());
+        CloseHandle(g_ready); g_ready = NULL;
+        return false;
+    }
+    CloseHandle(th);
     WaitForSingleObject(g_ready, INFINITE);
+    CloseHandle(g_ready); g_ready = NULL;
     if (!g_hwnd) { LOGE("window: CreateWindow failed (%lu)", GetLastError()); return false; }
     LOGI("window: %dx%d client area, HWND %p", (int)g_cw, (int)g_ch, (void *)g_hwnd);
     return true;
