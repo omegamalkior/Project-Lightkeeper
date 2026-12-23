@@ -6,12 +6,17 @@ This does not attach to a client or compute a camera position.
 
 import argparse
 from decimal import Decimal, InvalidOperation
+from fractions import Fraction
 import json
 import math
 from pathlib import Path
 import sys
 
 PHASES = ("open", "wall", "aim", "release", "away")
+
+
+def _exact(v):
+    return Fraction(v) if type(v) is int else Fraction(Decimal(str(v)))
 
 
 def _unique_fields(pairs):
@@ -39,8 +44,12 @@ def parse_trace(text):
 
 
 def vector(v):
-    if (not isinstance(v, list) or len(v) != 3
-            or not all(type(n) in (float, int) and math.isfinite(n) for n in v)):
+    if not isinstance(v, list) or len(v) != 3:
+        raise ValueError("expected three finite coordinates")
+    x, y, z = v
+    if (type(x) not in (float, int) or type(y) not in (float, int)
+            or type(z) not in (float, int)
+            or not (math.isfinite(x) and math.isfinite(y) and math.isfinite(z))):
         raise ValueError("expected three finite coordinates")
     return v
 
@@ -53,32 +62,40 @@ def intersects(start, end, box, margin):
 def _box(box):
     if not isinstance(box, list) or len(box) != 2:
         raise ValueError("each box needs two opposite corners")
-    lo, hi = map(vector, box)
-    if any(a >= b for a, b in zip(lo, hi)):
+    lo = vector(box[0])
+    hi = vector(box[1])
+    if lo[0] >= hi[0] or lo[1] >= hi[1] or lo[2] >= hi[2]:
         raise ValueError("each lower box bound must be below its upper bound")
     return tuple(lo), tuple(hi)
 
 
 def _intersects(start, end, box, margin):
     lo, hi = box
-    enter, leave = 0, 1
-    for a, b, low, high in zip(start, end, lo, hi):
+    enter, leave, eps = 0.0, 1.0, 1e-14
+    for i in range(3):
+        a, b, low, high = start[i], end[i], lo[i], hi[i]
         if a == b:
             if low - margin < a < high + margin:
                 continue
-            if (math.isclose(low - a, margin, abs_tol=1e-14)
-                    or math.isclose(a - high, margin, abs_tol=1e-14)):
+            pad = 1e-12 * max(1.0, abs(low), abs(high), abs(a), margin)
+            if abs((low - a) - margin) <= pad or abs((a - high) - margin) <= pad:
                 return _contact(start, end, lo, hi, margin)
             return False
-        t1 = (low - margin - a) / (b - a)
-        t2 = (high + margin - a) / (b - a)
+        d = b - a
+        t1 = (low - margin - a) / d
+        t2 = (high + margin - a) / d
         if t1 > t2:
             t1, t2 = t2, t1
+        axis_eps = 1e-11 * max(1.0, abs(low), abs(high), abs(a), abs(b), margin) / abs(d)
+        if axis_eps > eps:
+            eps = axis_eps
         if t1 > enter:
             enter = t1
         if t2 < leave:
             leave = t2
-    if math.isclose(enter, leave, abs_tol=1e-14):
+        if enter - leave > eps:
+            return False
+    if abs(enter - leave) <= eps:
         return _contact(start, end, lo, hi, margin)
     return enter <= leave
 
@@ -110,17 +127,53 @@ def _contact(start, end, lo, hi, margin):
 def outside(a, b, tolerance, *measurements):
     distance = math.dist(a, b)
     if distance <= tolerance:
+        if not measurements and a != b and any(
+                type(v) is int and abs(v) > 9007199254740992 for p in (a, b) for v in p):
+            dx, dy, dz = _exact(a[0]) - _exact(b[0]), _exact(a[1]) - _exact(b[1]), _exact(a[2]) - _exact(b[2])
+            tol = _exact(tolerance)
+            if dx * dx + dy * dy + dz * dz > tol * tol:
+                return True
         return False
-    if not math.isclose(distance, tolerance, rel_tol=1e-12):
-        return True
     # Bound rounding at an inclusive boundary. Relative offsets can inherit
     # error from subtracting larger measured coordinates on the same axis.
     rounding = math.ulp(distance)
-    for axis, (x, y) in enumerate(zip(a, b)):
+    for axis in range(3):
+        x, y = a[axis], b[axis]
         if x != y:
             rounding += math.ulp(x) + math.ulp(y)
-            rounding += sum(math.ulp(v[axis]) for v in measurements)
+            for v in measurements:
+                rounding += math.ulp(v[axis])
     return distance - tolerance > rounding
+
+
+def _insufficient_retreat(open_anchor, wall_anchor, away_anchor, approach, tolerance):
+    length = math.hypot(*approach)
+    if length == 0:
+        return False
+    retreat = (wall_anchor[0] - away_anchor[0],
+               wall_anchor[1] - away_anchor[1],
+               wall_anchor[2] - away_anchor[2])
+    progress = math.fsum((v / length) * d for v, d in zip(approach, retreat))
+    term_err = 0.0
+    for i in range(3):
+        u = approach[i] / length
+        term_err += (math.ulp(u * retreat[i])
+                     + abs(u) * (math.ulp(wall_anchor[i]) + math.ulp(away_anchor[i]))
+                     + (abs(retreat[i]) / length)
+                     * (math.ulp(open_anchor[i]) + math.ulp(wall_anchor[i])))
+    bound = 8.0 * (math.ulp(max(1.0, abs(progress), tolerance)) + term_err)
+    if abs(progress - tolerance) > bound:
+        return progress <= tolerance
+    # Exact rational check without square root or division:
+    # dot / ||approach|| <= tolerance <=> dot <= 0 or dot^2 <= tolerance^2 * ||approach||^2
+    app_q = [_exact(w) - _exact(o) for o, w in zip(open_anchor, wall_anchor)]
+    ret_q = [_exact(w) - _exact(a) for w, a in zip(wall_anchor, away_anchor)]
+    dot = app_q[0] * ret_q[0] + app_q[1] * ret_q[1] + app_q[2] * ret_q[2]
+    if dot <= 0:
+        return True
+    norm2 = app_q[0] * app_q[0] + app_q[1] * app_q[1] + app_q[2] * app_q[2]
+    tol_q = _exact(tolerance)
+    return dot * dot <= tol_q * tol_q * norm2
 
 
 def check(data):
@@ -148,10 +201,16 @@ def check(data):
         if eye == focus:
             raise ValueError(phase + ": distinct eye and focus required")
         anchors[phase], eyes[phase] = focus, eye
-        offsets[phase] = vector([e - f for e, f in zip(eye, focus)])
+        offsets[phase] = vector([eye[0] - focus[0], eye[1] - focus[1], eye[2] - focus[2]])
         # Test the measured sightline, then check that the obstacle really
         # challenges the unobstructed offset at each wall position.
-        reference = vector([a + b for a, b in zip(focus, offsets["open"])])
+        if phase == "open":
+            reference = eye
+        else:
+            open_off = offsets["open"]
+            reference = vector([focus[0] + open_off[0],
+                                focus[1] + open_off[1],
+                                focus[2] + open_off[2]])
         challenged = False
         walls = set()
         for i, raw_box in enumerate(boxes):
@@ -182,21 +241,28 @@ def check(data):
             if any(_intersects(anchors[phase], anchors["wall"], box, 0)
                    for box in candidates):
                 failures.append(phase + ": straight walk crosses the fixed wall")
-    approach = [b - a for a, b in zip(anchors["open"], anchors["wall"])]
+    approach = [anchors["wall"][0] - anchors["open"][0],
+                anchors["wall"][1] - anchors["open"][1],
+                anchors["wall"][2] - anchors["open"][2]]
     for phase, offset in offsets.items():
-        if sum(a * b for a, b in zip(approach, offset)) < 0:
+        dot = math.fsum(a * b for a, b in zip(approach, offset))
+        if dot < 0:
+            if abs(dot) <= 1e-9 * (math.hypot(*approach) * math.hypot(*offset) + 1.0):
+                app_q = [_exact(w) - _exact(o) for o, w in zip(anchors["open"], anchors["wall"])]
+                off_q = [_exact(e) - _exact(f) for e, f in zip(eyes[phase], anchors[phase])]
+                if app_q[0] * off_q[0] + app_q[1] * off_q[1] + app_q[2] * off_q[2] >= 0:
+                    continue
             failures.append(phase + ": eye moved ahead of the fixed-heading player")
-    for phase in ("open", "away"):
-        if not outside(anchors[phase], anchors["wall"], tolerance):
-            failures.append(phase + ": no measurable walk")
+    open_moved = outside(anchors["open"], anchors["wall"], tolerance)
+    if not open_moved:
+        failures.append("open: no measurable walk")
+    if not outside(anchors["away"], anchors["wall"], tolerance):
+        failures.append("away: no measurable walk")
     # A lateral step can clear the end of a wall without testing recovery
     # along the original approach. Measure progress on that axis only.
-    length = math.hypot(*approach)
-    if length > tolerance:
-        retreat = [w - a for w, a in zip(anchors["wall"], anchors["away"])]
-        progress = math.fsum((v / length) * d for v, d in zip(approach, retreat))
-        if progress <= tolerance or math.isclose(progress, tolerance, rel_tol=1e-12):
-            failures.append("away: insufficient retreat along the approach axis")
+    if open_moved and _insufficient_retreat(
+            anchors["open"], anchors["wall"], anchors["away"], approach, tolerance):
+        failures.append("away: insufficient retreat along the approach axis")
     for before, after in (("wall", "release"), ("open", "away")):
         if outside(offsets[before], offsets[after], tolerance,
                    eyes[before], anchors[before], eyes[after], anchors[after]):

@@ -105,6 +105,75 @@ class CameraTraceTests(unittest.TestCase):
         self.frames[0]["eye"][1] = 0.95
         self.assertEqual(check(self.data), [])
 
+    def test_exact_tolerance_boundaries_at_large_world_coordinates(self):
+        for shift in (100000, -100000):
+            with self.subTest(shift=shift):
+                base = json.loads(json.dumps(example()))
+                for frame in base["frames"]:
+                    frame["focus"][2] += shift
+                    frame["eye"][2] += shift
+                    for box in frame["boxes"]:
+                        box[0][2] += shift
+                        box[1][2] += shift
+                self.assertEqual(check(base), [])
+
+                wz = base["frames"][1]["focus"][2]
+                side_tol = json.loads(json.dumps(base))
+                side_tol["frames"][4].update(
+                    focus=[6, 1, wz - 0.05], eye=[6, 1, wz - 0.05 + 4])
+                self.assertEqual(check(side_tol), [
+                    "away: insufficient retreat along the approach axis"])
+
+                rel_tol = json.loads(json.dumps(base))
+                rel_tol["frames"][3]["eye"][2] = rel_tol["frames"][1]["eye"][2] + 0.05
+                self.assertEqual(check(rel_tol), [])
+
+                aim_tol = json.loads(json.dumps(base))
+                aim_tol["frames"][2]["focus"][2] = wz - 0.05
+                aim_tol["frames"][2]["eye"][2] -= 0.05
+                self.assertEqual(check(aim_tol), [])
+
+                short_open = json.loads(json.dumps(base))
+                short_open["frames"][0]["focus"][2] = wz - 0.05
+                short_open["frames"][0]["eye"][2] = wz - 0.05 + 4
+                self.assertIn("open: no measurable walk", check(short_open))
+        self.assertTrue(tool["outside"](
+            [9007199254740993, 0, 0], [9007199254740992, 0, 0], 0.05))
+
+    def test_diagonal_lateral_step_at_exact_tolerance(self):
+        wall = [[3.8, -2, 5.0], [7.0, 4, 8.0]]
+        base = {
+            "margin": 0.1,
+            "tolerance": 0.05,
+            "frames": [
+                {"phase": "open", "aiming": False, "focus": [0, 1, 0], "eye": [1.8, 1, 2.4], "boxes": [wall]},
+                {"phase": "wall", "aiming": False, "focus": [3, 1, 4], "eye": [3.42, 1, 4.56], "boxes": [wall]},
+                {"phase": "aim", "aiming": True, "focus": [3, 1, 4], "eye": [3.3, 1, 4.4], "boxes": [wall]},
+                {"phase": "release", "aiming": False, "focus": [3, 1, 4], "eye": [3.42, 1, 4.56], "boxes": [wall]},
+                {"phase": "away", "aiming": False, "focus": [-3, 1, -4], "eye": [-1.2, 1, -1.6], "boxes": [wall]},
+            ],
+        }
+        self.assertEqual(check(base), [])
+        for lateral in (-1000000, -10000, 10000, 1000000):
+            with self.subTest(lateral=lateral):
+                case = json.loads(json.dumps(base))
+                fx = 3 - 0.03 + lateral * (-0.8)
+                fz = 4 - 0.04 + lateral * 0.6
+                case["frames"][4].update(focus=[fx, 1, fz], eye=[fx + 1.8, 1, fz + 2.4])
+                self.assertEqual(check(case), [
+                    "away: insufficient retreat along the approach axis"])
+
+    def test_parallel_and_diagonal_contacts_at_large_world_coordinates(self):
+        off = 10000000
+        self.assertTrue(intersects([off + 0.3, 0, 0.5], [off + 0.3, 1, 0.5],
+                                   [[off + 0.4, 0, 0], [off + 1.0, 1, 1]], 0.1))
+        self.assertFalse(intersects([off + 0.3, 0, 0.5], [off + 0.3, 1, 0.5],
+                                    [[off + 0.4, 0, 0], [off + 1.0, 1, 1]], 0.1 - 1e-8))
+        self.assertTrue(intersects([off - 0.2, 0.5, 0.5], [off + 1.0, -0.7, 0.5],
+                                   [[off + 0.5, 0, 0], [off + 1.5, 1, 1]], 0.1))
+        self.assertFalse(intersects([off - 0.2, 0.5, 0.5], [off + 1.0, -0.7, 0.5],
+                                    [[off + 0.5, 0, 0], [off + 1.5, 1, 1]], 0.1 - 1e-8))
+
     def test_decimal_corner_and_parallel_contacts_in_both_directions(self):
         for a, b, box in [
                 ([-0.2, 0.5, 0.5], [1, -0.7, 0.5], [[0.5, 0, 0], [1.5, 1, 1]]),
