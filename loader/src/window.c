@@ -23,22 +23,48 @@ static bool g_fullscreen;
 static WINDOWPLACEMENT g_windowed_placement = { sizeof g_windowed_placement };
 static DWORD g_windowed_style;
 
+static bool apply_style(HWND h, DWORD style) {
+    SetLastError(ERROR_SUCCESS);
+    return SetWindowLongPtrW(h, GWL_STYLE, style) != 0 || GetLastError() == ERROR_SUCCESS;
+}
+
+static bool restore_frame(HWND h, const WINDOWPLACEMENT *placement) {
+    return SetWindowPlacement(h, placement) &&
+           SetWindowPos(h, NULL, 0, 0, 0, 0,
+                        SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOOWNERZORDER | SWP_FRAMECHANGED);
+}
+
 static void set_fullscreen(HWND h, bool fullscreen) {
     if (fullscreen == g_fullscreen) return;
+    WINDOWPLACEMENT previous = { sizeof previous };
+    DWORD style = (DWORD)GetWindowLongPtrW(h, GWL_STYLE);
+    if (!style || !GetWindowPlacement(h, &previous)) {
+        LOGW("window: cannot save frame before mode change");
+        return;
+    }
+    bool ok;
     if (fullscreen) {
         MONITORINFO mi = { sizeof mi };
-        g_windowed_style = (DWORD)GetWindowLongPtrW(h, GWL_STYLE);
-        GetWindowPlacement(h, &g_windowed_placement);
-        GetMonitorInfoW(MonitorFromWindow(h, MONITOR_DEFAULTTONEAREST), &mi);
-        SetWindowLongPtrW(h, GWL_STYLE, g_windowed_style & ~WS_OVERLAPPEDWINDOW);
-        SetWindowPos(h, HWND_TOP, mi.rcMonitor.left, mi.rcMonitor.top,
+        if (!GetMonitorInfoW(MonitorFromWindow(h, MONITOR_DEFAULTTONEAREST), &mi)) {
+            LOGW("window: cannot determine fullscreen monitor");
+            return;
+        }
+        ok = apply_style(h, style & ~WS_OVERLAPPEDWINDOW) &&
+             SetWindowPos(h, HWND_TOP, mi.rcMonitor.left, mi.rcMonitor.top,
                      mi.rcMonitor.right - mi.rcMonitor.left, mi.rcMonitor.bottom - mi.rcMonitor.top,
                      SWP_NOOWNERZORDER | SWP_FRAMECHANGED);
     } else {
-        SetWindowLongPtrW(h, GWL_STYLE, g_windowed_style);
-        SetWindowPlacement(h, &g_windowed_placement);
-        SetWindowPos(h, NULL, 0, 0, 0, 0,
-                     SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOOWNERZORDER | SWP_FRAMECHANGED);
+        ok = apply_style(h, g_windowed_style) && restore_frame(h, &g_windowed_placement);
+    }
+    if (!ok) {
+        LOGW("window: mode change failed (%lu)", GetLastError());
+        if (!apply_style(h, style) || !restore_frame(h, &previous))
+            LOGE("window: rollback failed (%lu)", GetLastError());
+        return;
+    }
+    if (fullscreen) {
+        g_windowed_placement = previous;
+        g_windowed_style = style;
     }
     g_fullscreen = fullscreen;
     LOGI("window: %s", fullscreen ? "borderless fullscreen" : "windowed");
