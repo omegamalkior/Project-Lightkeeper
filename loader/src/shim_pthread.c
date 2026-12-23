@@ -48,14 +48,32 @@ typedef void (SYSV *key_dtor)(void *);
 static DWORD g_key_slot[MAX_KEYS];
 static key_dtor g_key_dtor[MAX_KEYS];
 static volatile LONG g_key_used[MAX_KEYS];
+static int g_key_high;
+static SRWLOCK g_key_lock = SRWLOCK_INIT;
 
 static void run_key_destructors(void) {
     for (int round = 0; round < 4; round++) {
         bool any = false;
-        for (int k = 0; k < MAX_KEYS; k++) {
-            if (!g_key_used[k] || !g_key_dtor[k]) continue;
-            void *v = TlsGetValue(g_key_slot[k]);
-            if (v) { TlsSetValue(g_key_slot[k], NULL); g_key_dtor[k](v); any = true; }
+        int k = 0;
+        for (;;) {
+            key_dtor dtor = NULL;
+            void *v = NULL;
+            AcquireSRWLockShared(&g_key_lock);
+            int high = g_key_high;
+            for (; k < high; k++) {
+                if (!g_key_used[k] || !g_key_dtor[k]) continue;
+                v = TlsGetValue(g_key_slot[k]);
+                if (v) {
+                    TlsSetValue(g_key_slot[k], NULL);
+                    dtor = g_key_dtor[k];
+                    k++;
+                    break;
+                }
+            }
+            ReleaseSRWLockShared(&g_key_lock);
+            if (!dtor) break;
+            dtor(v);
+            any = true;
         }
         if (!any) break;
     }
@@ -156,35 +174,51 @@ static SYSV int sh_pthread_attr_setscope(l_attr *a, int s) { return 0; }
 
 // ---- keys ----
 static SYSV int sh_pthread_key_create(uint32_t *key, key_dtor d) {
+    AcquireSRWLockExclusive(&g_key_lock);
     for (int k = 0; k < MAX_KEYS; k++) {
-        if (InterlockedCompareExchange(&g_key_used[k], 1, 0) == 0) {
-            g_key_slot[k] = TlsAlloc();
-            if (g_key_slot[k] == TLS_OUT_OF_INDEXES) { g_key_used[k] = 0; return L_EAGAIN; }
+        if (!g_key_used[k]) {
+            DWORD slot = TlsAlloc();
+            if (slot == TLS_OUT_OF_INDEXES) { ReleaseSRWLockExclusive(&g_key_lock); return L_EAGAIN; }
+            g_key_slot[k] = slot;
             g_key_dtor[k] = d;
+            g_key_used[k] = 1;
+            if (k + 1 > g_key_high) g_key_high = k + 1;
+            ReleaseSRWLockExclusive(&g_key_lock);
             *key = (uint32_t)k;
             return 0;
         }
     }
+    ReleaseSRWLockExclusive(&g_key_lock);
     return L_EAGAIN;
 }
 static SYSV int sh_pthread_key_delete(uint32_t k) {
-    if (k >= MAX_KEYS || !g_key_used[k]) return L_EINVAL;
-    TlsFree(g_key_slot[k]);
-    g_key_dtor[k] = NULL;
+    if (k >= MAX_KEYS) return L_EINVAL;
+    AcquireSRWLockExclusive(&g_key_lock);
+    if (!g_key_used[k]) { ReleaseSRWLockExclusive(&g_key_lock); return L_EINVAL; }
+    DWORD slot = g_key_slot[k];
     g_key_used[k] = 0;
+    g_key_dtor[k] = NULL;
+    TlsFree(slot);
+    while (g_key_high > 0 && !g_key_used[g_key_high - 1]) g_key_high--;
+    ReleaseSRWLockExclusive(&g_key_lock);
     return 0;
 }
 static SYSV void *sh_pthread_getspecific(uint32_t k) {
-    if (k >= MAX_KEYS || !g_key_used[k]) return NULL;
+    if (k >= MAX_KEYS) return NULL;
     DWORD e = GetLastError();
-    void *v = TlsGetValue(g_key_slot[k]);
+    void *v = NULL;
+    AcquireSRWLockShared(&g_key_lock);
+    if (g_key_used[k]) v = TlsGetValue(g_key_slot[k]);
+    ReleaseSRWLockShared(&g_key_lock);
     SetLastError(e);
     return v;
 }
 static SYSV int sh_pthread_setspecific(uint32_t k, const void *v) {
-    if (k >= MAX_KEYS || !g_key_used[k]) return L_EINVAL;
-    TlsSetValue(g_key_slot[k], (void *)v);
-    return 0;
+    if (k >= MAX_KEYS) return L_EINVAL;
+    AcquireSRWLockShared(&g_key_lock);
+    int rc = g_key_used[k] ? (TlsSetValue(g_key_slot[k], (void *)v), 0) : L_EINVAL;
+    ReleaseSRWLockShared(&g_key_lock);
+    return rc;
 }
 
 // ---- once ----

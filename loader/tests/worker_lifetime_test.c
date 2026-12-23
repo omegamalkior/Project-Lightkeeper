@@ -199,6 +199,62 @@ static void concurrent_workers(void) {
     CHECK(!records && !handles && destructors == before + 16);
 }
 
+static uint32_t self_delete_key;
+static volatile LONG self_delete_hits, key_race_stop, key_race_active = -1, key_race_dtors;
+static SYSV void self_delete_dtor(void *v) {
+    (void)v;
+    if (sh_pthread_key_delete(self_delete_key) == 0) InterlockedIncrement(&self_delete_hits);
+    uint32_t tmp = 0;
+    if (sh_pthread_key_create(&tmp, NULL) == 0) CHECK(sh_pthread_key_delete(tmp) == 0);
+}
+static SYSV void *self_delete_worker(void *arg) {
+    (void)arg;
+    CHECK(sh_pthread_setspecific(self_delete_key, (void *)0x5678) == 0);
+    return NULL;
+}
+static SYSV void key_race_dtor(void *v) { (void)v; InterlockedIncrement(&key_race_dtors); }
+static SYSV void *key_race_worker(void *arg) {
+    (void)arg;
+    LONG k = InterlockedCompareExchange(&key_race_active, -1, -1);
+    if (k >= 0) (void)sh_pthread_setspecific((uint32_t)k, (void *)0x1234);
+    return NULL;
+}
+static DWORD WINAPI key_race_churn(void *arg) {
+    (void)arg;
+    while (!InterlockedCompareExchange(&key_race_stop, 0, 0)) {
+        uint32_t k = 0;
+        if (sh_pthread_key_create(&k, key_race_dtor) == 0) {
+            InterlockedExchange(&key_race_active, (LONG)k);
+            SwitchToThread();
+            InterlockedExchange(&key_race_active, -1);
+            CHECK(sh_pthread_key_delete(k) == 0);
+        }
+    }
+    return 0;
+}
+static void key_lifecycle_stress(void) {
+    self_delete_hits = 0;
+    CHECK(sh_pthread_key_create(&self_delete_key, self_delete_dtor) == 0);
+    pthread_s *rt = NULL;
+    CHECK(sh_pthread_create(&rt, NULL, self_delete_worker, NULL) == 0);
+    CHECK(sh_pthread_join(rt, NULL) == 0 && self_delete_hits == 1);
+    CHECK(CloseHandle(observer));
+    key_race_stop = 0;
+    key_race_active = -1;
+    key_race_dtors = 0;
+    HANDLE churn = CreateThread(NULL, 0, key_race_churn, NULL, 0, NULL);
+    CHECK(churn);
+    for (int i = 0; i < 200; ++i) {
+        pthread_s *t = NULL;
+        CHECK(sh_pthread_create(&t, NULL, key_race_worker, NULL) == 0);
+        CHECK(sh_pthread_join(t, NULL) == 0);
+        CHECK(CloseHandle(observer));
+    }
+    InterlockedExchange(&key_race_stop, 1);
+    CHECK(WaitForSingleObject(churn, 10000) == WAIT_OBJECT_0 && CloseHandle(churn));
+    CHECK(g_key_high == (int)key + 1);
+}
+
 int main(void) {
     SetErrorMode(SEM_FAILCRITICALERRORS | SEM_NOGPFAULTERRORBOX);
     gate = CreateEventW(NULL, TRUE, FALSE, NULL);
@@ -220,6 +276,7 @@ int main(void) {
         }
     }
     concurrent_workers();
+    key_lifecycle_stress();
     pthread_s *t = NULL;
     fail_start = 1;
     CHECK(sh_pthread_create(&t, NULL, worker, NULL) == L_EAGAIN && !t);
