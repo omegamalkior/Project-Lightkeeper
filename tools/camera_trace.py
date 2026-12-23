@@ -189,6 +189,14 @@ def check(data):
     for phase in ("open", "away"):
         if not outside(anchors[phase], anchors["wall"], tolerance):
             failures.append(phase + ": no measurable walk")
+    # A lateral step can clear the end of a wall without testing recovery
+    # along the original approach. Measure progress on that axis only.
+    length = math.hypot(*approach)
+    if length > tolerance:
+        retreat = [w - a for w, a in zip(anchors["wall"], anchors["away"])]
+        progress = math.fsum((v / length) * d for v, d in zip(approach, retreat))
+        if progress <= tolerance or math.isclose(progress, tolerance, rel_tol=1e-12):
+            failures.append("away: insufficient retreat along the approach axis")
     for before, after in (("wall", "release"), ("open", "away")):
         if outside(offsets[before], offsets[after], tolerance,
                    eyes[before], anchors[before], eyes[after], anchors[after]):

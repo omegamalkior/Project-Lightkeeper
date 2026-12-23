@@ -67,6 +67,25 @@ class CameraTraceTests(unittest.TestCase):
         self.frames[4].update(focus=[0, 1, 3], eye=[0, 1, 7])
         self.assertIn("away: straight walk crosses the fixed wall", check(self.data))
 
+    def test_walking_past_wall_end_is_not_retreat(self):
+        for z in (-1, -0.9, -1.04, -1.05):
+            with self.subTest(z=z):
+                self.frames[4].update(focus=[6, 1, z], eye=[6, 1, z + 4])
+                self.assertEqual(check(self.data), [
+                    "away: insufficient retreat along the approach axis"])
+        self.frames[4].update(focus=[6, 1, -1.05000001], eye=[6, 1, 2.94999999])
+        self.assertEqual(check(self.data), [])
+
+    def test_recovery_on_a_different_axis_after_failure(self):
+        clean = example()
+        for frame in clean["frames"]:
+            for point in [frame["eye"], frame["focus"], *frame["boxes"][0]]:
+                point[0], point[2] = point[2], point[0]
+        clean["frames"][-1].update(focus=[-1, 1, 6], eye=[3, 1, 6])
+        self.assertIn("away: insufficient retreat along the approach axis", check(clean))
+        clean["frames"][-1].update(focus=[-7, 1, 0], eye=[-3, 1, 0])
+        self.assertEqual(check(clean), [])
+
     def test_reversed_aim_is_not_a_clear_third_person_view(self):
         self.frames[2]["eye"][2] = -1.5
         self.assertIn("aim: eye moved ahead of the fixed-heading player", check(self.data))
