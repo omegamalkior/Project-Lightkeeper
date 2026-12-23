@@ -43,11 +43,14 @@ _VEC3 = struct.Struct("<BfBfBf")
 _TAG_FLOAT = struct.Struct("<Bf")
 
 
+_UNSET = object()
+
+
 class Enemy:
-    def __init__(self, eid, prefab_id, pos, yaw, fight):
+    def __init__(self, eid, prefab_id, pos, yaw, fight, gun=_UNSET):
         self.eid, self.prefab_id, self.pos, self.yaw = eid, prefab_id, pos, yaw
-        self.perception = combat.table("BasePrefab/MonsterPrefab").get(prefab_id, {}).get("Perception", {})
-        self.gun = combat.gun(prefab_id, fight.scene, fight.level)
+        self.perception = (combat.table("BasePrefab/MonsterPrefab").get(prefab_id) or {}).get("Perception") or {}
+        self.gun = combat.gun(prefab_id, fight.scene, fight.level) if gun is _UNSET else gun
         self.shot = self.shots = 0  # of a burst
         self.warns, self.warnings = False, 0  # it misses on purpose, and how often it will
         self.shoots = 0.0  # when it shoots again
@@ -189,9 +192,10 @@ class Enemies:
 
     def enemy(self, prefab_id, position, yaw, *hp):
         # Validate weapon lookup before allocating an entity in the scene.
-        combat.gun(prefab_id, self.session.combat.scene, self.session.combat.level)
+        fight = self.session.combat
+        weapon = combat.gun(prefab_id, fight.scene, fight.level)
         eid = self.session.create_monster(prefab_id, position, math.degrees(yaw), *hp)
-        return Enemy(eid, prefab_id, list(position), yaw, self.session.combat)
+        return Enemy(eid, prefab_id, list(position), yaw, fight, weapon)
 
     def create(self, group):
         n = len(group.prefabs)
@@ -206,7 +210,7 @@ class Enemies:
                 x, z = x + 2 * math.sin(math.tau * i / n), z + 2 * math.cos(math.tau * i / n)
             hp = combat.health(prefab_id, scene, level)
             combat.gun(prefab_id, scene, level)
-            camp = CAMPS.get(prefab.get("Property", {}).get("race"), 3)
+            camp = CAMPS.get((prefab.get("Property") or {}).get("race"), 3)
             staged.append((prefab_id, [x, y, z], hp, camp))
         for prefab_id, pos, hp, camp in staged:
             enemy = self.enemy(prefab_id, pos, group.yaw, hp, camp)

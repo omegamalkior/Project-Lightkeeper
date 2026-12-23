@@ -48,9 +48,9 @@ def frames(data):
 
 def rules(prefab, scene):
     """How well an enemy fights: a place says it for each rank (numericTier: 1 is a common soldier, 6 a boss)."""
-    levels = table("CombatSceneData").get(scene, {}).get("monsterDifficulty") or ["1"]
+    levels = (table("CombatSceneData").get(scene) or {}).get("monsterDifficulty") or ["1"]
     level = by_rank(prefab, levels)
-    return table("MonsterDifficultyConfigData").get(prefab.get("DifficultyTemplate"), {}).get(level, {})
+    return (table("MonsterDifficultyConfigData").get(prefab.get("DifficultyTemplate")) or {}).get(level) or {}
 
 
 def by_rank(prefab, numbers):
@@ -62,15 +62,32 @@ def by_rank(prefab, numbers):
 
 def growth(level):
     """What an enemy of this level has: baseHp and baseSkillAttack, for each rank."""
-    return table("MonsterLevelGrowthData").get("1", {}).get(str(level), {})
+    return (table("MonsterLevelGrowthData").get("1") or {}).get(str(level)) or {}
 
 
 def health(prefab_id, scene, level):
     """Of an enemy. The places have a factor for it (hpSurvivalMulti1), which we leave out: it counts on what a player has
     made of his weapons by then."""
-    prefab = table("BasePrefab/MonsterPrefab").get(prefab_id, {})
-    ratio = rules(prefab, scene).get("Property", {}).get("initMaxHpRatio", 1.0)
+    prefab = table("BasePrefab/MonsterPrefab").get(prefab_id) or {}
+    ratio = (rules(prefab, scene).get("Property") or {}).get("initMaxHpRatio", 1.0)
     return ratio * by_rank(prefab, growth(level).get("baseHp") or [100.0])
+
+
+def _pair(values, default, minimum=None):
+    """Normalize a 2-element random range list from table config."""
+    if not isinstance(values, (list, tuple)) or not values:
+        lo, hi = default
+    elif len(values) == 1:
+        lo = hi = values[0]
+    else:
+        lo, hi = values[0], values[1]
+    if lo is None or hi is None:
+        lo, hi = default
+    if lo > hi:
+        lo, hi = hi, lo
+    if minimum is not None:
+        lo, hi = max(minimum, lo), max(minimum, hi)
+    return [lo, hi]
 
 
 class Gun:
@@ -78,28 +95,31 @@ class Gun:
     def __init__(self, prefab, scene, level, skill, frame, seconds):
         self.skill, self.frame, self.snipes = skill, frame["frameId"], frame["Type"] == "NonPlayerSnipe"
         conf = rules(prefab, scene)
-        self.burst = conf.get("emitNum") or [1, 3]  # shots one after the other
-        self.warnings = conf.get("warnFireRound") or [0, 0]  # bursts that miss on purpose, at the start of a fight
-        self.first, self.pause = conf.get("firstEmitInterval") or [0.0, 0.0], conf.get("GlobalCd", 1.5)
-        self.interval = [seconds + wait for wait in (conf.get("emitInterval") or [0.0, 0.0])]
+        self.burst = _pair(conf.get("emitNum"), (1, 3), minimum=1)  # shots one after the other
+        self.warnings = _pair(conf.get("warnFireRound"), (0, 0), minimum=0)  # bursts that miss on purpose, at the start of a fight
+        self.first = _pair(conf.get("firstEmitInterval"), (0.0, 0.0), minimum=0.0)
+        self.pause = 1.5 if conf.get("GlobalCd") is None else conf["GlobalCd"]
+        self.interval = [seconds + wait for wait in _pair(conf.get("emitInterval"), (0.0, 0.0), minimum=0.0)]
         weapon_id = (prefab.get("weaponIDList") or [None])[0]
-        dist = table("WeaponData").get(weapon_id, {}).get("absoluteDistance") or [0.0, 50.0]
+        dist = (table("WeaponData").get(weapon_id) or {}).get("absoluteDistance") or [0.0, 50.0]
         self.reach = dist[1] if len(dist) > 1 else dist[0]
-        self.damage = (table("BulletData").get(str(frame.get("bulletID")), {}).get("maxHitDamage", 0.0) *
+        self.damage = ((table("BulletData").get(str(frame.get("bulletID"))) or {}).get("maxHitDamage", 0.0) *
                        (1 + by_rank(prefab, growth(level).get("baseSkillAttack") or [0.0])) *
-                       conf.get("Property", {}).get("initSkillAttackRatio", 1.0) *
-                       by_rank(prefab, table("CombatSceneData").get(scene, {}).get("attackMulti1") or [1.0]))
+                       (conf.get("Property") or {}).get("initSkillAttackRatio", 1.0) *
+                       by_rank(prefab, (table("CombatSceneData").get(scene) or {}).get("attackMulti1") or [1.0]))
 
 
 @functools.lru_cache(maxsize=None)
 def gun(prefab_id, scene, level):
     """The gun of an enemy; None if it has none, or if its tables are missing."""
-    prefab = table("BasePrefab/MonsterPrefab").get(prefab_id, {})
-    for skill in prefab.get("Skill", {}).get("shootSkillID") or []:
-        data = table("SunshineData/MonsterSkillData/" + skill)
+    prefab = table("BasePrefab/MonsterPrefab").get(prefab_id) or {}
+    for skill in (prefab.get("Skill") or {}).get("shootSkillID") or []:
+        data = table("SunshineData/MonsterSkillData/" + skill) or {}
         for frame in frames(data.get("skillList")):
             if frame.get("Type") in ("NonPlayerCreateBullet", "NonPlayerSnipe"):
-                seconds = data.get("skillData", {}).get("totalTime", {}).get("mainTrackList", 0.25)
+                seconds = ((data.get("skillData") or {}).get("totalTime") or {}).get("mainTrackList", 0.25)
+                if seconds is None:
+                    seconds = 0.25
                 return Gun(prefab, scene, level, skill, frame, seconds)
     return None
 
@@ -154,13 +174,16 @@ class Combat:
     @property
     def scene(self):
         """CombatSceneData, how hard this place is; the client asks for it too (combatSceneId of each enemy)."""
-        dungeon = table("DungeonData").get(str(self.session.dungeon), {}) if self.session.dungeon else {}
-        return dungeon.get("combatSceneId") or SCENES.get(self.session.spaceno // 100, "default")
+        dungeon = (table("DungeonData").get(str(self.session.dungeon)) or {}) if self.session.dungeon else {}
+        return dungeon.get("combatSceneId") or SCENES.get((self.session.spaceno or 0) // 100, "default")
 
     @property
     def level(self):
         """Of the enemies: in the open world that of the player (ours), in a mission 1."""
-        return 1 if self.session.dungeon else self.session.avatar.get("teamLevel", 1)
+        if self.session.dungeon:
+            return 1
+        level = self.session.avatar.get("teamLevel")
+        return level if isinstance(level, int) and not isinstance(level, bool) and level >= 1 else 1
 
     def arrive(self):
         """In a new place nothing hurts for a moment, either."""

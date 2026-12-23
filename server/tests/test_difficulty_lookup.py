@@ -309,6 +309,130 @@ class DifficultyLookupTests(unittest.TestCase):
         session.dungeon = None
         self.assertEqual((fight.scene, fight.level), ("目的地江石站", 2))
 
+    def test_gun_normalizes_single_element_inverted_and_zero_burst_ranges(self):
+        self.tables["MonsterDifficultyConfigData"]["malformed_ranges"] = {
+            "1": {
+                "emitNum": [0, 0],
+                "warnFireRound": [2, 0],
+                "firstEmitInterval": [0.5],
+                "emitInterval": [0.2],
+                "GlobalCd": None,
+            },
+        }
+        self.tables["SunshineData/MonsterSkillData/s_null_time"] = {
+            "skillData": {"totalTime": {"mainTrackList": None}},
+            "skillList": [{"Type": "NonPlayerCreateBullet", "frameId": 3, "bulletID": 10}],
+        }
+        self.tables["BasePrefab/MonsterPrefab"]["m_ranges"] = {
+            "numericTier": 1, "DifficultyTemplate": "malformed_ranges",
+            "weaponIDList": ["w1"], "Skill": {"shootSkillID": ["s_null_time"]},
+        }
+        g = combat.gun("m_ranges", "normal", 1)
+        self.assertEqual(g.burst, [1, 1])
+        self.assertEqual(g.warnings, [0, 2])
+        self.assertEqual(g.first, [0.5, 0.5])
+        self.assertEqual(g.interval, [0.45, 0.45])
+        self.assertEqual(g.pause, 1.5)
+
+        session = SimpleNamespace(
+            avatar_id=b"player",
+            entity_call=Mock(),
+            set_props=Mock(),
+            abilities=SimpleNamespace(guard=1.0),
+        )
+        fight = combat.Combat(session)
+        mgr = enemies.Enemies(session)
+        group = enemies.Group(["m_ranges"], [0.0, 0.0, 0.0], 0.0)
+        e = enemies.Enemy(b"e1", "m_ranges", [0.0, 0.0, 0.0], 0.0, SimpleNamespace(scene="normal", level=1))
+        group.members.append(e)
+        mgr.notice(group, True)
+        self.assertGreaterEqual(e.warnings, 0)
+        fight.shoot(e, 5.0, 100.0)
+        fight.shoot(e, 5.0, 101.0)
+        self.assertEqual((e.shot, e.shots), (1, 1))
+        self.assertAlmostEqual(e.shoots, 102.95)
+
+    def test_null_table_entries_and_invalid_session_scene_level_do_not_crash(self):
+        self.tables["CombatSceneData"]["null_scene"] = None
+        self.tables["MonsterDifficultyConfigData"]["null_tpl"] = None
+        self.tables["MonsterLevelGrowthData"]["1"]["9"] = None
+        self.tables["BasePrefab/MonsterPrefab"]["m_null"] = {
+            "numericTier": 1, "DifficultyTemplate": "null_tpl",
+            "Property": None, "weaponIDList": ["w_null"], "Skill": {"shootSkillID": ["s_null"]},
+        }
+        self.tables["WeaponData"]["w_null"] = None
+        self.tables["BulletData"]["99"] = None
+        self.tables["SunshineData/MonsterSkillData/s_null"] = {
+            "skillData": None,
+            "skillList": [{"Type": "NonPlayerCreateBullet", "frameId": 4, "bulletID": 99}],
+        }
+        self.assertEqual(combat.health("m_null", "null_scene", 9), 100.0)
+        g = combat.gun("m_null", "null_scene", 9)
+        self.assertEqual((g.reach, g.damage), (50.0, 0.0))
+
+        for bad_level in (None, 0, -5, True, "bad"):
+            session = SimpleNamespace(dungeon=None, spaceno=None, avatar={"teamLevel": bad_level})
+            fight = combat.Combat(session)
+            self.assertEqual(fight.scene, "default")
+            self.assertEqual(fight.level, 1)
+
+    def test_lethal_hit_on_boss_skips_dead_wave_spawn_and_completes_death(self):
+        session = object.__new__(prologue.Prologue)
+        session.prologue_init()
+        session.avatar_id = b"player"
+        session.combat = SimpleNamespace(scene="normal", level=1, bullets={}, enemies=[])
+        session.enemies = enemies.Enemies(session)
+        session.set_props = Mock()
+        session.entity_call = Mock()
+        session.in_space = {}
+        session.step = 0
+        session.later = Mock()
+        next_id = [0]
+
+        def create_monster(prefab, pos, yaw, *hp):
+            next_id[0] += 1
+            eid = f"m{next_id[0]}".encode()
+            session.monsters[eid] = hp[0] if hp else 100.0
+            session.full[eid] = session.monsters[eid]
+            session.places[eid] = list(pos)
+            session.in_space[eid] = True
+            return eid
+
+        session.create_monster = create_monster
+        boss = session.enemies.add("m_alpha", [0, 0, 0], 0.0, 100.0)
+        session.fight = [boss]
+        session.to_come = [(0.9, [("m_beta", [1, 0, 0], 0.0, 50.0)])]
+        fake_loop = SimpleNamespace(call_later=Mock())
+
+        with patch.object(combat, "gun", side_effect=IndexError("dead boss wave must not run")), \
+                patch.object(prologue.asyncio, "get_running_loop", return_value=fake_loop):
+            session.damage(boss, {}, 500.0)
+
+        self.assertEqual(session.monsters[boss], 0.0)
+        self.assertEqual(session.helpers, [])
+        self.assertEqual([e.eid for g in session.enemies.groups for e in g.members], [boss])
+        self.assertTrue(any(c.args[0] == "State.Handle" and c.args[1] == prologue.STATE_DIE
+                            for c in session.entity_call.call_args_list))
+        fake_loop.call_later.assert_called_once_with(6, session.remove_entity, boss)
+
+    def test_enemy_spawn_reuses_validated_gun_without_redundant_lookup(self):
+        self.tables["DungeonData"] = {"602201": {"combatSceneId": "normal"}}
+        session = SimpleNamespace(
+            dungeon=602201, spaceno=100201, avatar={"teamLevel": 1},
+            create_monster=Mock(return_value=b"e1"),
+            monsters={}, places={}, guids={}, in_space={},
+        )
+        session.combat = combat.Combat(session)
+        mgr = enemies.Enemies(session)
+        real_gun = combat.gun
+        with patch.object(enemies.combat, "gun", side_effect=real_gun) as spy_gun:
+            enemy = mgr.enemy("m_alpha", [0.0, 0.0, 0.0], 0.0, 100.0)
+        self.assertEqual(spy_gun.call_count, 1)
+        self.assertIsNotNone(enemy.gun)
+        # Direct 5-arg Enemy construction remains backwards-compatible.
+        direct = enemies.Enemy(b"e2", "m_alpha", [0.0, 0.0, 0.0], 0.0, session.combat)
+        self.assertIs(direct.gun, enemy.gun)
+
 
 if __name__ == "__main__":
     unittest.main()

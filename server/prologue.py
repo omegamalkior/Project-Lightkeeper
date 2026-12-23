@@ -632,7 +632,7 @@ class Prologue:
         info = {KEY_HIT_POS: hit.get(KEY_HIT_POS), KEY_HIT_WEAK: weak, KEY_HIT_RATIO: 1.0, KEY_SOURCE_TYPE: 1,
                 KEY_ELEMENT_TYPE: 0, KEY_IS_KILLED: hp <= 0}
         self.entity_call("Behavior.ShowDamageHintList", [[monster.decode(), info, amount]], eid=self.avatar_id)
-        if monster in self.fight[:1] and self.to_come and hp < self.to_come[0][0] * self.full[monster]:
+        if hp > 0 and monster in self.fight[:1] and self.to_come and hp < self.to_come[0][0] * self.full[monster]:
             self.helpers += self.enter(self.to_come[0][1])
             self.to_come.pop(0)
         if hp <= 0:
