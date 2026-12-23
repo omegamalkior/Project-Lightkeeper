@@ -371,6 +371,74 @@ static void bench(void) {
     measure("button", false, false);
 }
 
+// PL-SIM-2312 #18. Stop the synthetic consumer after admission and
+// check delivery before any late notification or subsequent press. -A
+typedef struct {
+    int held, duplicate, orphan, down, up, move;
+} recovery_state;
+
+static void read_controls(recovery_state *s) {
+    while (q->pending) {
+        in_event *e = take();
+        int bit = e->source == 0x101 && e->keycode == 51 ? 1 :
+                  e->source == 0x1002 && e->device == 1 ? 2 : 0;
+        CHECK(bit != 0);
+        if (e->action == 0) {
+            if (s->held & bit) ++s->duplicate;
+            s->held |= bit;
+            ++s->down;
+        } else if (e->action == 1) {
+            if (!(s->held & bit)) ++s->orphan;
+            if (bit == 2) CHECK(e->x[0] == 30 && e->y[0] == 40);
+            s->held &= ~bit;
+            ++s->up;
+        } else {
+            CHECK(e->action == 2 && bit == 2 && (s->held & bit));
+            ++s->move;
+        }
+        finish(e);
+    }
+    empty();
+}
+
+static void recover_controls(bool stop, bool lose, bool omit) {
+    recovery_state s = {0};
+    key(WM_KEYDOWN, 'W');
+    drag();
+    read_controls(&s);
+    CHECK(s.held == 3 && s.down == 2 && s.move == 1 && s.up == 0);
+    if (stop) sh_AInputQueue_detachLooper(q);
+    if (lose && !omit) send_local(WM_KILLFOCUS, 0, 0);
+    // Restore queue availability without calling attachLooper or starting a poller.
+    if (stop) InterlockedExchange(&g_queue_live, 1);
+    if (!lose) {
+        key(WM_KEYUP, 'W');
+        send_local(WM_LBUTTONUP, 0, MAKELPARAM(30, 40));
+    }
+    read_controls(&s);
+    int early = s.up, waiting = s.held;
+    CHECK(early == 2 && waiting == 0);
+
+    send_local(WM_CAPTURECHANGED, 0, 0);
+    key(WM_KEYUP, 'W');
+    send_local(WM_LBUTTONUP, 0, MAKELPARAM(30, 40));
+    read_controls(&s);
+    int late = s.up - early, stale = s.held;
+    CHECK(!late && !stale && !capture);
+
+    // Keep the original consumer state. Clearing it would conceal a missing up.
+    key(WM_KEYDOWN, 'W');
+    drag();
+    send_local(WM_LBUTTONUP, 0, MAKELPARAM(30, 40));
+    key(WM_KEYUP, 'W');
+    read_controls(&s);
+    CHECK(!s.duplicate && !s.orphan && !s.held && s.down == 4 && s.up == 4 && s.move == 2);
+    printf("restart=%d focus=%d omit=%d early=%d waiting=%d late=%d stale=%d "
+           "duplicates=%d orphans=%d down=%d up=%d held=%d\n",
+           stop, lose, omit, early, waiting, late, stale,
+           s.duplicate, s.orphan, s.down, s.up, s.held);
+}
+
 int main(int argc, char **argv) {
     q = input_queue();
     InterlockedExchange(&g_queue_live, 1);  // Never attach the looper or start the device poller.
@@ -383,6 +451,10 @@ int main(int argc, char **argv) {
         pressure(false); pressure(true); focus_pressure();
     } else if (!strcmp(mode, "mixed")) multi(true);
     else if (!strcmp(mode, "omit-focus")) focus(false, true);
+    else if (!strcmp(mode, "resume-normal")) recover_controls(false, false, false);
+    else if (!strcmp(mode, "resume-boundary")) recover_controls(true, false, false);
+    else if (!strcmp(mode, "resume-loss")) recover_controls(true, true, false);
+    else if (!strcmp(mode, "resume-omitted")) recover_controls(true, true, true);
     else if (!strcmp(mode, "bench")) bench();
     else return 2;
     printf("failures=%d pending=%d tokens=%d\n", failures, q->pending, tokens);

@@ -46,10 +46,18 @@ void *input_queue(void) {
 }
 
 static int64_t now_ns(void) {
-    LARGE_INTEGER f, c;
-    QueryPerformanceFrequency(&f);
+    static int64_t freq, scale;
+    LARGE_INTEGER c;
+    if (!freq) {
+        LARGE_INTEGER f;
+        QueryPerformanceFrequency(&f);
+        freq = f.QuadPart > 0 ? f.QuadPart : 1;
+        scale = (1000000000LL % freq == 0) ? (1000000000LL / freq) : 0;
+    }
     QueryPerformanceCounter(&c);
-    return (int64_t)((double)c.QuadPart * 1e9 / (double)f.QuadPart);
+    int64_t q = c.QuadPart;
+    if (scale) return q * scale;
+    return (q / freq) * 1000000000LL + (int64_t)((double)(q % freq) * 1e9 / (double)freq);
 }
 
 // Under g_queue.lock, pending events plus reserved releases never exceed
@@ -146,6 +154,30 @@ static bool touch_contact(int id, int action, float x, float y, bool scripted) {
         ReleaseSRWLockExclusive(&g_queue.lock);
         return false;
     }
+    // The window uses exactly (-1,-1) for capture loss. Other negative
+    // coordinates are real pointer positions outside the captured window.
+    if (action == 2) {
+        g_fingers[i].x = x;
+        g_fingers[i].y = y;
+        // Fast path: coalesce contiguous drag move in place without heap churn.
+        in_event *last = g_queue.tail;
+        if (g_queue_live &&
+            g_queue.pending + reserved_ups + extra_stops >= QUEUE_LIMIT - COMBO_SLOTS &&
+            last && last->source == 0x1002 && last->action == 2 && last->npointers == g_nfingers) {
+            bool same = true;
+            for (int k = 0; k < g_nfingers; k++)
+                if (last->ids[k] != g_fingers[k].id) { same = false; break; }
+            if (same) {
+                for (int k = 0; k < g_nfingers; k++) {
+                    last->x[k] = g_fingers[k].x;
+                    last->y[k] = g_fingers[k].y;
+                }
+                last->time_ns = now_ns();
+                ReleaseSRWLockExclusive(&g_queue.lock);
+                return true;
+            }
+        }
+    }
     in_event *e = calloc(1, sizeof *e);
     if (!e) {
         ReleaseSRWLockExclusive(&g_queue.lock);
@@ -155,9 +187,7 @@ static bool touch_contact(int id, int action, float x, float y, bool scripted) {
         g_fingers[i].id = id;
         g_fingers[i].scripted = scripted;
     }
-    // The window uses exactly (-1,-1) for capture loss. Other negative
-    // coordinates are real pointer positions outside the captured window.
-    if (!(id == 0 && action == 1 && x == -1 && y == -1)) {
+    if (action != 2 && !(id == 0 && action == 1 && x == -1 && y == -1)) {
         g_fingers[i].x = x;
         g_fingers[i].y = y;
     }
@@ -469,7 +499,6 @@ static DWORD WINAPI poll_pads(void *arg) {
     DWORD (WINAPI *get)(DWORD, XINPUT_STATE *) = dll ? (void *)GetProcAddress(dll, "XInputGetState") : NULL;
     DWORD (WINAPI *set)(DWORD, XINPUT_VIBRATION *) = dll ? (void *)GetProcAddress(dll, "XInputSetState") : NULL;
     pad_state pads[4] = {0};
-    bool focused = false;
     for (;;) {
         ULONGLONG now = GetTickCount64();
         bool focus = g_queue_live && window_hwnd() && GetForegroundWindow() == window_hwnd();
@@ -501,9 +530,8 @@ static DWORD WINAPI poll_pads(void *arg) {
             if (focus) {
                 if (fake) scripted_pad(&s.Gamepad, now);
                 pad_events(id, p, s.Gamepad, false);
-            } else if (focused) pad_events(id, p, (XINPUT_GAMEPAD){0}, true);
+            } else if (p->held || p->active_axes) pad_events(id, p, (XINPUT_GAMEPAD){0}, true);
         }
-        focused = focus;
         Sleep(8);
     }
 }

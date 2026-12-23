@@ -56,6 +56,15 @@ int main(void) {
     CHECK(!launches && gameplay_keys == 7 && !gameplay_held);
 #else
     CHECK(launches == 1 && gameplay_keys == 4 && !gameplay_held);
+    // A prior game-owned F7 press (e.g. Alt+F7) must release immediately
+    // before Social opens, and later F7 repeats/release must not leak.
+    SendMessageW(h, WM_SYSKEYDOWN, VK_F7, 1);
+    CHECK(gameplay_keys == 5 && gameplay_held == 1 && launches == 1);
+    SendMessageW(h, WM_KEYDOWN, VK_F7, 1);
+    CHECK(launches == 2 && gameplay_keys == 6 && !gameplay_held);
+    SendMessageW(h, WM_KEYDOWN, VK_F7, 0x40000001);
+    SendMessageW(h, WM_KEYUP, VK_F7, 0xc0000001);
+    CHECK(launches == 2 && gameplay_keys == 6 && !gameplay_held);
 #endif
     DestroyWindow(h);
     puts("Social shortcut routing passed");

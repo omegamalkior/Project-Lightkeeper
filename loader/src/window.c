@@ -303,6 +303,11 @@ static LRESULT CALLBACK wndproc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
         // opens Social. Its repeat and release are unowned by the game.
         if (wp == VK_F7 && msg == WM_KEYDOWN && !repeat &&
             GetEnvironmentVariableW(L"LIGHTKEEPER_ROLE", NULL, 0)) {
+            if (game_down[wp]) {
+                game_key((unsigned)wp, false, false);
+                game_down[wp] = false;
+            }
+            game_scan[scan] = false;
             social_open(h);
             return 0;
         }
