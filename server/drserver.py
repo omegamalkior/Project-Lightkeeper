@@ -219,16 +219,20 @@ def route(host, method, path, headers, body):
     if f and method == "GET":
         with open(f, "rb") as fh:
             return 200, "application/octet-stream", fh.read()
-    if method == "GET" and host.endswith(".update.easebar.com") and p == "/viper.txt":
-        # Non-routable RFC 5737 TEST-NET-1 server list fallback when runtime/server_content has no
-        # viper.txt. shim_net.c skips redirecting raw 127.x.x.x, so 192.0.2.1 ensures TCP/UDP gate
-        # traffic routes strictly through the local drserver proxy (zero external traffic).
-        # Format (LocalConfig.pyc / LoginUtils.GetRemoteServerList):
-        #   REGION_NAME ONLINE_FLAG ONLINE_NUM NAME HOSTNUM BRANCH IP:PORT:COUNT:STEP:ZONE SERVER_REGION
-        # LF-only, no CR and no trailing newline.
-        return 200, "text/plain; charset=utf-8", (
-            b"America 1 1 NA 6001 publish_gb 192.0.2.1:4502:1:1:11 America"
-        )
+    if method == "GET" and p == "/viper.txt":
+        host_norm = (host[:-1] if host and host.endswith(".") else (host or "")).lower()
+        if (host_norm.endswith(".update.easebar.com")
+                and len(host_norm) > len(".update.easebar.com")
+                and all(host_norm.split("."))):
+            # Non-routable RFC 5737 TEST-NET-1 server list fallback when runtime/server_content has no
+            # viper.txt. shim_net.c skips redirecting raw 127.x.x.x, so 192.0.2.1 ensures TCP/UDP gate
+            # traffic routes strictly through the local drserver proxy (zero external traffic).
+            # Format (LocalConfig.pyc / LoginUtils.GetRemoteServerList):
+            #   REGION_NAME ONLINE_FLAG ONLINE_NUM NAME HOSTNUM BRANCH IP:PORT:COUNT:STEP:ZONE SERVER_REGION
+            # LF-only, no CR and no trailing newline.
+            return 200, "text/plain; charset=utf-8", (
+                b"America 1 1 NA 6001 publish_gb 192.0.2.1:4502:1:1:11 America"
+            )
     if p.endswith("/sdk/server_time"):
         stamp = time.time()
         if EVENTS is not None:

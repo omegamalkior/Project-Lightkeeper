@@ -168,6 +168,17 @@ class PickerEvidenceTests(unittest.TestCase):
         restarted = {k: replace(v, attempt="C") for k, v in fresh.items()}
         self.assertEqual(sample("C", None, restarted).picker, "unverified")
 
+    def test_mapping_views_and_byte_buffers_rejected(self):
+        ordered = [("A", e) for e in ("begin", "updated", "retained", "end")]
+        by_index = dict(enumerate(ordered))
+        as_keys = dict.fromkeys(ordered, False)
+        for bad in (as_keys.keys(), as_keys.items(), by_index.values(),
+                    bytearray(b"10050"), memoryview(b"10050")):
+            with self.subTest(container=type(bad).__name__):
+                r = review(self.expected, self.reads, "A", bad)
+                self.assertEqual((r.picker, r.complete, r.codes), ("unverified", False, ()))
+        self.assertEqual(review(self.expected, self.reads, "A", tuple(ordered)), self.retained())
+
 
 if __name__ == "__main__":
     unittest.main()

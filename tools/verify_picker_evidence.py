@@ -1,5 +1,5 @@
 """Review a single sanitized post-update observation. No file or network access. -A"""
-from collections.abc import Set
+from collections.abc import MappingView, Set
 from dataclasses import dataclass
 from typing import Iterable, Mapping, Optional, Tuple
 
@@ -96,10 +96,12 @@ def review(expected: Optional[Mapping[str, ExpectedIndex]], reads: Optional[Mapp
     if not _identified(attempt):
         raise ValueError("An attempt identifier is required")
     issues = _inventory(expected, reads, attempt)
-    # Mapping keys can look exactly like event pairs. Sets lose ordering and
-    # repetition. Neither can establish a sequence of reviewed observations.
-    if isinstance(events, (Mapping, Set, str, bytes)) or not isinstance(events, Iterable):
-        return Review(issues, False, (), "unverified")
+    # Mapping keys/views can look exactly like event pairs. Sets lose ordering
+    # and repetition. Raw string/byte buffers are not event sequences.
+    if type(events) not in (list, tuple):
+        if (isinstance(events, (Mapping, MappingView, Set, str, bytes, bytearray, memoryview))
+                or not isinstance(events, Iterable)):
+            return Review(issues, False, (), "unverified")
     codes = []
     valid = True
     started = ended = updated = conflict = False
