@@ -264,6 +264,79 @@ class SelectionTests(unittest.TestCase):
         self.session.quests.follow(702)
         self.session.enter_space.assert_not_called()
 
+    # ---- PL-STABILITY-AUDIT-2312 #43 regression & hardening checks -G ----
+    def test_completed_repeat_quest_announces_selection_when_reaccepted_same_session(self):
+        self.finish(701)
+        self.finish(703)
+        self.finish(702)
+        self.session.display.clear()
+        self.session.quests.accept(702)
+        self.assertEqual(self.session.avatar.get("topTask"), 702)
+        self.assertEqual(self.session.display.get("Task_topTask"), 702)
+
+    def test_same_session_arrive_selects_active_quest_after_tracked_completion_but_keeps_explicit_untrack(self):
+        self.finish(702)
+        self.session.display.clear()
+        self.session.quests.prepare()
+        self.session.quests.arrive()
+        self.assertEqual(self.session.avatar.get("topTask"), 701)
+        self.assertEqual(self.session.display.get("Task_topTask"), 701)
+        self.select(0)
+        self.session.display.clear()
+        self.session.quests.prepare()
+        self.session.quests.arrive()
+        self.assertEqual(self.session.avatar.get("topTask"), 0)
+        self.assertNotIn("Task_topTask", self.session.display)
+
+    def test_text_id_follow_and_finish_and_malformed_top_task_rejected(self):
+        self.session.cs_Task__TryTeleport(self.session.avatar_id, "702")
+        self.session.enter_space.assert_called_once_with(70001, [12, 0, 0], 0.0)
+        self.session.cs_Task__TryFinishTaskNode(self.session.avatar_id, "702", "one")
+        self.assertEqual(self.session.avatar["quests"]["702"]["node"], "two")
+        for bad in (None, "", [], {}, False, True, "bad", "702.0"):
+            with self.subTest(bad=bad):
+                self.module.gate.DB.save.reset_mock()
+                self.select(bad)
+                self.assertEqual(self.session.avatar["topTask"], 702)
+                self.module.gate.DB.save.assert_not_called()
+
+    def test_follow_handles_null_npc_and_rejects_nonfinite_or_short_positions(self):
+        self.routes[702]["NodeData"]["one"]["Param"]["npc"] = None
+        self.session.quests.follow(702)
+        self.session.enter_space.assert_called_once_with(70001, [12, 0, 0], 0.0)
+        for bad_pos in ([12, float("nan"), 0], [float("inf"), 0, 0], [12, 0], [12, True, 0]):
+            with self.subTest(bad_pos=bad_pos):
+                self.session.enter_space.reset_mock()
+                self.routes[702]["NodeData"]["one"]["Param"]["position"] = bad_pos
+                self.session.quests.follow(702)
+                self.session.enter_space.assert_not_called()
+
+    def test_corrupted_non_numeric_quest_key_and_missing_script_complete_do_not_crash(self):
+        saved = deepcopy(self.snapshots[-1])
+        saved["quests"]["bad_key"] = {"node": "one", "done": []}
+        saved["questsDone"] = {"legacy_key": 1, "703": 1}
+        restored = self.session_for(saved)
+        restored.quests.prepare()
+        restored.quests.arrive()
+        self.assertEqual(restored.display["Task_topTask"], 702)
+        self.assertEqual(restored.quests.props()["Task_finishedTaskRecord"], {703: 1})
+        self.routes.pop(702)
+        restored.quests.complete(702)
+        self.assertNotIn("702", restored.avatar["quests"])
+        self.assertNotIn("topTask", restored.avatar)
+
+    def test_arrive_batches_nearby_choice_offers_once_per_npc(self):
+        saved = deepcopy(self.snapshots[-1])
+        restored = self.session_for(saved)
+        restored.position = (0, 0, 0)
+        self.module.characters = lambda: {"desk": {"position": (0, 0, 0)}}
+        restored.quests.prepare()
+        restored.quests.people = {b"near": "desk"}
+        restored.quests.arrive()
+        offers = [c for c in restored.entity_call.call_args_list
+                  if c.args[0] == "InteractAvatar.OnReciveInteractChoiceList"]
+        self.assertEqual(len(offers), 1)
+
 
 if __name__ == "__main__":
     unittest.main()

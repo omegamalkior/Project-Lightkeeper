@@ -693,11 +693,18 @@ class GateSession(prologue.Prologue, quests.Handlers):
         if not scripts:
             return
         away = self.quests.doubles()
-        for npc in game_table("Ets2Data/NpcEtsExportData").values():
-            if npc["etsName"] in scripts and npc["prefabID"] not in away:
-                self.create_character(npc)
+        places = combat.table("DestinationMapData")
+        self._pins = [pos for p in (places.values() if isinstance(places, dict) else ())
+                      if isinstance(p, dict) and p.get("transportSpace") == self.spaceno
+                      and (pos := _pin_position(p, prefer_override=False)) is not None]
+        try:
+            for npc in game_table("Ets2Data/NpcEtsExportData").values():
+                if npc["etsName"] in scripts and npc["prefabID"] not in away:
+                    self.create_character(npc)
+        finally:
+            self._pins = None
 
-    def create_character(self, npc, quest=False):
+    def create_character(self, npc, quest=False, pins=None):
         """Create one of NpcEtsExportData. quest: he is there for a quest, which says what one can do with him, and not in
         his usual place: Radegast stands (NpcPrefab), he only sits on his throne (NPC_MOVES)."""
         prefab, places = combat.table("BasePrefab/NpcPrefab").get(npc["prefabID"]), combat.table("DestinationMapData")
@@ -706,9 +713,12 @@ class GateSession(prologue.Prologue, quests.Handlers):
         x, y, z = npc["position"]
         yaw = NPC_YAW.get(npc["prefabID"])
         if yaw is None:  # towards the nearest pin
-            pins = [pos for p in (places.values() if isinstance(places, dict) else ())
-                    if isinstance(p, dict) and p.get("transportSpace") == self.spaceno
-                    and (pos := _pin_position(p, prefer_override=False)) is not None]
+            if pins is None:
+                pins = getattr(self, "_pins", None)
+            if pins is None:
+                pins = [pos for p in (places.values() if isinstance(places, dict) else ())
+                        if isinstance(p, dict) and p.get("transportSpace") == self.spaceno
+                        and (pos := _pin_position(p, prefer_override=False)) is not None]
             to = min(pins, key=lambda p: math.dist((x, z), (p[0], p[2])), default=(x, y, z + 1))
             yaw = math.degrees(math.atan2(to[0] - x, to[2] - z))
         choices = []

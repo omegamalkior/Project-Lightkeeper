@@ -164,6 +164,54 @@ class DialogueChoices(unittest.TestCase):
         self.state("two", writes=1)
         self.assertEqual(len(self.pages), 2)
 
+    def test_doubles_keeps_ambient_npc_for_retired_node_and_dungeon(self):
+        """Retired quest rows and dungeons must not suppress ambient NPCs without replacement. -G"""
+        self.graphs["taskData_1"]["NodeData"]["one"]["Param"]["guideTargetSpaceNo"] = 1001
+        self.actor.spaceno = 100101
+        self.actor.dungeon = False
+        chars = {"left": {"entityKey": "left", "prefabID": "P_LEFT", "position": [0.0, 0.0, 0.0]}}
+        with patch.dict(self.q.doubles.__globals__, {"characters": lambda: chars}):
+            self.assertEqual(self.q.doubles(), {"P_LEFT"})
+            # Retired node: arrive() skips quest spawn, so doubles() must not suppress ambient copy.
+            self.q.active()["1"]["node"] = "retired_node"
+            self.assertEqual(self.q.doubles(), set())
+            # Malformed row: same protection.
+            self.q.active()["1"] = {"node": "one"}
+            self.assertEqual(self.q.doubles(), set())
+            # Dungeon: arrive() returns early, so doubles() must not suppress ambient copy.
+            self.q.active()["1"] = {"node": "one", "done": []}
+            self.actor.dungeon = 601901
+            self.assertEqual(self.q.doubles(), set())
+
+    def test_choices_guards_unknown_entity_and_malformed_talk_node(self):
+        """Unknown/ambient entities and partial TaskTalk params must not raise KeyError or match ''. -G"""
+        self.graphs["taskData_1"]["NodeData"]["one"] = {"Type": "TaskTalk", "Param": {}, "Output": {"__out__": ["two"]}}
+        self.assertEqual(self.q.choices(b"ambient_vendor"), [])
+        self.assertEqual(self.q.choices(b"left"), [])
+        self.graphs["taskData_1"]["NodeData"]["one"] = {
+            "Type": "TaskTalk", "Param": {"npc": {"entity": [""]}, "dialogID": "A"}, "Output": {"__out__": ["two"]}}
+        self.assertEqual(self.q.choices(b"ambient_vendor"), [])
+        self.assertEqual(self.q.choices(b"left"), [])
+
+    def test_repeated_open_short_circuits_and_offer_caches_characters(self):
+        """Already-open dialog skips choice scan; offer looks up characters once. -G"""
+        self.choose()
+        with patch.object(self.q, "choices", side_effect=AssertionError("should not rescan")):
+            self.choose()
+        calls = 0
+        def fake_chars():
+            nonlocal calls
+            calls += 1
+            return {"left": {"entityKey": "left", "position": [0.0, 0.0, 0.0]},
+                    "right": {"entityKey": "right", "position": [1.0, 0.0, 0.0]}}
+        self.actor.position = [0.0, 0.0, 0.0]
+        with patch.dict(self.q.offer.__globals__, {"characters": fake_chars}):
+            self.q.offer()
+            self.assertEqual(calls, 1)
+            self.q.people = {}
+            self.q.offer()
+            self.assertEqual(calls, 1)
+
 
 if __name__ == "__main__":
     unittest.main()

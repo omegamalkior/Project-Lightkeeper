@@ -279,5 +279,53 @@ class QuestTransitionTests(unittest.TestCase):
         self.assertEqual(len(self.commits), commits_before)
 
 
+    def test_duplicate_complete_is_noop_and_preserves_follow_up_progress(self):
+        follow = self.task + 1
+        self.graph["TaskData"]["postTask"] = [follow]
+        self.start()
+        self.q.complete(self.task)
+        self.assertEqual(self.actor.avatar["quests"][str(follow)], {"node": "one", "done": []})
+        self.q.finish(follow, "one")
+        self.assertEqual(self.actor.avatar["quests"][str(follow)], {"node": "two", "done": [7]})
+        commits_before = len(self.commits)
+        self.actor.set_attr.reset_mock()
+        self.actor.entity_call.reset_mock()
+        self.q.complete(self.task)
+        self.assertEqual(len(self.commits), commits_before)
+        self.actor.set_attr.assert_not_called()
+        self.actor.entity_call.assert_not_called()
+        self.assertEqual(self.actor.avatar["quests"][str(follow)], {"node": "two", "done": [7]})
+        # Explicitly re-accepting a repeatable quest still allows a new active run to complete.
+        self.graph["TaskData"]["postTask"] = []
+        self.q.accept(self.task)
+        self.q.complete(self.task)
+        self.assertNotIn(self.key, self.actor.avatar["quests"])
+        self.assertEqual(self.actor.avatar["questsDone"][self.key], 1)
+
+    def test_completion_post_task_never_overwrites_active_or_completed_quest(self):
+        second, third, follow = self.task + 1, self.task + 2, self.task + 3
+        self.graph["TaskData"]["postTask"] = [follow]
+        self.start()
+        self.q.accept(second)
+        self.q.accept(third)
+        self.hit("one")
+        self.hit("two")
+        self.assertEqual(self.actor.avatar["quests"][str(follow)], {"node": "one", "done": []})
+        self.q.finish(follow, "one")
+        self.assertEqual(self.actor.avatar["quests"][str(follow)], {"node": "two", "done": [7]})
+        self.q.finish(second, "one")
+        self.q.finish(second, "two")
+        self.assertEqual(self.actor.avatar["quests"][str(follow)], {"node": "two", "done": [7]})
+        self.graph["TaskData"]["postTask"] = []
+        self.q.finish(follow, "two")
+        self.assertNotIn(str(follow), self.actor.avatar["quests"])
+        self.assertEqual(self.actor.avatar["questsDone"][str(follow)], 1)
+        self.graph["TaskData"]["postTask"] = [follow]
+        self.q.finish(third, "one")
+        self.q.finish(third, "two")
+        self.assertNotIn(str(follow), self.actor.avatar["quests"])
+        self.assertEqual(self.actor.avatar["questsDone"][str(follow)], 1)
+
+
 if __name__ == "__main__":
     unittest.main()
