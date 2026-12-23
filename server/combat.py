@@ -170,9 +170,12 @@ class Combat:
         self.depth = table("SpaceData").get(str(self.session.spaceno), {}).get("fallDeadHeight", -math.inf)
         self.stand_up(self.session.yaw)
 
-    def props(self, role="h308"):
+    def props(self, role=None):
         """The health of the player, at the login and with a new team level: that of the level, and how fast his role
         (RoleData) gets it back."""
+        if role is None:
+            chars = getattr(self.session, "characters", None)
+            role = getattr(chars, "role", None) or self.session.avatar.get("role") or "h308"
         level = table("RoleTeamLevelData").get(str(self.session.avatar.get("teamLevel", 1)), {})
         self.recover(role)
         self.full = {"hp": float(level.get("baseHp", 250)), "shield": float(level.get("baseShield", 500))}

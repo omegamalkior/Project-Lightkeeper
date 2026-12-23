@@ -111,6 +111,32 @@ class PresentationTests(unittest.TestCase):
         self.assertEqual(refreshed["finalValue"]["maxHP"], 95)
         self.assertEqual(refreshed["finalValue"]["maxShield"], 145)
 
+    def test_level_up_bar_refresh_preserves_active_role_and_dead_state(self):
+        self.tables["RoleData"]["h308"] = {"isFormal": True, "charid": 100,
+                                           "hpAutoRecover": 50.0, "shieldAutoRecover": 125.0}
+        self.tables["RoleData"]["h12"].update(hpAutoRecover=88.0, shieldAutoRecover=210.0)
+        self.player.characters = SimpleNamespace(role="h12")
+        self.player.avatar["role"] = "h12"
+        bars = self.combat.Combat(self.player)
+        bars.props("h12")
+        self.assertEqual(bars.recovery, {"hp": 88.0, "shield": 210.0})
+        self.player.avatar["teamLevel"] = 4
+        bars.dead = True
+        refreshed = bars.props()
+        self.assertEqual(bars.recovery, {"hp": 88.0, "shield": 210.0})
+        self.assertEqual((refreshed["hp"], refreshed["shield"]), (0.0, 0.0))
+        self.assertEqual((refreshed["maxhp"], refreshed["maxshield"]), (95.0, 145.0))
+        self.assertEqual(refreshed["finalValue"], {"maxHP": 95.0, "maxShield": 145.0})
+        # Without characters, fall back to avatar role, then Wolf default.
+        del self.player.characters
+        bars.dead = False
+        alive = bars.props()
+        self.assertEqual(bars.recovery, {"hp": 88.0, "shield": 210.0})
+        self.assertEqual((alive["hp"], alive["shield"]), (95.0, 145.0))
+        self.player.avatar.pop("role")
+        bars.props()
+        self.assertEqual(bars.recovery, {"hp": 50.0, "shield": 125.0})
+
 
 if __name__ == "__main__":
     unittest.main()
