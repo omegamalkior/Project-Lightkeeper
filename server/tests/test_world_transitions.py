@@ -266,6 +266,95 @@ class WorldTransitionTests(unittest.TestCase):
             self.assertEqual(world, {"space": 100101, "positions": {"100101": [7.0, 8.0, 9.0], "100202": [4.0, 5.0, 6.0]}})
         self.assertEqual(self.path.read_bytes(), saved_bytes)
 
+    def test_create_character_handles_override_only_and_malformed_pins(self):
+        session = object.__new__(self.gate.GateSession)
+        session.spaceno = 100202
+        session.space_id = "space-100202"
+        session.guids = {b"avatar1": 1}
+        session.in_space = {}
+        session.people = set()
+        captured = []
+
+        def fake_create_in_space(cls, props, pos):
+            captured.append((cls, props["rotation"], pos))
+            eid = f"npc-{len(captured)}".encode()
+            session.guids[eid] = 100 + len(captured)
+            session.in_space[eid] = b"msg"
+            return eid
+
+        session.create_in_space = fake_create_in_space
+        tables = {
+            "BasePrefab/NpcPrefab": {"n_custom": {"Property": {}, "Conf": {"loopAnim": "idle"}}},
+            "DestinationMapData": {
+                "override_only": {"transportSpace": 100202, "transportPosition": [10.0, 0.0, 0.0]},
+                "malformed_missing": {"transportSpace": 100202},
+                "malformed_short": {"transportSpace": 100202, "Position": [1.0, 2.0]},
+                "malformed_nan": {"transportSpace": 100202, "Position": [1.0, float("nan"), 3.0]},
+                "non_dict": ["bad"],
+            },
+            "VendorItem": {},
+        }
+        npc = {"prefabID": "n_custom", "position": [0.0, 0.0, 0.0], "etsName": "s1", "entityKey": "k1", "mapDataID": "non_dict"}
+        with patch.object(self.gate.combat, "table", side_effect=lambda name: tables.get(name, {})):
+            eid = session.create_character(npc)
+        self.assertIsNotNone(eid)
+        self.assertIn(eid, session.people)
+        self.assertAlmostEqual(captured[0][1][1], 90.0, places=5)
+
+        # Normal row with both Position and transportPosition preserves upstream Position facing.
+        tables["DestinationMapData"] = {
+            "both": {"transportSpace": 100202, "Position": [0.0, 0.0, 10.0], "transportPosition": [10.0, 0.0, 0.0]},
+        }
+        with patch.object(self.gate.combat, "table", side_effect=lambda name: tables.get(name, {})):
+            session.create_character(npc)
+        self.assertAlmostEqual(captured[1][1][1], 0.0, places=5)
+
+    def test_enter_space_clears_departed_guids_and_people_without_scripts(self):
+        session = object.__new__(self.gate.GateSession)
+        session.entity_id, session.avatar_id = b"acct", b"avatar1"
+        session.guids = {b"acct": 1, b"avatar1": 2}
+        session.in_space = {}
+        session.scripts, session.people = [], set()
+        session.enemies = SimpleNamespace(leave=Mock())
+        session.rewards = SimpleNamespace(ground={}, remove=Mock())
+        session.call = Mock()
+        session.entity_call = Mock()
+        session.set_props = Mock()
+
+        for step in range(25):
+            session.enter_space(100101 if step % 2 == 0 else 100202, [1.0, 2.0, 3.0], 0.0)
+            self.assertEqual(set(session.guids), {b"acct", b"avatar1"})
+            self.assertEqual(session.people, set())
+            for j in range(5):
+                eid = session.create_in_space("Npc", {}, (float(j), 0.0, 0.0))
+                session.people.add(eid)
+            self.assertEqual(len(session.guids), 7)
+            self.assertEqual(len(session.people), 5)
+
+        session.enter_space(100101, [-31.0, 6.0, 110.0], 0.0)
+        self.assertEqual(set(session.guids), {b"acct", b"avatar1"})
+        self.assertEqual(session.in_space, {})
+        self.assertEqual(session.people, set())
+        session.set_props.assert_not_called()
+
+    def test_show_people_matches_space_scripts_and_excludes_quest_doubles(self):
+        session = object.__new__(self.gate.GateSession)
+        session.spaceno = 100101
+        session.quests = SimpleNamespace(doubles=lambda: {"n_busy"})
+        created = []
+        session.create_character = lambda npc: created.append(npc["entityKey"])
+        tables = {
+            "SpaceData": {"100101": {"serverSpaceEvents": ["s1", "s2", "s1"]}},
+            "Ets2Data/NpcEtsExportData": {
+                "1": {"etsName": "s1", "prefabID": "n_ok", "entityKey": "k1"},
+                "2": {"etsName": "s2", "prefabID": "n_busy", "entityKey": "k2"},
+                "3": {"etsName": "s3", "prefabID": "n_other", "entityKey": "k3"},
+            },
+        }
+        with patch.object(self.gate, "game_table", side_effect=lambda name: tables.get(name, {})):
+            session.show_people()
+        self.assertEqual(created, ["k1"])
+
 
 if __name__ == "__main__":
     unittest.main()

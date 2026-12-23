@@ -603,15 +603,23 @@ class GateSession(prologue.Prologue, quests.Handlers):
         """Experimental: PlayerAvatar.TeleportIn(spaceno, spaceid, position, direction, pitchAngle,
         exData, checkSpace) loads a map on the client. It also works while the player is in another
         space, or elsewhere in the same one."""
+        leaving = getattr(self, "in_space", None) or {}
         self.spaceno, self.space_id, self.arrived = spaceno, base64.b64encode(object_id()).decode(), False
         self.position, self.in_space = tuple(position), {}  # the client only tells it when the player moves
         self.dungeon = (ex_data or {}).get("dungeon")
         self.enemies.leave()
         for uid in list(self.rewards.ground):
             self.rewards.remove(uid)
+        guids = getattr(self, "guids", None)
+        if guids is not None and leaving:
+            keep = {getattr(self, "avatar_id", None), getattr(self, "entity_id", None)}
+            for eid in leaving:
+                if eid not in keep:
+                    guids.pop(eid, None)
         if self.scripts:  # the client drops everything of the old place by itself
             self.set_props(self.avatar_id, {name: {} for name in PLACE_MAPS})
-            self.scripts, self.people = [], set()
+            self.scripts = []
+        self.people = set()
         self.entity_call(os.environ.get("DRGATE_TELEPORT", "OnTeleportIn"), spaceno, self.space_id,
                          position, direction, 0.0, ex_data or {}, eid=self.avatar_id)
 
@@ -632,7 +640,7 @@ class GateSession(prologue.Prologue, quests.Handlers):
     def show_people(self):
         """The characters of a place belong to its level scripts (SpaceData, serverSpaceEvents) and are
         entities of the server (NpcEtsExportData); their looks, name and icon come from NpcPrefab."""
-        scripts = game_table("SpaceData").get(str(self.spaceno), {}).get("serverSpaceEvents", [])
+        scripts = set(game_table("SpaceData").get(str(self.spaceno), {}).get("serverSpaceEvents", []))
         if not scripts:
             return
         away = self.quests.doubles()
@@ -649,14 +657,16 @@ class GateSession(prologue.Prologue, quests.Handlers):
         x, y, z = npc["position"]
         yaw = NPC_YAW.get(npc["prefabID"])
         if yaw is None:  # towards the nearest pin
-            pins = [p["Position"] for p in places.values() if p.get("transportSpace") == self.spaceno]
+            pins = [pos for p in (places.values() if isinstance(places, dict) else ())
+                    if isinstance(p, dict) and p.get("transportSpace") == self.spaceno
+                    and (pos := _pin_position(p, prefer_override=False)) is not None]
             to = min(pins, key=lambda p: math.dist((x, z), (p[0], p[2])), default=(x, y, z + 1))
             yaw = math.degrees(math.atan2(to[0] - x, to[2] - z))
         choices = []
         if not quest:
             choices = NPC_CHOICES.get(npc["prefabID"], [])
-            pin = places.get(npc["mapDataID"] or prefab["Property"].get("mapDataID"), {})
-            if "destinyCard" in pin.get("functionType", []):
+            pin = places.get(npc["mapDataID"] or prefab["Property"].get("mapDataID")) if isinstance(places, dict) else None
+            if isinstance(pin, dict) and "destinyCard" in pin.get("functionType", []):
                 choices = [(130, "RequestCardBattle"), *choices]  # Challenge to a Duel
             if not combat.table("VendorItem"):  # the other shops say that they are closed, the card shop fails (CardBattleShopUI)
                 choices = [c for c in choices if c[1] != "EnterCardShop"]
@@ -1336,6 +1346,19 @@ def spawn_position(spaceno):
     return _parse_spawn_coords(raw, key)
 
 
+def _pin_position(to, *, prefer_override=True):
+    if not isinstance(to, dict):
+        return None
+    primary, fallback = ("transportPosition", "Position") if prefer_override else ("Position", "transportPosition")
+    raw_pos = to[primary] if primary in to else to.get(fallback)
+    if not isinstance(raw_pos, (list, tuple)) or len(raw_pos) < 3:
+        return None
+    pos = list(raw_pos[:3])
+    if not all(_valid_coord(v) for v in pos):
+        return None
+    return pos
+
+
 def pin_target(to):
     """Validate a DestinationMapData row and return (spaceno, [x, y, z], yaw) or None."""
     if not isinstance(to, dict):
@@ -1343,11 +1366,8 @@ def pin_target(to):
     spaceno = to.get("transportSpace")
     if not _valid_space(spaceno):
         return None
-    raw_pos = to["transportPosition"] if "transportPosition" in to else to.get("Position")
-    if not isinstance(raw_pos, (list, tuple)) or len(raw_pos) < 3:
-        return None
-    pos = list(raw_pos[:3])
-    if not all(_valid_coord(v) for v in pos):
+    pos = _pin_position(to, prefer_override=True)
+    if pos is None:
         return None
     yaw = to.get("transportYaw", 0.0)
     if not _valid_coord(yaw):
