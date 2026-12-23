@@ -24,7 +24,7 @@ class ViperFallbackTests(unittest.TestCase):
         self.assertFalse(body.endswith(b"\n"))
         fields = body.decode("ascii").split(" ")
         self.assertEqual(len(fields), 8)
-        self.assertEqual(fields, ["America", "1", "1", "NA", "6001", "publish_gb", "127.0.0.1:4502:1:1:11", "America"])
+        self.assertEqual(fields, ["America", "1", "1", "NA", "6001", "publish_gb", "192.0.2.1:4502:1:1:11", "America"])
 
     def test_runtime_override_wins_over_fallback(self):
         with tempfile.TemporaryDirectory() as tmp:
