@@ -1,13 +1,16 @@
 """Check recovery ownership using only disposable progress files."""
+import json
+import os
 from pathlib import Path
 import sys
 import tempfile
 import unittest
+from unittest.mock import patch
 
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from progress import InvalidSave, Profile, store
-from progress.game import CharacterStore, GameProfile
+from progress.game import CharacterStore, GameProfile, _credit
 
 
 class RecoveryPaths(unittest.TestCase):
@@ -78,6 +81,104 @@ class RecoveryPaths(unittest.TestCase):
                     with self.assertRaises(InvalidSave):
                         CharacterStore(path)
                     self.assertFalse(path.exists())
+
+    def test_select_primary_does_not_mutate_legacy_avatar_or_break_refresh(self):
+        class PopulatingStore(CharacterStore):
+            def avatars(self):
+                for avatar in self.data["avatars"].values():
+                    avatar.setdefault("pub_info", {"teamLevel": 1, "lastOnline": 1})
+                    avatar.setdefault("login_step", 30)
+                return self.data["avatars"]
+
+        path = self.root / "legacy-equip.json"
+        path.write_text(json.dumps({"avatars": {"11": {"roleid": "11", "name": "Wolf"}}}), encoding="utf-8")
+        db = PopulatingStore(path)
+        with self.assertRaises(InvalidSave):
+            db.equip_primary("11", 308, "missing")
+        self.assertNotIn("pub_info", db.data["avatars"]["11"])
+        CharacterStore(path).award_team_xp("11", "peer", 15)
+        self.assertTrue(db.profile.refresh())
+        self.assertTrue(db.grant_and_equip_primary("11", 308, "copy1", 1001))
+        saved = json.loads(path.read_bytes())["avatars"]["11"]
+        self.assertNotIn("login_step", saved)
+        self.assertEqual(db.primary_weapon("11", 308), ("copy1", 1001))
+
+    def test_parse_rejects_overflow_and_nonfinite_numbers(self):
+        for payload in (b'{"a": 1e400}', b'{"a": -1e400}', b'{"a": NaN}',
+                        b'{"a": Infinity}', b'{"a": -Infinity}'):
+            with self.subTest(payload=payload), self.assertRaises(InvalidSave):
+                store.parse(payload)
+
+    def test_same_json_preserves_exact_json_type_semantics(self):
+        self.assertTrue(store.same_json({"a": 1, "b": [True, -0.0, None]},
+                                        {"b": [True, -0.0, None], "a": 1}))
+        for left, right in ((True, 1), (False, 0), (1, 1.0), (-0.0, 0.0),
+                            ({"a": True}, {"a": 1}), ([0], [False]), ([1], [1.0])):
+            with self.subTest(left=left, right=right):
+                self.assertFalse(store.same_json(left, right))
+
+    def test_cross_domain_equipment_fishing_completion_and_sidecar_isolation(self):
+        import completion_profile
+        import fishing
+        import fishing_inventory
+        import fishing_menu
+
+        with patch.dict(os.environ, {"DRGATE_TEAM_XP_PER_LEVEL": "100"}):
+            os.environ.pop("DRGATE_TEAM_XP_CURVE", None)
+            primary = self.root / store.FILENAME
+            noext = self.root / Path(store.FILENAME).stem
+            for file_path, label in ((primary, "main"), (noext, "noext")):
+                writer = CharacterStore(file_path)
+                writer.add_avatar({"roleid": "11", "name": f"Wolf-{label}", "showedSeasonID": 0})
+            db = CharacterStore(primary)
+            peer = CharacterStore(primary)
+            other = CharacterStore(noext)
+
+            shop = fishing.FishingShop(payouts={"5800001": 15}, weekly_cap=100)
+            self.assertTrue(shop.record_catch(db, "11", "catch-1", 1, "5800001"))
+            self.assertFalse(shop.record_catch(db, "11", "catch-1", 1, "5800001"))
+            self.assertTrue(db.grant_and_equip_primary("11", 308, "w1", 30001))
+            self.assertTrue(shop.sell(db, "11", "sell-1", 1, "5800001", 1))
+
+            menu = fishing_menu.FishingMenu(db, "11", self.root / "fish-ui")
+            sc = completion_profile.SharedCompletion(
+                db.profile, "11", {"achievements": {"cleared": False, "kills": 0}}
+            )
+            self.assertTrue(sc.apply({"achievements": {"kills": 4}}, receipt="k4"))
+            self.assertFalse(sc.apply({"achievements": {"kills": 2}}, receipt="k2"))
+            self.assertIsNot(menu.version, db.data)
+            self.assertTrue(sc.claim_reward(
+                ("achievements", "cleared"),
+                receipt="ach-1",
+                amount=25,
+                credit=lambda draft, val: _credit(draft, "ach:ach-1", val),
+            ))
+            self.assertFalse(sc.claim_reward(
+                ("achievements", "cleared"),
+                receipt="ach-1",
+                amount=25,
+                credit=lambda draft, val: _credit(draft, "ach:ach-1", val),
+            ))
+
+            # Stale season bump from peer must preserve fishing, equip, completion, and XP.
+            peer.avatars()["11"]["showedSeasonID"] = 6
+            self.assertTrue(peer.save())
+            other.avatars()["11"]["guides"] = [7]
+            self.assertTrue(other.save())
+
+            reopened = CharacterStore(primary)
+            self.assertEqual(reopened.primary_weapon("11", 308), ("w1", 30001))
+            self.assertEqual(fishing_inventory.snapshot(reopened, "11", 1)["items"]["2500017"], 15)
+            self.assertEqual(reopened.profile.read("11").system("achievements"),
+                             {"cleared": True, "kills": 4})
+            self.assertEqual(reopened.avatars()["11"]["teamExp"], 25)
+            self.assertEqual(reopened.avatars()["11"]["showedSeasonID"], 6)
+
+            exp_main, exp_noext = self.root / "exp-main.json", self.root / "exp-noext.json"
+            GameProfile.recover_to(primary, exp_main)
+            GameProfile.recover_to(noext, exp_noext)
+            self.assertEqual(CharacterStore(exp_main).avatars()["11"]["name"], "Wolf-main")
+            self.assertEqual(CharacterStore(exp_noext).avatars()["11"]["name"], "Wolf-noext")
 
 
 if __name__ == "__main__":

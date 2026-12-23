@@ -1,6 +1,5 @@
 """Bind the shared progress API to the gate's existing character file."""
 import copy
-import json
 import os
 from pathlib import Path
 
@@ -256,8 +255,7 @@ class GameProfile(Profile):
         else:
             raise store.Conflict("Reload before editing newer progress")
         # The one marker must explain every change, including JSON type changes.
-        if (baseline != self._data
-                or json.dumps(baseline, sort_keys=True) != json.dumps(self._data, sort_keys=True)):
+        if not store.same_json(baseline, self._data):
             raise store.Conflict("Cannot combine a stale season marker with other changes")
 
         raw = store.read(self.path)
@@ -288,7 +286,7 @@ class GameProfile(Profile):
                 return False
             check(raw is not None, "Previously saved character file is missing")
             initial = self._decode(self._snapshot)
-            if json.dumps(self._data, sort_keys=True) != json.dumps(initial, sort_keys=True):
+            if not store.same_json(self._data, initial):
                 raise store.Conflict("Unsaved edits cannot be replaced during login")
             updated = self._decode(raw)
             self._publish(raw, updated)
@@ -310,7 +308,7 @@ class GameProfile(Profile):
             data = store.decode(None, _validate_role)
             data["roles"] = {role: _role() for role in game["avatars"]}
         data["_game"] = game
-        store.validate(data, _validate_role)
+        store.validate(data, _validate_role, _json_checked=True)
         check(data["roles"].keys() == game["avatars"].keys(), "Progress and roster disagree")
         for role in data["roles"].values():
             check(not SECTIONS.keys() & role["systems"].keys(), "Duplicate gameplay section")
@@ -478,7 +476,7 @@ class CharacterStore:
                       "Equipment update would drop owned items or slots")
                 current.update(weapons=proposed["weapons"], primary=proposed["primary"])
             # bool and int compare equal in Python but differ on disk.
-            check(json.dumps(game, sort_keys=True) == json.dumps(updated, sort_keys=True),
+            check(store.same_json(game, updated),
                   "Equipment update changed unrelated progress")
             return True
 
@@ -522,7 +520,7 @@ class CharacterStore:
         return self._select_primary(role, character, copy_id, None)
 
     def _select_primary(self, role, character, copy_id, definition):
-        check(_id(role) in self.avatars() and _positive(character), "Unknown role or character")
+        check(_id(role) in self.data["avatars"] and _positive(character), "Unknown role or character")
         check(type(copy_id) is str and copy_id.strip(), "Invalid primary copy")
 
         def select(draft):

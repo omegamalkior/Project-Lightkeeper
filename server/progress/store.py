@@ -50,11 +50,35 @@ def _json_value(value):
         check(value is None or type(value) in (str, int, bool), "Expected JSON-compatible data")
 
 
-def validate(data, validate_role):
-    try:
-        _json_value(data)
-    except RecursionError as error:
-        raise InvalidSave("Cyclic or excessively deep progress data") from error
+def _finite_float(text):
+    value = float(text)
+    check(math.isfinite(value), "Non-finite number")
+    return value
+
+
+def _reject_constant(token):
+    raise InvalidSave(f"Non-finite number: {token}")
+
+
+def same_json(left, right):
+    """Exact-type JSON equality without serializing both trees to strings."""
+    if type(left) is not type(right):
+        return False
+    if type(left) is dict:
+        return len(left) == len(right) and all(k in right and same_json(v, right[k]) for k, v in left.items())
+    if type(left) is list:
+        return len(left) == len(right) and all(same_json(a, b) for a, b in zip(left, right))
+    if type(left) is float:
+        return left == right and math.copysign(1.0, left) == math.copysign(1.0, right)
+    return left == right
+
+
+def validate(data, validate_role, *, _json_checked=False):
+    if not _json_checked:
+        try:
+            _json_value(data)
+        except RecursionError as error:
+            raise InvalidSave("Cyclic or excessively deep progress data") from error
     check(type(data) is dict and data.get("format") == FORMAT, "Unrecognized progress file")
     check(type(data.get("version")) is int and data["version"] == VERSION,
           "Unsupported progress version. Use a compatible build.")
@@ -68,7 +92,8 @@ def validate(data, validate_role):
 
 def parse(raw):
     try:
-        return json.loads(raw, object_pairs_hook=_object)
+        return json.loads(raw, object_pairs_hook=_object,
+                          parse_float=_finite_float, parse_constant=_reject_constant)
     except InvalidSave:
         raise
     except (ValueError, RecursionError) as error:
@@ -79,7 +104,7 @@ def decode(raw, validate_role):
     if raw is None:
         return {"format": FORMAT, "version": VERSION, "revision": 0, "roles": {}, "settings": {}}
     state = parse(raw)
-    validate(state, validate_role)
+    validate(state, validate_role, _json_checked=True)
     return state
 
 
@@ -151,9 +176,9 @@ def commit(path, snapshot, draft, load, encode, directory_profile=False):
     except RecursionError as error:
         raise InvalidSave("Cyclic or excessively deep progress data") from error
     previous = load(snapshot)
-    # Compare JSON, since Python considers True and 1 equal. A repeat save
-    # should leave both the revision and the previous generation untouched.
-    if draft == previous and json.dumps(draft, sort_keys=True) == json.dumps(previous, sort_keys=True):
+    # Compare exact JSON types, since Python considers True and 1 equal. A repeat
+    # save should leave both the revision and the previous generation untouched.
+    if same_json(draft, previous):
         # An unchanged draft is read-only. A different writer could still
         # have committed during the callback, so check the snapshot again.
         if read(path) != snapshot:
