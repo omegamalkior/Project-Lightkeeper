@@ -54,6 +54,18 @@ jobs:
               if ($LASTEXITCODE) { exit $LASTEXITCODE }
             } finally { Pop-Location }
           }
+      - name: Run libc regression tests
+        shell: pwsh
+        run: |
+          cmake --build build --target libc_test
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          $summary = @(& ./build/libc_test.exe)
+          $status = $LASTEXITCODE
+          $summary | Write-Host
+          if ($status) { exit $status }
+          if ($summary.Count -ne 1 -or $summary[0] -cnotmatch '^[1-9][0-9]* checks, 0 failed$') {
+            throw 'No successful libc checks were reported'
+          }
       - name: Check Python and run offline regressions
         shell: pwsh
         run: |
