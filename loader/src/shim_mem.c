@@ -274,8 +274,11 @@ static SYSV int sh_mprotect(void *addr, size_t len, int prot) {
         }
     }
     if (!VirtualProtect(addr, len, prot_to_win(prot), &old)) {
-        // Decommitted range being re-enabled
-        if (VirtualAlloc(addr, len, MEM_COMMIT, prot_to_win(prot))) return 0;
+        // As with fixed mmap, keep recommit out of the final reservation check and release.
+        AcquireSRWLockExclusive(&g_maps_lock);
+        void *p = VirtualAlloc(addr, len, MEM_COMMIT, prot_to_win(prot));
+        ReleaseSRWLockExclusive(&g_maps_lock);
+        if (p) return 0;
         SET_ERRNO(L_EINVAL);
         return -1;
     }

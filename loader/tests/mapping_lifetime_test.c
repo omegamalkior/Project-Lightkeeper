@@ -16,20 +16,26 @@ static BOOL test_unmap(const void *addr) {
     if (fail_release) { SetLastError(ERROR_ACCESS_DENIED); return FALSE; }
     return UnmapViewOfFile(addr);
 }
-// Pause after reading the last page's state. A second thread attempts to
-// recommit the other page before the release decision is made.
-static HANDLE observed, attempting, finished;
+// Hold the last-page snapshot until the competing writer has either reached
+// the held lock or completed an unlocked recommit. No timing assumptions.
+static HANDLE observed, writer_ready;
+static _Thread_local int competing_writer;
+static void test_acquire(SRWLOCK *lock) {
+    if (competing_writer) {
+        if (TryAcquireSRWLockExclusive(lock)) return;
+        CHECK(SetEvent(writer_ready));
+    }
+    AcquireSRWLockExclusive(lock);
+}
 static SIZE_T test_query(const void *addr, MEMORY_BASIC_INFORMATION *info, SIZE_T n) {
     SIZE_T result = VirtualQuery(addr, info, n);
     if (observed && result && info->State == MEM_RESERVE) {
         CHECK(SetEvent(observed));
-        CHECK(WaitForSingleObject(attempting, 10000) == WAIT_OBJECT_0);
-        // The correct implementation can block the recommit until release.
-        DWORD wait = WaitForSingleObject(finished, 200);
-        CHECK(wait == WAIT_OBJECT_0 || wait == WAIT_TIMEOUT);
+        CHECK(WaitForSingleObject(writer_ready, 10000) == WAIT_OBJECT_0);
     }
     return result;
 }
+#define AcquireSRWLockExclusive test_acquire
 #define VirtualQuery test_query
 #define realloc test_realloc
 #define VirtualFree test_free
@@ -39,6 +45,7 @@ static SIZE_T test_query(const void *addr, MEMORY_BASIC_INFORMATION *info, SIZE_
 #undef VirtualFree
 #undef realloc
 #undef VirtualQuery
+#undef AcquireSRWLockExclusive
 
 int g_log_level;
 static _Thread_local int err;
@@ -117,6 +124,12 @@ static void split(void) {
     CHECK(sh_munmap(p + PAGE_BYTES, PAGE_BYTES) == 0);
     CHECK(state(p + PAGE_BYTES) == MEM_RESERVE);
     CHECK(p[0] == 1 && p[2 * PAGE_BYTES] == 2);
+    // The protection fallback must still succeed while the reservation is live.
+    CHECK(sh_mprotect(p + PAGE_BYTES, PAGE_BYTES, L_PROT_READ | L_PROT_WRITE) == 0);
+    CHECK(state(p + PAGE_BYTES) == MEM_COMMIT && !p[PAGE_BYTES]);
+    p[PAGE_BYTES] = 3;
+    CHECK(sh_munmap(p + PAGE_BYTES, PAGE_BYTES) == 0);
+    CHECK(state(p + PAGE_BYTES) == MEM_RESERVE);
     CHECK(sh_mmap(p + PAGE_BYTES, PAGE_BYTES, L_PROT_READ | L_PROT_WRITE,
                   L_MAP_ANONYMOUS | L_MAP_FIXED | L_MAP_PRIVATE, -1, 0) == p + PAGE_BYTES);
     CHECK(state(p + PAGE_BYTES) == MEM_COMMIT && !p[PAGE_BYTES]);
@@ -158,30 +171,43 @@ static void mixed_range(bool file_first) {
     CHECK(state(view) == MEM_FREE && state(page) == MEM_FREE);
 }
 
-static DWORD WINAPI recommit(void *p) {
+typedef struct { void *page; bool protect; } writer_args;
+static DWORD WINAPI recommit(void *arg) {
+    const writer_args *writer = arg;
     CHECK(WaitForSingleObject(observed, 10000) == WAIT_OBJECT_0);
-    CHECK(SetEvent(attempting));
-    void *result = sh_mmap(p, PAGE_BYTES, L_PROT_READ | L_PROT_WRITE,
-                           L_MAP_PRIVATE | L_MAP_FIXED | L_MAP_ANONYMOUS, -1, 0);
-    CHECK(result == p || (result == L_MAP_FAILED && err == L_ENOMEM));
-    CHECK(SetEvent(finished));
-    return result == p;
+    competing_writer = 1;
+    bool success;
+    if (writer->protect) {
+        int rc = sh_mprotect(writer->page, PAGE_BYTES, L_PROT_READ | L_PROT_WRITE);
+        CHECK(rc == 0 || (rc == -1 && err == L_EINVAL));
+        success = rc == 0;
+    } else {
+        void *result = sh_mmap(writer->page, PAGE_BYTES, L_PROT_READ | L_PROT_WRITE,
+                               L_MAP_PRIVATE | L_MAP_FIXED | L_MAP_ANONYMOUS, -1, 0);
+        CHECK(result == writer->page || (result == L_MAP_FAILED && err == L_ENOMEM));
+        success = result == writer->page;
+    }
+    CHECK(SetEvent(writer_ready));
+    return success;
 }
 
-static void last_page_release(void) {
+static void last_page_release(bool protect) {
     uint8_t *p = map(0, 2 * PAGE_BYTES);
     CHECK(p != L_MAP_FAILED);
     CHECK(sh_munmap(p, PAGE_BYTES) == 0);
     observed = CreateEventW(NULL, TRUE, FALSE, NULL);
-    attempting = CreateEventW(NULL, TRUE, FALSE, NULL);
-    finished = CreateEventW(NULL, TRUE, FALSE, NULL);
-    CHECK(observed && attempting && finished);
-    HANDLE worker = CreateThread(NULL, 0, recommit, p, 0, NULL);
+    writer_ready = CreateEventW(NULL, TRUE, FALSE, NULL);
+    CHECK(observed && writer_ready);
+    writer_args writer = {p, protect};
+    HANDLE worker = CreateThread(NULL, 0, recommit, &writer, 0, NULL);
     CHECK(worker);
     CHECK(sh_munmap(p + PAGE_BYTES, PAGE_BYTES) == 0);
     CHECK(WaitForSingleObject(worker, 10000) == WAIT_OBJECT_0);
     DWORD success;
     CHECK(GetExitCodeThread(worker, &success));
+    printf("last page vs %s: success=%lu committed=%d\n",
+           protect ? "mprotect" : "fixed mmap", success, state(p) == MEM_COMMIT);
+    fflush(stdout);
     // Either the reservation was released first, or the recommit must survive.
     if (success) {
         CHECK(state(p) == MEM_COMMIT);
@@ -189,7 +215,7 @@ static void last_page_release(void) {
     }
     CHECK(state(p) == MEM_FREE);
     CHECK(CloseHandle(worker) && CloseHandle(observed));
-    CHECK(CloseHandle(attempting) && CloseHandle(finished));
+    CHECK(CloseHandle(writer_ready));
     observed = NULL;
 }
 
@@ -241,7 +267,8 @@ int main(void) {
     split();
     mixed_range(true);
     mixed_range(false);
-    last_page_release();
+    last_page_release(false);
+    last_page_release(true);
     // An invalid file offset fails in Windows after reserving a slot.
     CHECK(sh_mmap(NULL, PAGE_BYTES, L_PROT_READ, L_MAP_PRIVATE, 7, 1) == L_MAP_FAILED);
     CHECK(!g_map_count && !g_map_slots);
