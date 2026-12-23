@@ -244,6 +244,40 @@ class GameProfile(Profile):
             updated["_game"]["avatars"] = roster
         super()._publish(raw, updated)
 
+    def _retry_season(self):
+        """Replay one monotonic marker. Never replay a transaction or merge a whole avatar."""
+        baseline = self._decode(self._snapshot)
+        for role, row in baseline["_game"]["avatars"].items():
+            before = row.get("showedSeasonID", 0)
+            requested = self._data["_game"]["avatars"].get(role, {}).get("showedSeasonID", 0)
+            if type(before) is int and type(requested) is int and 0 <= before < requested:
+                row["showedSeasonID"] = requested
+                break
+        else:
+            raise store.Conflict("Reload before editing newer progress")
+        # The one marker must explain every change, including JSON type changes.
+        if (baseline != self._data
+                or json.dumps(baseline, sort_keys=True) != json.dumps(self._data, sort_keys=True)):
+            raise store.Conflict("Cannot combine a stale season marker with other changes")
+
+        raw = store.read(self.path)
+        latest = self._decode(raw)
+        target = latest["_game"]["avatars"].get(role)
+        if target is None or latest["revision"] < baseline["revision"]:
+            raise store.Conflict("Character or progress generation is no longer available")
+        seen = target.get("showedSeasonID", 0)
+        check(type(seen) is int and seen >= 0, "Invalid saved season marker")
+        self._publish(raw, latest)
+        if seen >= requested:
+            return False
+
+        def advance(data):
+            data["_game"]["avatars"][role]["showedSeasonID"] = requested
+            return True
+
+        # Use the same locked comparison once more. A second race is a conflict.
+        return self._write(advance, pending_save=True)
+
     def refresh(self):
         """Reopen a newer complete snapshot at a login boundary, never mid-edit."""
         with self._lock:
@@ -452,7 +486,10 @@ class CharacterStore:
         """Compatibility for older code that edits data and then calls save."""
         with self.profile._lock:
             try:
-                return self.profile._write(lambda data: _prepare_legacy(data["_game"]), pending_save=True)
+                try:
+                    return self.profile._write(lambda data: _prepare_legacy(data["_game"]), pending_save=True)
+                except store.StaleWrite:
+                    return self.profile._retry_season()
             except BaseException:
                 raw = self.profile._snapshot
                 self.profile._publish(raw, self.profile._decode(raw))

@@ -20,6 +20,10 @@ class Conflict(RuntimeError):
     """Reopen the profile and revalidate the action before retrying."""
 
 
+class StaleWrite(Conflict):
+    """A changed draft lost its final comparison under the writer lock."""
+
+
 def check(condition, message):
     if not condition:
         raise InvalidSave(message)
@@ -152,7 +156,15 @@ def commit(path, snapshot, draft, load, encode):
     published = load(raw)
     with exclusive(path):
         if read(path) != snapshot:
-            raise Conflict("Progress changed on disk. Reopen and retry the action.")
+            raise StaleWrite("Progress changed on disk. Reopen and retry the action.")
+        # A previous writer may still own this legacy temporary file.
+        # Leave both generations untouched until it has been resolved.
+        try:
+            Path(str(path) + ".tmp").lstat()
+        except FileNotFoundError:
+            pass
+        else:
+            raise FileExistsError("Unresolved temporary save beside the character file")
         if snapshot is not None:
             _replace(sidecar(path, ".previous"), snapshot)
         _replace(path, raw)
