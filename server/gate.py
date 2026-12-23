@@ -566,8 +566,12 @@ class GateSession(prologue.Prologue, quests.Handlers):
     def cs_ReqAvatarLogin(self, eid, uid, *rest):
         """Log in with an existing character: Account.OnLoginAvatarResult(erroCode, roleId,
         detailStr), 0 = LoginAvatarDefines.LOGIN_AVATAR_SUCC (assumed)."""
-        self.entity_call("OnLoginAvatarResult", 0, int(uid), "")
-        self.avatar_login(int(uid))
+        role = DB.resolve_avatar_id(uid)
+        if role is None:
+            self.entity_call("OnLoginAvatarResult", 1, 0, "Unknown character")
+            return
+        self.entity_call("OnLoginAvatarResult", 0, int(role), "")
+        self.avatar_login(int(role))
 
     def avatar_login(self, roleid):
         """Experimental: create the player's entity (PlayerAvatar). DRGATE_AVATAR=0 turns it off."""
@@ -1486,28 +1490,68 @@ RPC_NAMES.update({rpc_index(n[3:].replace("__", ".")): n[3:].replace("__", ".")
                   for n in dir(GateSession) if n.startswith("cs_")})  # dir: with those of Prologue
 
 
+def _valid_role_id(uid):
+    if type(uid) not in (int, str):
+        return None
+    role = str(uid)
+    if (not role.isascii() or not role.isdecimal()
+            or len(role) > 19 or role.startswith("0") or int(role) > 0x7fffffffffffffff):
+        return None
+    return role
+
+
+def _seed_fresh_avatar(avatar, now=None):
+    """Populate canonical fresh-profile fields before persisting so read-only
+    login/arrival paths do not dirty the in-memory snapshot."""
+    now = int(time.time()) if now is None else now
+    avatar.setdefault("region", 0)
+    info = avatar.setdefault("pub_info", {})
+    if type(info) is dict:
+        info.setdefault("teamLevel", avatar.get("teamLevel", 1))
+        info.setdefault("region", avatar.get("region", 0))
+        info.setdefault("name", avatar.get("name", ""))
+        info.setdefault("lastOnline", now)
+        for key, default in ("bodyType", 0), ("voice", 2), ("pronoun", 2):
+            info.setdefault(key, avatar.get(key, default))
+    counts = avatar.setdefault("rewardCounts", {})
+    if type(counts) is dict:
+        counts.setdefault("dailyCounts", {})
+        counts.setdefault("lifeCounts", {})
+    return avatar
+
+
 class GateDb(CharacterStore):
     """Keep the current creation and roster logic over one shared file."""
 
     def __init__(self, path):
         super().__init__(path, native_levels=lambda: rewards.team_levels())
 
+    def resolve_avatar_id(self, uid):
+        """Validate a requested login role ID against existing characters."""
+        role = _valid_role_id(uid)
+        return role if role is not None and role in self.data["avatars"] else None
+
     def avatars(self):
+        teams = self.data.get("team_progress")
+        now = None
         for a in self.data["avatars"].values():
             # LoginManager.UploadLoginInfo reads pub_info["teamLevel"/"region"/"name"/"lastOnline"]
-            team = self.data.get("team_progress", {}).get(a["roleid"])
+            team = teams.get(a["roleid"]) if teams else None
             info = a.setdefault("pub_info", {})
             info.setdefault("teamLevel", a.get("teamLevel", 1))
             info.setdefault("region", a.get("region", 0))
             info.setdefault("name", a.get("name", ""))
-            info.setdefault("lastOnline", int(time.time()))
+            if "lastOnline" not in info:
+                if now is None:
+                    now = int(time.time())
+                info["lastOnline"] = now
             if team is not None:
                 a.setdefault("teamLevel", info["teamLevel"])
                 a.setdefault("teamExp", team["xp"])
             # OnUnDoneAvatarLogin opens the role screen with these (body type 0 or 1; the other two
             # are what client 1.4 picks for body type 0)
             for key, default in ("bodyType", 0), ("voice", 2), ("pronoun", 2):
-                a["pub_info"].setdefault(key, a.get(key, default))
+                info.setdefault(key, a.get(key, default))
             a.setdefault("region", 0)
             # LoginManager.OnUnDoneAvatarLogin: 0 is not a step ("UnKnown AvatarLoginStep")
             if not a.get("login_step"):
@@ -1519,28 +1563,37 @@ class GateDb(CharacterStore):
         (body, face, hair, name). With an empty list and isFullLogin, client 1.4 asks for a
         character without a name by itself (issue #29)."""
         if not self.data["avatars"]:
-            self.add_avatar({"roleid": str(new_roleid()), "name": "",
-                             "login_step": LOGIN_STEP_M1 if PROLOGUE else LOGIN_STEP_M2DONE})
+            self.add_avatar(_seed_fresh_avatar({
+                "roleid": str(new_roleid()),
+                "name": "",
+                "login_step": LOGIN_STEP_M1 if PROLOGUE else LOGIN_STEP_M2DONE,
+            }))
 
     def create_avatar(self, prefab_id, name, param):
         """Only an explicit pending slot can be completed. A retry must not allocate a new role."""
-        if type(param) is not dict:
+        if type(param) is not dict or type(name) is not str or type(prefab_id) not in (str, int):
             raise ValueError("Invalid character details")
         details = param.copy()
+        if type(details.get("pub_info")) is dict:
+            details["pub_info"] = details["pub_info"].copy()
+        if type(details.get("rewardCounts")) is dict:
+            details["rewardCounts"] = {k: v.copy() if type(v) is dict else v for k, v in details["rewardCounts"].items()}
         uid = details.pop("uid", None)
-        if uid is None or (type(uid) in (int, str) and uid in (0, "0", "")):
+        is_new = uid is None or (type(uid) in (int, str) and uid in (0, "0", ""))
+        if is_new:
             roleid = new_roleid()
             if str(roleid) in self.data["avatars"]:
                 raise ValueError("Duplicate character ID")
         else:
-            role = str(uid)
-            if (type(uid) not in (int, str) or not role.isascii() or not role.isdecimal()
-                    or len(role) > 19 or role.startswith("0") or int(role) > 0x7fffffffffffffff
-                    or self.data["avatars"].get(role, {}).get("login_step") != LOGIN_STEP_M2DONE):
+            role = _valid_role_id(uid)
+            if role is None or self.data["avatars"].get(role, {}).get("login_step") != LOGIN_STEP_M2DONE:
                 raise ValueError("Unknown or finished character slot")
             roleid = int(role)
+        now = int(time.time())
         details.update(roleid=str(roleid), name=name, prefabID=prefab_id, login_step=LOGIN_STEP_DONE,
-                       tutorial_complete=False, first_game=True, createTime=int(time.time()))
+                       tutorial_complete=False, first_game=True, createTime=now)
+        if is_new:
+            _seed_fresh_avatar(details, now=now)
         self.add_avatar(details)
         return roleid
 
@@ -1564,6 +1617,7 @@ class GateDb(CharacterStore):
             for key in ("name", "bodyType", "voice", "pronoun", "region"):
                 if key in saved:
                     info[key] = saved[key]
+            _seed_fresh_avatar(saved, now=saved.get("createTime"))
             return True
 
         return self.profile.transact(role, finish)
