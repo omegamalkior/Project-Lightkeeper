@@ -1,0 +1,174 @@
+"""Crash-safe local storage for the optional progress file, independent of the gate."""
+from contextlib import contextmanager
+import json
+import math
+import os
+from pathlib import Path
+import tempfile
+
+
+FILENAME = "lightkeeper-progress.json"
+FORMAT = "lightkeeper-progress"
+VERSION = 1
+
+
+class InvalidSave(ValueError):
+    """The file cannot be used safely by this build."""
+
+
+class Conflict(RuntimeError):
+    """Reopen the profile and revalidate the action before retrying."""
+
+
+def check(condition, message):
+    if not condition:
+        raise InvalidSave(message)
+
+
+def _object(pairs):
+    result = dict(pairs)
+    check(len(pairs) == len(result), "Duplicate key in progress file")
+    return result
+
+
+def _json_value(value):
+    # Tuples and non-string keys would silently change on the next load.
+    if type(value) is dict:
+        for key, item in value.items():
+            check(type(key) is str, "Save keys must be strings")
+            _json_value(item)
+    elif type(value) is list:
+        for item in value:
+            _json_value(item)
+    elif type(value) is float:
+        check(math.isfinite(value), "Non-finite number")
+    else:
+        check(value is None or type(value) in (str, int, bool), "Expected JSON-compatible data")
+
+
+def validate(data, validate_role):
+    try:
+        _json_value(data)
+    except RecursionError as error:
+        raise InvalidSave("Cyclic or excessively deep progress data") from error
+    check(type(data) is dict and data.get("format") == FORMAT, "Unrecognized progress file")
+    check(type(data.get("version")) is int and data["version"] == VERSION,
+          "Unsupported progress version. Use a compatible build.")
+    check(type(data.get("revision")) is int and data["revision"] >= 0, "Invalid revision")
+    check(type(data.get("settings")) is dict, "Invalid profile settings")
+    check(type(data.get("roles")) is dict, "Missing role data")
+    for role, state in data["roles"].items():
+        check(role.strip() and type(state) is dict, "Invalid role")
+        validate_role(state)
+
+
+def parse(raw):
+    try:
+        return json.loads(raw, object_pairs_hook=_object)
+    except InvalidSave:
+        raise
+    except (ValueError, RecursionError) as error:
+        raise InvalidSave("Unreadable progress. Keep the file and inspect the previous generation.") from error
+
+
+def decode(raw, validate_role):
+    if raw is None:
+        return {"format": FORMAT, "version": VERSION, "revision": 0, "roles": {}, "settings": {}}
+    state = parse(raw)
+    validate(state, validate_role)
+    return state
+
+
+def sidecar(path, suffix):
+    # Custom character files can have different extensions in the same directory.
+    return path.with_suffix(suffix) if path.name == FILENAME else Path(str(path) + suffix)
+
+
+def read(path):
+    try:
+        return path.read_bytes()
+    except FileNotFoundError:
+        # Never silently start over after an interrupted first save or a missing primary.
+        previous = sidecar(path, ".previous")
+        prefixes = (path.name + ".pending-", previous.name + ".pending-")
+        if (previous.exists() or Path(str(path) + ".tmp").exists()
+                or (path.parent.is_dir() and any(p.name.startswith(prefixes) for p in path.parent.iterdir()))):
+            raise InvalidSave("Missing progress file. Inspect previous and pending files first.")
+        return None
+
+
+@contextmanager
+def exclusive(path):
+    # The OS releases the lock if this process exits. Keep the sidecar in place
+    # so concurrent writers cannot accidentally lock two different files.
+    if not path.parent.is_dir():
+        path.parent.mkdir(parents=True, exist_ok=True)
+    with sidecar(path, ".lock").open("a+b") as lock:
+        try:
+            if os.name == "nt":
+                import msvcrt
+                lock.seek(0)
+                msvcrt.locking(lock.fileno(), msvcrt.LK_NBLCK, 1)
+            else:
+                import fcntl
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except (BlockingIOError, PermissionError) as error:
+            raise Conflict("Another writer is saving this profile") from error
+        yield
+
+
+def _replace(path, payload):
+    tmp = tempfile.NamedTemporaryFile(dir=path.parent, prefix=path.name + ".pending-", delete=False)
+    try:
+        with tmp:
+            tmp.write(payload)
+            tmp.flush()
+            os.fsync(tmp.fileno())
+        os.replace(tmp.name, path)
+    except BaseException:
+        Path(tmp.name).unlink(missing_ok=True)
+        raise
+
+
+def commit(path, snapshot, draft, load, encode):
+    """Validate, compare and replace. Return only after the primary has changed."""
+    try:
+        _json_value(draft)
+    except RecursionError as error:
+        raise InvalidSave("Cyclic or excessively deep progress data") from error
+    previous = load(snapshot)
+    # Compare JSON, since Python considers True and 1 equal. A repeat save
+    # should leave both the revision and the previous generation untouched.
+    if draft == previous and json.dumps(draft, sort_keys=True) == json.dumps(previous, sort_keys=True):
+        # An unchanged draft is read-only. A different writer could still
+        # have committed during the callback, so check the snapshot again.
+        if read(path) != snapshot:
+            raise Conflict("Progress changed on disk. Reopen and retry the action.")
+        return snapshot, previous
+    # The serial number also detects an intervening save followed by a change back.
+    draft["revision"] = previous["revision"] + 1
+    raw = json.dumps(encode(draft, previous), indent=1, allow_nan=False).encode("utf-8")
+    # Reload the exact representation, detaching any shared callback values.
+    published = load(raw)
+    with exclusive(path):
+        if read(path) != snapshot:
+            raise Conflict("Progress changed on disk. Reopen and retry the action.")
+        if snapshot is not None:
+            _replace(sidecar(path, ".previous"), snapshot)
+        _replace(path, raw)
+    return raw, published
+
+
+def recover_file(path, out, load):
+    """Copy one known-good generation to a new profile without repairing in place."""
+    if path == out or out in (sidecar(path, ".previous"), sidecar(path, ".lock")):
+        raise FileExistsError("Choose a new directory for recovered progress")
+    if not path.parent.is_dir():
+        raise FileNotFoundError("No progress directory to recover")
+    with exclusive(path):
+        raw = sidecar(path, ".previous").read_bytes()
+        load(raw)
+    with exclusive(out):
+        if read(out) is not None:
+            raise FileExistsError("Recovery destination already has progress")
+        _replace(out, raw)

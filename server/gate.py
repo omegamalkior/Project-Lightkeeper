@@ -33,6 +33,9 @@ import json
 import math
 from compression import zstd
 
+from progress import Conflict
+from progress.game import CharacterStore
+
 import abilities
 import characters
 import combat
@@ -507,15 +510,11 @@ class GateSession(prologue.Prologue, quests.Handlers):
         """Character creation (START). The reply is Account.OnCreateAvatarResult(erroCode, roleId);
         0 = UConst.CreateAvatarDefines.CREATE_AVATAR_SUCC (assumed). The character is kept in
         runtime/gate_db.json and listed by GameDBAvatarsRet at the next login."""
-        # With isFullLogin, param["uid"] is the unfinished character the creation screen was opened for
-        # (GateDb.offer_character): complete that one. Otherwise add a new one.
-        param = dict(param)
-        roleid = int(param.pop("uid", 0) or 0)
-        if DB.avatars().get(str(roleid), {}).get("login_step") != LOGIN_STEP_M2DONE:
-            roleid = new_roleid()
-        avatar = dict(param, roleid=str(roleid), name=name, prefabID=prefab_id, login_step=LOGIN_STEP_DONE,
-                      tutorial_complete=False, first_game=True, createTime=int(time.time()))
-        DB.add_avatar(avatar)
+        try:
+            roleid = DB.create_avatar(prefab_id, name, param)
+        except (ValueError, OSError, Conflict):
+            self.entity_call("OnCreateAvatarResult", 1, 0)
+            return
         self.entity_call("OnCreateAvatarResult", 0, roleid)
         self.avatar_login(roleid)
 
@@ -1304,25 +1303,24 @@ RPC_NAMES.update({rpc_index(n[3:].replace("__", ".")): n[3:].replace("__", ".")
                   for n in dir(GateSession) if n.startswith("cs_")})  # dir: with those of Prologue
 
 
-class GateDb:
-    """The emulator's saved state (characters), a JSON file in runtime/."""
-    def __init__(self, path):
-        self.path = path
-        self.data = {"avatars": {}}
-        if os.path.exists(path):
-            self.data = json.load(open(path, encoding="utf-8"))
+class GateDb(CharacterStore):
+    """Keep the current creation and roster logic over one shared file."""
 
-    def save(self):
-        tmp = self.path + ".tmp"
-        with open(tmp, "w", encoding="utf-8") as f:
-            json.dump(self.data, f, indent=1)
-        os.replace(tmp, self.path)
+    def __init__(self, path):
+        super().__init__(path, native_levels=lambda: rewards.team_levels())
 
     def avatars(self):
         for a in self.data["avatars"].values():
             # LoginManager.UploadLoginInfo reads pub_info["teamLevel"/"region"/"name"/"lastOnline"]
-            a.setdefault("pub_info", {"teamLevel": 1, "region": 0, "name": a.get("name", ""),
-                                      "lastOnline": int(time.time())})
+            team = self.data.get("team_progress", {}).get(a["roleid"])
+            info = a.setdefault("pub_info", {})
+            info.setdefault("teamLevel", a.get("teamLevel", 1))
+            info.setdefault("region", a.get("region", 0))
+            info.setdefault("name", a.get("name", ""))
+            info.setdefault("lastOnline", int(time.time()))
+            if team is not None:
+                a.setdefault("teamLevel", info["teamLevel"])
+                a.setdefault("teamExp", team["xp"])
             # OnUnDoneAvatarLogin opens the role screen with these (body type 0 or 1; the other two
             # are what client 1.4 picks for body type 0)
             for key, default in ("bodyType", 0), ("voice", 2), ("pronoun", 2):
@@ -1341,9 +1339,51 @@ class GateDb:
             self.add_avatar({"roleid": str(new_roleid()), "name": "",
                              "login_step": LOGIN_STEP_M1 if PROLOGUE else LOGIN_STEP_M2DONE})
 
+    def create_avatar(self, prefab_id, name, param):
+        """Only an explicit pending slot can be completed. A retry must not allocate a new role."""
+        if type(param) is not dict:
+            raise ValueError("Invalid character details")
+        details = param.copy()
+        uid = details.pop("uid", None)
+        if uid is None or (type(uid) in (int, str) and uid in (0, "0", "")):
+            roleid = new_roleid()
+            if str(roleid) in self.data["avatars"]:
+                raise ValueError("Duplicate character ID")
+        else:
+            role = str(uid)
+            if (type(uid) not in (int, str) or not role.isascii() or not role.isdecimal()
+                    or len(role) > 19 or role.startswith("0") or int(role) > 0x7fffffffffffffff
+                    or self.data["avatars"].get(role, {}).get("login_step") != LOGIN_STEP_M2DONE):
+                raise ValueError("Unknown or finished character slot")
+            roleid = int(role)
+        details.update(roleid=str(roleid), name=name, prefabID=prefab_id, login_step=LOGIN_STEP_DONE,
+                       tutorial_complete=False, first_game=True, createTime=int(time.time()))
+        self.add_avatar(details)
+        return roleid
+
     def add_avatar(self, avatar):
-        self.data["avatars"][avatar["roleid"]] = avatar
-        self.save()
+        role = avatar["roleid"]
+        if role not in self.data["avatars"]:
+            return self.profile.register(role, avatar=avatar)
+
+        # Creation can complete an existing slot. Preserve everything already
+        # earned in the prologue and reject any other attempt to reuse an ID.
+        def finish(draft):
+            saved = draft.system("avatar")
+            if saved.get("login_step") != LOGIN_STEP_M2DONE or avatar.get("login_step") != LOGIN_STEP_DONE:
+                raise ValueError("Character slot is no longer pending")
+            for key, value in avatar.items():
+                if key in ("name", "prefabID", "bodyType", "voice", "pronoun", "region", "login_step"):
+                    saved[key] = value
+                else:
+                    saved.setdefault(key, value)
+            info = saved.setdefault("pub_info", {})
+            for key in ("name", "bodyType", "voice", "pronoun", "region"):
+                if key in saved:
+                    info[key] = saved[key]
+            return True
+
+        return self.profile.transact(role, finish)
 
 
 DB = GateDb(os.environ.get("DRGATE_DB", os.path.join(os.path.dirname(os.path.abspath(__file__)), "..",
