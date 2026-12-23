@@ -96,12 +96,18 @@ class Characters:
         profile = getattr(gate.DB, "profile", None)
         if hasattr(profile, "transact"):
             # The shared profile exposes both representations of this choice.
+            target = int(role[1:])
+
             def choose(draft):
                 draft.system("avatar")["role"] = role
-                draft.system("play")["character"] = int(role[1:])
+                draft.system("play")["character"] = target
                 return True
 
-            return profile.transact(avatar["roleid"], choose)
+            if profile.transact(avatar["roleid"], choose):
+                return True
+            if avatar.get("role") == role and hasattr(profile, "read"):
+                return profile.read(avatar["roleid"]).system("play").get("character") == target
+            return False
 
         present, previous = "role" in avatar, avatar.get("role")
         avatar["role"] = role
@@ -161,29 +167,56 @@ class Characters:
     def _save_equips(self, updates, slot):
         """Persist weapon slot assignments before changing the live roster or client."""
         avatar = self.session.avatar
+        saved_updates = tuple((other, "" if mine is None else mine) for other, mine in updates)
 
         def apply(equips):
-            for other, mine in updates:
-                equips.setdefault(other, {})[slot] = mine if mine is not None else ""
+            for other, value in saved_updates:
+                slots = equips.get(other)
+                if not isinstance(slots, dict):
+                    slots = equips[other] = {}
+                slots[slot] = value
 
         profile = getattr(gate.DB, "profile", None)
         if hasattr(profile, "transact"):
             def commit(draft):
-                apply(draft.system("avatar").setdefault("equips", {}))
+                saved = draft.system("avatar")
+                equips = saved.get("equips")
+                if not isinstance(equips, dict):
+                    equips = saved["equips"] = {}
+                apply(equips)
                 return True
 
-            return profile.transact(avatar["roleid"], commit)
+            if profile.transact(avatar["roleid"], commit):
+                return True
+            equips = avatar.get("equips")
+            return isinstance(equips, dict) and all(
+                isinstance(equips.get(other), dict) and equips[other].get(slot) == value
+                for other, value in saved_updates
+            )
 
         present = "equips" in avatar
-        previous = {r: dict(slots) for r, slots in avatar.get("equips", {}).items() if isinstance(slots, dict)}
-        apply(avatar.setdefault("equips", {}))
+        existing = avatar.get("equips")
+        if isinstance(existing, dict):
+            previous = {other: (dict(existing[other]) if isinstance(existing[other], dict) else existing[other])
+                        for other, _ in saved_updates if other in existing}
+            missing = [other for other, _ in saved_updates if other not in existing]
+            equips = existing
+        else:
+            previous = existing
+            missing = None
+            equips = avatar["equips"] = {}
+        apply(equips)
         try:
             gate.DB.save()
         except Exception:
-            if present:
+            if not present:
+                avatar.pop("equips", None)
+            elif missing is None:
                 avatar["equips"] = previous
             else:
-                avatar.pop("equips", None)
+                for other in missing:
+                    equips.pop(other, None)
+                equips.update(previous)
             raise
         return True
 
@@ -196,10 +229,12 @@ class Characters:
         others = [r for r, worn in self.equips.items() if r != role and worn.get(slot) == uid]
         if old == uid and not others:
             return
-        updates = ((role, uid), *((r, old) for r in others))
+        updates = ((role, uid), *((r, old if i == 0 and old != uid else None) for i, r in enumerate(others)))
         if not self._save_equips(updates, slot):
             return
         for other, mine in updates:
+            if other == role and old == uid:
+                continue
             if mine is None:
                 self.equips[other].pop(slot, None)
             else:
@@ -225,5 +260,5 @@ class Characters:
                             and not combat.table("SpaceData").get(str(session.spaceno), {}).get("NonCombatArea")):
                         session.arm()
                         session.draw(slot)
-            session.entity_call("Role.SwitchRoleEquip", other, slot, uid if mine == old else old, mine, eid=me)
+            session.entity_call("Role.SwitchRoleEquip", other, slot, old if other == role else uid, mine, eid=me)
         session.quests.event("ChangeEquip", itemID=rewards.item_of("weapons", session.weapons[uid]))

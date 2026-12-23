@@ -311,6 +311,66 @@ class CharacterSlotTest(unittest.TestCase):
             self.actor.entity_call.assert_not_called()
             self.actor.quests.event.assert_not_called()
 
+    def test_duplicate_carriers_clear_extra_holders_without_recreating_duplicates(self):
+        # Legacy duplicate: h41, h42 and h44 all hold "a". Equipping "a" on h42 clears h41 and h44.
+        self.chars.equips["h42"]["kinetic"] = "a"
+        self.chars.equips["h44"]["kinetic"] = "a"
+        self.actor.ammo = {"kinetic": ("a", "A"), "energy": ("b", "B")}
+        self.actor.slot = self.view["Weapon_usingSlot"] = "kinetic"
+        self.chars.equip("h42", "kinetic", "a")
+        self.assertEqual(self.chars.equips["h42"], {"kinetic": "a"})
+        self.assertEqual(self.chars.equips["h41"], {"energy": "b"})
+        self.assertEqual(self.chars.equips["h44"], {})
+        self.assertEqual(self.actor.avatar["equips"],
+                         {"h42": {"kinetic": "a"}, "h41": {"kinetic": ""}, "h44": {"kinetic": ""}})
+        # Triple duplicate swap: only the first prior holder receives h42's previous weapon "c".
+        self.chars.equips["h41"]["kinetic"] = "a"
+        self.chars.equips["h44"]["kinetic"] = "a"
+        self.chars.equips["h42"]["kinetic"] = "c"
+        self.actor.entity_call.reset_mock()
+        self.chars.equip("h42", "kinetic", "a")
+        self.assertEqual(self.chars.equips["h42"], {"kinetic": "a"})
+        self.assertEqual(self.chars.equips["h41"], {"kinetic": "c", "energy": "b"})
+        self.assertEqual(self.chars.equips["h44"], {})
+        self.assertEqual(
+            [c.args for c in self.actor.entity_call.call_args_list],
+            [("Role.SwitchRoleEquip", "h42", "kinetic", "c", "a"),
+             ("Role.SwitchRoleEquip", "h41", "kinetic", "a", "c"),
+             ("Role.SwitchRoleEquip", "h44", "kinetic", "a", None)],
+        )
+
+    def test_switch_and_equip_succeed_when_profile_already_matches_disk(self):
+        with tempfile.TemporaryDirectory() as folder:
+            disk = Path(folder) / "gate_db.json"
+            store = CharacterStore(disk)
+            store.add_avatar({"roleid": "11", "role": "h41",
+                              "equips": {"h43": {"kinetic": "a"}, "h41": {"kinetic": ""}}})
+            store.profile.transact("11", lambda d: (d.system("play").__setitem__("character", 41), True)[1])
+            self.gate.DB = store
+            self.actor.avatar = store.avatars()["11"]
+            # Simulates DRGATE_RELIQUARY=42 login when disk already holds role=h41, character=41.
+            self.chars.role = "h42"
+            self.chars.wear()
+            before = disk.read_bytes()
+            self.chars.take("h41")
+            self.assertEqual(self.chars.role, "h41")
+            self.assertEqual(disk.read_bytes(), before)
+            # Equip when disk already holds the exact target assignments must still apply locally.
+            self.chars.equip("h43", "kinetic", "a")
+            self.assertEqual(self.chars.equips["h43"], {"kinetic": "a"})
+            self.assertEqual(self.chars.equips["h41"], {"energy": "b"})
+            self.assertEqual(disk.read_bytes(), before)
+
+    def test_malformed_saved_equips_recovers_and_rolls_back_cleanly(self):
+        self.actor.avatar["equips"] = {"h41": None, "h42": {"kinetic": "c"}}
+        self.save.side_effect = OSError("disk full")
+        with self.assertRaises(OSError):
+            self.chars.equip("h42", "kinetic", "a")
+        self.assertEqual(self.actor.avatar["equips"], {"h41": None, "h42": {"kinetic": "c"}})
+        self.save.side_effect = None
+        self.chars.equip("h42", "kinetic", "a")
+        self.assertEqual(self.actor.avatar["equips"], {"h42": {"kinetic": "a"}, "h41": {"kinetic": "c"}})
+
 
 if __name__ == "__main__":
     unittest.main()
