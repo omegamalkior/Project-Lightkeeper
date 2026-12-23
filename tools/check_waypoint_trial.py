@@ -37,6 +37,15 @@ def require(condition, message):
         raise AssertionError(message)
 
 
+def shows_range(text, target, distance):
+    """Check the one target/range pair, ignoring the optional direction column."""
+    if text.count("away") != 1:
+        return False
+    expected = [target, f"{distance:.1f} away"]
+    return any([field.strip() for field in line.split("|", 2)[:2]] == expected
+               for line in text.splitlines())
+
+
 def run(mission, walk, folder):
     # Two placements share a label. The final two steps share one placement.
     start = mission.Point((0, 0, 0), 3, "Start")
@@ -75,8 +84,7 @@ def run(mission, walk, folder):
     player.position = start.xyz
     require(player.interact(0), "arrive")
     require(not player.interact(0) and db.writes == 2, "late step must not advance")
-    require("12.0 away" in player.prompt()[1], "first distance")
-    require("Guide" in player.prompt()[1], "first placement")
+    require(shows_range(player.prompt()[1], near.name, 12), "first placement and distance")
     print("PASS acceptance, missing position, distance and stale advance")
 
     def check_reach(step, point):
@@ -86,7 +94,9 @@ def run(mission, walk, folder):
             probe, _ = open_panel(copy.deepcopy(db.data))
             x, y, z = point.xyz
             probe.position = (x + distance, y, z)
-            offered = probe.prompt()[0] is not None
+            action = probe.prompt()[0]
+            offered = action is not None
+            require(not offered or action == (step, 0), "wrong interaction for current step")
             accepted = probe.interact(step)
             if offered != accepted:
                 mismatches.append((distance, offered, accepted))
@@ -100,12 +110,11 @@ def run(mission, walk, folder):
 
     player.position = near.xyz
     require(player.prompt()[0] == (1, 0) and player.interact(1), "near placement")
-    require("4.0 away" in player.prompt()[1], "target must change immediately")
-    require("Agent" in player.prompt()[1], "next target")
+    require(shows_range(player.prompt()[1], other.name, 4), "target must change immediately")
     check_reach(2, other)
     before = player.prompt()
     player.position = (12, 2, 0)
-    require("2.0 away" in player.prompt()[1], "movement must update distance")
+    require(shows_range(player.prompt()[1], other.name, 2), "movement must update distance")
     player.position = near.xyz
     require(player.prompt() == before and db.writes == 3, "pure repeated refresh")
     player.position = None
@@ -123,6 +132,20 @@ def run(mission, walk, folder):
            "old local distance cleared upon notification of a different scene")
     print("  prior prompt unchanged =", original == changed.prompt())
 
+    # A player four units away had no action to clear. Leave again while in reach.
+    ready, separate = open_panel(copy.deepcopy(db.data))
+    ready.position = other.xyz
+    require(ready.prompt()[0] == (2, 0), "action before leaving scene")
+    writes = separate.writes
+    ready.entity_call("OnTeleportIn", 999999, None, (0, 0, 0), eid=1)
+    require(ready.scene == 999999, "scene change did not reach test double")
+    action = ready.prompt()[0]
+    advanced = ready.interact(2)
+    writes = separate.writes - writes
+    assess(action is None and not advanced and writes == 0,
+           "leaving a scene while in reach clears the action and prevents a write")
+    print("  after departure: action, advanced, writes:", action, advanced, writes)
+
     saved = json.dumps(db.data)
     stranger, _ = open_panel(json.loads(saved), "second")
     require(not stranger.progress(), "role isolation")
@@ -136,8 +159,7 @@ def run(mission, walk, folder):
 
     player.position = other.xyz
     require(player.interact(2), "middle placement")
-    require("30.0 away" in player.prompt()[1], "wrong same-name placement")
-    require("Guide" in player.prompt()[1], "second placement")
+    require(shows_range(player.prompt()[1], far.name, 30), "wrong same-name placement")
     player.position = far.xyz
     require(player.interact(3) and player.prompt()[0] == (4, 0),
             "a repeated location is still a distinct step")

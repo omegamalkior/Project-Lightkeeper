@@ -100,6 +100,31 @@ class OrderingTests(unittest.TestCase):
         self.view.receive(second, 2, sample(43))
         self.expect("join", 43)
 
+    def test_reselect_same_objective_before_fresh_position(self):
+        # Use explicit indices as supplied by the current journal on restoration.
+        restored = fixture.book()
+        restored[fixture.TASK]["nodeMap"]["talk"]["idx"] = 2
+        restored[fixture.TASK]["currentNodeIdxs"] = [2]
+        self.view.receive(self.first, 9, sample(10))
+        self.expect("talk", 10)
+        second = self.view.select(fixture.book("join", done=(2,)))
+        self.view.receive(second, 1, sample(20))
+        self.expect("join", 20)
+
+        # Return to the same scene, objective and placement with a fresh subscription.
+        current = self.view.select(restored)
+        for stale in (self.first, second):
+            self.view.receive(stale, 100, sample(11))
+            self.assertIsNone(self.view.marker)
+        self.view.receive(current, 0, sample(30))
+        self.view.receive(self.first, 103, {})
+        self.expect("talk", 30)
+        self.view.receive(current, 1, {})
+        self.view.receive(current, 1, sample(33))
+        self.assertIsNone(self.view.marker)
+        self.view.receive(current, 2, sample(35))
+        self.expect("talk", 35)
+
     def test_equal_sequence(self):
         self.view.receive(self.first, 2, sample(42))
         self.view.receive(self.first, 2, sample(42))
