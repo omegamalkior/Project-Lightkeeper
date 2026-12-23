@@ -80,6 +80,13 @@ jobs:
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
           if (!(Test-Path server/tests/test_mpack.py)) { throw 'Missing format regression suite' }
           python -I -m unittest discover -s server/tests -p 'test_*.py' -v
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          python -I -B tools/check_environment_outcomes.py --self-test
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          python -I -B tools/check_animation_transitions.py --self-test
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          python -E -s -B -m unittest tools.test_weather_cues
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
       - name: Save tested loader
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
