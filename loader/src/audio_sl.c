@@ -43,6 +43,7 @@ struct sl_obj {
     WAVEHDR hdr[NBUF];
     size_t cap[NBUF];
     int head, count;
+    uint32_t play_index;  // completed buffers since Clear, independent of the ring slot
     uint32_t lengths[NBUF];  // silent playback never reuses headers still owned by a failed device
     bool failed;
     uint64_t due_us;
@@ -77,7 +78,10 @@ static void player_drain(sl_obj *o, bool callbacks) {
             waveOutUnprepareHeader(o->wo, h, sizeof *h);
             h->dwFlags = 0;
         }
-        o->played_bytes += o->lengths[o->head];
+        if (callbacks) {
+            o->played_bytes += o->lengths[o->head];
+            o->play_index++;
+        }
         o->head = (o->head + 1) % NBUF;
         o->count--;
         o->scheduled = false;
@@ -130,15 +134,19 @@ static DWORD WINAPI player_thread(void *p) {
     return 0;
 }
 static void player_reset(sl_obj *o) {  // drop everything queued without callbacks
-    InterlockedExchange(&o->mute_cb, 1);
     EnterCriticalSection(&o->lock);
+    InterlockedExchange(&o->mute_cb, 1);
+    // Reset also marks discarded headers DONE. Collect real completions first.
+    player_drain(o, true);
     if (o->wo && !o->failed) waveOutReset(o->wo);
     o->due_us = 0;
     o->scheduled = false;
     player_drain(o, false);  // recursive critical section, no callbacks during reset
+    o->play_index = 0;
+    if (o->play_state != 3) o->played_bytes = 0;
     if (o->wo && !o->failed && o->play_state != 3) waveOutPause(o->wo);
-    LeaveCriticalSection(&o->lock);
     InterlockedExchange(&o->mute_cb, 0);
+    LeaveCriticalSection(&o->lock);
 }
 
 static SYSV SLresult play_SetPlayState(void *self, uint32_t st) {
@@ -148,7 +156,7 @@ static SYSV SLresult play_SetPlayState(void *self, uint32_t st) {
     if (st == o->play_state) { LeaveCriticalSection(&o->lock); return SL_OK; }
     LOGD("audio: player %p state %u -> %u", (void *)o, o->play_state, st);
     o->play_state = st;
-    if (st == 1) { player_reset(o); o->played_bytes = 0; }
+    if (st == 1) player_reset(o);
     else if (o->wo && !o->failed) {
         if (st == 2) waveOutPause(o->wo);
         else waveOutRestart(o->wo);
@@ -164,7 +172,9 @@ static SYSV SLresult play_GetPlayState(void *self, uint32_t *st) { *st = OBJ(sel
 static SYSV SLresult play_GetDuration(void *self, uint32_t *ms) { *ms = 0xFFFFFFFF; return SL_OK; }  // unknown
 static SYSV SLresult play_GetPosition(void *self, uint32_t *ms) {
     sl_obj *o = OBJ(self);
+    EnterCriticalSection(&o->lock);
     *ms = o->bytes_per_sec ? (uint32_t)(o->played_bytes * 1000 / o->bytes_per_sec) : 0;
+    LeaveCriticalSection(&o->lock);
     return SL_OK;
 }
 static const void *g_play_vt[] = {
@@ -223,8 +233,10 @@ static SYSV SLresult bq_Enqueue(void *self, const void *buf, uint32_t size) {
 static SYSV SLresult bq_Clear(void *self) { player_reset(OBJ(self)); return SL_OK; }
 static SYSV SLresult bq_GetState(void *self, uint32_t *state) {  // {count, playIndex}
     sl_obj *o = OBJ(self);
+    EnterCriticalSection(&o->lock);
     state[0] = (uint32_t)o->count;
-    state[1] = (uint32_t)o->head;
+    state[1] = o->play_index;
+    LeaveCriticalSection(&o->lock);
     return SL_OK;
 }
 static SYSV SLresult bq_RegisterCallback(void *self, bq_callback cb, void *ctx) {
