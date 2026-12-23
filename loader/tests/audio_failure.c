@@ -39,6 +39,7 @@ static MMRESULT mock_reset(HWAVEOUT device) { resets++; return MMSYSERR_NOERROR;
 #include "../src/audio_sl.c"
 
 int g_log_level;
+options_t g_opt;
 void *shim_lookup(const char *name) { return NULL; }
 void log_msg(int level, const char *tag, const char *fmt, ...) {}
 

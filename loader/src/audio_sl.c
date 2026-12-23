@@ -316,15 +316,19 @@ static SYSV SLresult eng_CreateAudioPlayer(void *self, void **out, const sl_data
     o->bytes_per_sec = wf.nAvgBytesPerSec;
     o->pcm16 = bits == 16 && !is_float;
     o->ev = CreateEventW(NULL, FALSE, FALSE, NULL);
-    MMRESULT r = waveOutOpen(&o->wo, WAVE_MAPPER, &wf, (DWORD_PTR)o->ev, 0, CALLBACK_EVENT);
-    if (r != MMSYSERR_NOERROR) {
-        LOGW("audio: waveOutOpen failed (%u): playing silently", r);
+    if (g_opt.silent_audio) {
         o->wo = NULL;
-    } else waveOutPause(o->wo);  // OpenSL players start stopped: buffers wait for SetPlayState(PLAYING)
+    } else {
+        MMRESULT r = waveOutOpen(&o->wo, WAVE_MAPPER, &wf, (DWORD_PTR)o->ev, 0, CALLBACK_EVENT);
+        if (r != MMSYSERR_NOERROR) {
+            LOGW("audio: waveOutOpen failed (%u): playing silently", r);
+            o->wo = NULL;
+        } else waveOutPause(o->wo);  // OpenSL players start stopped: buffers wait for SetPlayState(PLAYING)
+    }
     // game code runs in the callback: give the thread a committed stack like the game's own threads
     o->thread = CreateThread(NULL, 4 * 1024 * 1024, player_thread, o, 0, NULL);
     LOGI("audio: player %p: %u Hz, %u ch, %u-bit %s%s", (void *)o, rate, channels, bits, is_float ? "float" : "PCM",
-         o->wo ? "" : " (no device)");
+         o->wo ? "" : (g_opt.silent_audio ? " (silent)" : " (no device)"));
     *out = &o->obj;
     return SL_OK;
 }

@@ -22,7 +22,7 @@ static void usage(void) {
     fprintf(stderr,
             "drloader --lib-dir <dir> --data-root <dir> [--dump-root <dir>] [--apk base.apk] [--strict] [--trace-fs]\n"
             "         [--log-level 0-4] [--no-init] [--no-run] [--run-seconds N (0 = until closed)]\n"
-            "         [--width W] [--height H] [--fullscreen] [--touch-keys] [lib.so ...]\n"
+            "         [--width W] [--height H] [--fullscreen] [--touch-keys] [--silent-audio] [lib.so ...]\n"
             "  default libraries: libNgSocialNet.so libGame.so (dependencies first)\n");
 }
 
@@ -61,6 +61,7 @@ int main(int argc, char **argv) {
         else if (!strcmp(argv[i], "--vk-layers")) { extern bool g_vk_keep_layers; g_vk_keep_layers = true; }
         else if (!strcmp(argv[i], "--trace-vk")) { extern unsigned char g_vk_trace; g_vk_trace = 1; }
         else if (!strcmp(argv[i], "--server") && i + 1 < argc) { extern int g_net_server_port; g_net_server_port = atoi(argv[++i]); }
+        else if (!strcmp(argv[i], "--silent-audio")) g_opt.silent_audio = true;
         else if (!strcmp(argv[i], "--test-audio")) { int audio_selftest(void); return audio_selftest(); }
         else if (!strcmp(argv[i], "--pad")) {
             bool input_pad_add(const char *spec);

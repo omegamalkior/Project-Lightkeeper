@@ -31,6 +31,7 @@ typedef struct {
     char apk_path[1024];    // the game's base.apk (assets)
     bool strict;            // abort on the first call to an unimplemented import
     bool trace_fs;          // log every path the game touches
+    bool silent_audio;      // skip waveOutOpen and pace OpenSL callbacks silently
 } options_t;
 extern options_t g_opt;
 
