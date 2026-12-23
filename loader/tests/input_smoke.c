@@ -6,6 +6,7 @@ int g_log_level;
 // The input module also links the controller polling path. This isolated
 // queue test must never start polling or reach a real window or controller.
 void *window_hwnd(void) { abort(); }
+void window_size(int *w, int *h) { abort(); }
 bool gamepad_connect(int pad) { abort(); }
 void gamepad_disconnect(int pad) { abort(); }
 void log_msg(int level, const char *tag, const char *fmt, ...) {}
