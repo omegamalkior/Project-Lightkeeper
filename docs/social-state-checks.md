@@ -119,7 +119,7 @@ between the pair. Existing membership stays independent. Joining clears
 other invitations. Demotion, departure and changes of owner invalidate
 affected invitations. Each role belongs to at most one clan.
 
-Run `python -B -m unittest discover -s server/tests -p test_social.py -v`.
+Run `python -I -B -m unittest discover -s server/tests -p test_social.py -v`.
 The tests use disposable databases and launch separate Python processes
 for persistence checks. They cover the relationships and ranks below.
 Contribution tracking, messaging, payouts and live gameplay are outside

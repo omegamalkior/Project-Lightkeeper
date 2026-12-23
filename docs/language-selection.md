@@ -36,7 +36,7 @@ preference handling still need testing with matching installed resources.
 
 ## Offline loader regression
 
-Run `python loader/tests/language_restart.py build/loader/drloader.exe`
+Run `python -I -B loader/tests/language_restart.py build/loader/drloader.exe`
 after building. Each check starts a new loader process with a temporary
 profile and exits before loading any game data.
 

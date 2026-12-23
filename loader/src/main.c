@@ -22,11 +22,12 @@ void window_set_event_root(const char *root);
 
 static void usage(void) {
     fprintf(stderr,
-            "drloader --lib-dir <dir> --data-root <dir> [--dump-root <dir>] [--apk base.apk] [--strict] [--trace-fs]\n"
-            "         [--show-events]\n"
+            "drloader --lib-dir <dir> --data-root <dir> [--dump-root <dir>] [--apk base.apk] [--server PORT]\n"
+            "         [--strict] [--trace-fs] [--show-events]\n"
             "         [--log-level 0-4] [--no-init] [--no-run] [--run-seconds N (0 = until closed)]\n"
             "         [--language en|ja|cn|hk|es_la] [--available-languages CODE,...] [--show-language]\n"
             "         [--width W] [--height H] [--fullscreen] [--touch-keys] [--silent-audio] [lib.so ...]\n"
+            "drloader --data-root <dir> --show-language [--language en|ja|cn|hk|es_la] [--available-languages CODE,...]\n"
             "drloader --test-audio [--silent-audio]\n"
             "  default libraries: libNgSocialNet.so libGame.so (dependencies first)\n");
 }

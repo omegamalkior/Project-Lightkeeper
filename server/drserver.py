@@ -8,7 +8,7 @@ For now the emulator records what arrives:
   - plain HTTP: the request line, headers and body, answered with 404
 The log (runtime/server.log) may contain session data from the game: keep it private.
 
-Run: tools\\venv\\Scripts\\python.exe -I server\\drserver.py [--port 47000] [--log runtime\\server.log]
+Run: tools\\venv\\Scripts\\python.exe -I server\\drserver.py [--port 47000] [--log runtime\\server.log] [--events FILE]
 """
 import argparse
 import asyncio
@@ -247,12 +247,16 @@ def cdn_file(host, path):
     if (not isinstance(host, str) or not isinstance(path, str)
             or not host.strip(" .") or "/" in host or "\\" in host or ":" in host or "\x00" in host):
         return None
+    host_l = host.lower()
+    if host_l == "drloader.local":
+        return None
     segs = _safe_rel(path.lstrip("/"))
     if segs is not None:
-        f = _confined_file(CONTENT_DIR, host, *segs)
+        f = _confined_file(CONTENT_DIR, host_l, *segs)
         if f is not None:
             return f
-    if host.endswith(".update.easebar.com") and path.startswith("/pl/Global_"):
+    if (host_l.endswith(".update.easebar.com") and len(host_l) > len(".update.easebar.com")
+            and not host_l.startswith(".") and path.startswith("/pl/Global_")):
         suffix = path[len("/pl/Global_"):]
         if suffix and not suffix.startswith("/"):
             segs = _safe_rel(suffix)
@@ -456,10 +460,9 @@ async def main():
     ap.add_argument("--log", default="runtime/server.log")
     a = ap.parse_args()
     global PKI
-    directory = None
-    if a.events is not None:
-        directory = Path(a.log).resolve().parent
-        directory.mkdir(parents=True, exist_ok=True)
+    log_dir = Path(a.log).resolve().parent
+    log_dir.mkdir(parents=True, exist_ok=True)
+    directory = log_dir if a.events is not None else None
     LOG = open(a.log, "a", encoding="utf-8")
     PKI = Pki(os.path.join(os.path.dirname(os.path.abspath(a.log)), "server_pki"))
     # The game's OpenSSL reads the default CA file /usr/local/ssl/cert.pem, which drloader maps to

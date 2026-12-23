@@ -30,11 +30,14 @@ class ViperFallbackTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             override_dir = Path(tmp) / "g108na.update.easebar.com"
             override_dir.mkdir(parents=True)
-            custom = b"America 1 1 Custom 6001 publish_gb 127.0.0.1:4502:1:1:11 America"
+            # Non-routable RFC 5737 TEST-NET-2 IP: raw 127.x.x.x is skipped by shim_net.c.
+            custom = b"America 1 1 Custom 6001 publish_gb 198.51.100.1:4502:1:1:11 America"
             (override_dir / "viper.txt").write_bytes(custom)
             with patch.object(drserver, "CONTENT_DIR", tmp):
                 res = drserver.route("g108na.update.easebar.com", "GET", "/viper.txt", {}, b"")
+                res_upper = drserver.route("G108NA.UPDATE.EASEBAR.COM", "GET", "/viper.txt", {}, b"")
         self.assertEqual(res, (200, "application/octet-stream", custom))
+        self.assertEqual(res_upper, (200, "application/octet-stream", custom))
 
     def test_non_matching_host_or_method_not_intercepted(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -62,6 +65,30 @@ class ViperFallbackTests(unittest.TestCase):
 
     def test_fallback_gate_ip_recognized_as_gate(self):
         self.assertTrue(drserver.is_gate("192.0.2.1", 4502))
+
+    def test_server_content_cannot_shadow_drloader_local(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            dl_dir = Path(tmp) / "drloader.local"
+            dl_dir.mkdir(parents=True)
+            (dl_dir / "gate-login-key").write_bytes(b"FAKE_KEY")
+            fake_key = type("K", (), {"pem": b"REAL_PEM"})()
+            with patch.object(drserver, "CONTENT_DIR", tmp), patch.object(drserver.gate, "LOGIN_KEY", fake_key):
+                res = drserver.route("drloader.local", "GET", "/gate-login-key", {}, b"")
+                res_upper = drserver.route("DRLOADER.LOCAL", "GET", "/gate-login-key", {}, b"")
+        self.assertEqual(res, (200, "application/x-pem-file", b"REAL_PEM"))
+        self.assertEqual(res_upper, (200, "application/x-pem-file", b"REAL_PEM"))
+
+    def test_case_insensitive_dump_patch_lookup(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            content = root / "server_content"
+            dump_patch = root / "dump_patch"
+            content.mkdir()
+            dump_patch.mkdir()
+            (dump_patch / "patchlist.txt").write_bytes(b"DUMP_PATCH_OK")
+            with patch.object(drserver, "CONTENT_DIR", str(content)), patch.object(drserver, "DUMP_PATCH_DIR", str(dump_patch)):
+                res_patch = drserver.route("G108NA.UPDATE.EASEBAR.COM", "GET", "/pl/Global_patchlist.txt", {}, b"")
+        self.assertEqual(res_patch, (200, "application/octet-stream", b"DUMP_PATCH_OK"))
 
 
 if __name__ == "__main__":

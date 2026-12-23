@@ -1,5 +1,6 @@
 # Builds and runs drloader against the dumped game libraries.
-# Usage:  .\run.ps1 [extra drloader arguments, e.g. --log-level 3 --trace-fs --strict --no-init]
+# Usage:  .\run.ps1 [--language-patch <dir>] [extra drloader arguments, e.g. --server 47000 --silent-audio --show-events --language ja]
+#         Set $env:LIGHTKEEPER_ROLE = '<roleid>' before launch to enable the F7 Social overlay.
 $ErrorActionPreference = 'Stop'
 $root = Split-Path $PSScriptRoot -Parent  # the repository root
 # Check a single complete patch directory afresh. Never persist its path or the list.
