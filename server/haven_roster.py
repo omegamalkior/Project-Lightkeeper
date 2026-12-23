@@ -1,6 +1,26 @@
 """Local Haven membership and accepted movement samples. No I/O. -A"""
 from dataclasses import dataclass, field
-import math
+
+_NUM = (int, float)
+_MAX_COORD = 1e7
+_MAX_FLOAT32 = 3.4028234e38
+_U32 = 0xffffffff
+_HALF_U32 = 0x80000000
+_APPEARANCE_KEYS = (
+    "uid", "name", "charid", "level", "bodyType", "pronoun", "voice",
+    "hp", "maxhp", "shield", "maxshield", "Reliquary_nowReliquaryID", "Role_roleID",
+)
+
+
+def _valid_pos(position):
+    if not isinstance(position, (tuple, list)) or len(position) != 3:
+        return None
+    x, y, z = position
+    if (type(x) in _NUM and abs(x) <= _MAX_COORD
+            and type(y) in _NUM and abs(y) <= _MAX_COORD
+            and type(z) in _NUM and abs(z) <= _MAX_COORD):
+        return (x, y, z)
+    return None
 
 
 def _world_loaded(player):
@@ -82,30 +102,34 @@ class Haven:
     @staticmethod
     def appearance(props):
         # Only project visible character data, never arbitrary local experiment fields.
-        keys = ("uid", "name", "charid", "level", "bodyType", "pronoun", "voice",
-                "hp", "maxhp", "shield", "maxshield", "Reliquary_nowReliquaryID", "Role_roleID")
-        return {k: props[k] for k in keys if k in props}
+        return {k: props[k] for k in _APPEARANCE_KEYS if k in props}
 
     def teleport(self, player, args):
-        if player.haven is not self or getattr(player, "_haven_retired", False) or not player._haven_avatar:
+        if (player.haven is not self or getattr(player, "_haven_retired", False)
+                or not player._haven_avatar or not isinstance(args, (tuple, list)) or len(args) < 3):
             return args
         eid, props = player._haven_avatar
         yaw = args[3] if len(args) > 3 else 0.
-        direction = (yaw if type(yaw) in (int, float) and abs(yaw) <= 3.4028234e38 else 0., 0., 0.)
+        direction = (yaw if type(yaw) in _NUM and abs(yaw) <= _MAX_FLOAT32 else 0., 0., 0.)
+        pos = _valid_pos(args[2]) if args[0] == 100101 else None
+        if args[0] == 100101 and pos is None:
+            return args
         current = player.haven_member
         if (current and current.ready and args[0] == 100101 and args[1] == self.space
                 and current.eid == eid and current.role == props["uid"]):
             # A reposition keeps the same visit. Keep both views until arrival.
-            current.reposition = (tuple(args[2]), direction)
+            current.reposition = (pos, direction)
             return args
         if current:
             self.leave(player, clear_view=True)
+            if player.haven_member is not None:
+                return args
             player._haven_avatar = (eid, props)
             player._haven_retired = False
         if args[0] != 100101:
             return args
         m = Member(player, props["uid"], eid, player.guids[eid],
-                   self.appearance(props), tuple(args[2]), self.clock())
+                   self.appearance(props), pos, self.clock() & _U32)
         if getattr(player, "space_id", None) == args[1] and getattr(player, "spaceno", None) == args[0]:
             # enter_space cleared the old population. The shared identifier alone
             # cannot tell that fresh visit from an in-place reposition.
@@ -197,25 +221,36 @@ class Haven:
         """Use the entry handle that accepted the sample. True permits normal gameplay updates."""
         if member is None or member.player.haven_member is not member or member.reposition is not None:
             return False
+        role = member.role
         if member.ready:
-            if self.members.get(member.role) is not member:
+            if self.members.get(role) is not member:
                 return False
-        elif self.pending.get(member.role) is not member:
+        elif self.pending.get(role) is not member:
             return False
         if stamp is not None:
-            if type(stamp) is not int or not 0 <= stamp <= 0xffffffff:
+            if type(stamp) is not int or not 0 <= stamp <= _U32:
                 return False
-            if member.last_stamp is not None and not 0 < (stamp - member.last_stamp) % 2**32 < 2**31:
+            last = member.last_stamp
+            if last is not None and not 0 < ((stamp - last) & _U32) < _HALF_U32:
                 return False
-        if (not isinstance(position, (tuple, list)) or len(position) != 3
-                or not all(type(v) in (int, float) and abs(v) <= 1e7 for v in position)):
+        if not isinstance(position, (tuple, list)) or len(position) != 3:
             return False
-        if (direction and isinstance(direction, (tuple, list)) and len(direction) <= 3
-                and all(type(v) in (int, float) and math.isfinite(v) for v in direction)):
-            member.direction = tuple(direction) + member.direction[len(direction):]
+        x, y, z = position
+        if not (type(x) in _NUM and abs(x) <= _MAX_COORD
+                and type(y) in _NUM and abs(y) <= _MAX_COORD
+                and type(z) in _NUM and abs(z) <= _MAX_COORD):
+            return False
+        if direction and isinstance(direction, (tuple, list)):
+            n = len(direction)
+            if n <= 3:
+                for v in direction:
+                    if type(v) not in _NUM or not abs(v) <= _MAX_FLOAT32:
+                        break
+                else:
+                    member.direction = tuple(direction) + member.direction[n:]
         if stamp is not None:
             member.last_stamp = stamp
-        member.position = tuple(position)
+        member.position = (x, y, z)
         if not member.ready:
             # A provisional local pose may be displayed on entry. It cannot save progress.
             member.buffered = True
@@ -223,12 +258,14 @@ class Haven:
         return self._notify(member)
 
     def _notify(self, member):
-        now = self.clock()
-        member.stamp = (now if 0 < (now - member.stamp) % 2**32 < 2**31
-                        else (member.stamp + 1) % 2**32)
+        now = self.clock() & _U32
+        stamp = member.stamp
+        member.stamp = now if 0 < ((now - stamp) & _U32) < _HALF_U32 else (stamp + 1) & _U32
+        role = member.role
+        owner = member.player
         for peer in self._active:
-            if peer.player.haven_member is peer and peer.visible.get(member.role) is member:
+            if peer is not member and peer.player.haven_member is peer and peer.visible.get(role) is member:
                 peer.player.move_peer(member)
-                if member.player.haven_member is not member:
+                if owner.haven_member is not member:
                     return False
         return True
