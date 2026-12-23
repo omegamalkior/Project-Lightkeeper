@@ -233,13 +233,12 @@ class Combat:
             # back to the last checkpoint of the mission, or to where no enemy saw him
             self.die(enemy, self.session.back or (self.session.enemies.safe, self.session.yaw))
 
-    def strength(self, uid, explosion, prefab_id, hit, share=1.0):
+    def strength(self, weapon_id, level, explosion, prefab_id, hit, share=1.0):
         """What a hit of the player's weapon costs an enemy, and whether it was a precise one. share: of a blow with a sword."""
-        weapon_id, level = (self.session.weapons[uid][key] for key in ("weaponID", "level"))
         _, bullet = weapon(weapon_id)
         amount = bullet.get("maxHitDamageMonster", 25.0) * better(weapon_id, level) * share
         if explosion:
-            return bullet.get("maxExplosiveDamageMonster", 0.0) * better(weapon_id, level) + amount, False
+            return bullet.get("maxExplosiveDamageMonster", 0.0) * better(weapon_id, level) * share, False
         near, far = bullet.get("hitRange", 0.0), bullet.get("maxDecayRange", 0.0)
         away = math.dist(self.session.position, hit.get(KEY_HIT_POS) or self.session.position)
         if near < far and away > near:  # CombatUtils._CalcWeaponHitDistanceRatio

@@ -10,6 +10,7 @@ import functools
 import json
 import math
 import os
+import random
 import time
 
 import abilities
@@ -22,6 +23,7 @@ KEY_ID, KEY_BULLET = 1, 14  # in a CMD_EFFECT: its number, which a CMD_HIT repea
 KEY_FROM, KEY_DIRECTION = 106, 107  # in the CMD_EFFECT of a blow that flies: a position and a unit vector
 KEY_SKILL = 10  # in a CMD_START
 KEY_SHOT = 210  # in a CMD_SKILL: the number of the shot
+KEY_BLAST = 71  # in a CMD_HIT: 1 the bullet itself, 2 its explosion. A grenade that lands on an enemy reports both
 KEY_TARGET_ID, KEY_HIT_POS, KEY_HIT_WEAK, KEY_HIT_RATIO, KEY_ELEMENT_TYPE, KEY_SOURCE_TYPE, KEY_IS_KILLED = \
     21, 27, 40, 51, 87, 103, 168
 STATE_SWITCH, STATE_DIE = 31, 50
@@ -35,24 +37,59 @@ JUMP_SKILL = 200002  # Const.DEFAULT_SKILL_DOUBLEJUMP_ID: the second jump, for e
 # kind it is (ReliquaryData.jumpType 901, 902, 903: 200006, 200005, 200004), but only this one gets the button to work
 FIRE_JUMP = 9  # UConst.FireTypeEnum.DOUBLE_JUMP
 HEALTH = {"hp": 250.0, "maxhp": 250.0, "shield": 500.0, "maxshield": 500.0}  # as in the recording
-HIT_DAMAGE = 25.0
-GRENADE, GRENADE_DAMAGE = 2210, 150.0  # the bullet of the launcher; the damages are ours, but the sword's is the recording's
+GRENADE = 2210  # the bullet of the launcher
 SWORD_DAMAGE, SWORD_REACH, SWORD_WIDTH = 276.0, 20.0, 2.5
 FIST_DAMAGE, FIST_REACH = 60.0, 4.0
 
-DREG, WRETCH, SHANK, VANDAL, WALKER = (
-    "Common_Fallen_Dreg_Pistol_Normal", "M1_Fallen_Wretch_Spear_Normal", "M1_Fallen_Shank_Normal_FastRun",
-    "Common_Fallen_Vandal_Rifle_Normal", "M1_Fallen_Walker_Multi_Parent_Base")
+DREG, WRETCH, SHANK, VANDAL, ELITE, WALKER = (
+    "Common_Fallen_Dreg_Pistol_Normal", "M1_Fallen_Wretch_Spear_Normal", "Common_Fallen_Shank_Pistol_Normal",
+    "Common_Fallen_Vandal_Rifle_Normal", "Common_Fallen_Vandal_Rifle_Elite", "M1_Fallen_Walker_Multi_Parent_Base")
 RIFLE, LAUNCHER = "aw01c01", "aw13c01"  # WeaponData: what the player finds on the way
 SWORD = "relic308"  # the same: the sword; it is in the hands only while an ability needs it
-BULLETS = {RIFLE: (37, 370), LAUNCHER: (5, 20)}  # in the magazine, in reserve
+BULLETS = {RIFLE: (37, 370), LAUNCHER: (6, 21)}  # in the magazine, in reserve
 MILITIA = {"n2224": (-532.3, 101.0, 713.6), "n2225": (-524.9, 101.2, 720.9), "n2226": (-521.2, 103.5, 726.0),
            "n2227": (-525.1, 101.2, 717.2), "n2228": (-529.1, 101.2, 715.5)}
+
+
+# Where the enemies of a post come from: the posts of the level script have it as an angle and a distance (capsuleModelBorn...).
+# For those that walk it is the floor of the door
+LEFT, RIGHT, SHUTTER, SIDE = (-471.5, 106.3, 586.0), (-526.0, 106.3, 585.5), (-538.3, 104.5, 759.5), (-571.7, 104.0, 731.7)
+DOORS = {(-498.6, 98.6, 553.4): (-472.9, 108.5, 587.3), (-499.9, 98.6, 556.6): (-524.8, 109.5, 587.2),
+         (-503.5, 98.9, 556.4): (-526.9, 108.8, 584.7), (-493.1, 99.1, 554.6): (-470.8, 108.0, 584.8),
+         (-491.0, 97.7, 559.2): (-472.9, 108.5, 587.3), (-499.1, 97.7, 555.9): (-524.8, 109.5, 587.2),
+         (-506.3, 97.7, 561.0): (-526.9, 108.8, 584.7), (-481.6, 104.3, 573.6): LEFT, (-483.3, 104.6, 576.0): LEFT,
+         (-480.8, 105.2, 579.8): LEFT, (-487.4, 105.5, 583.4): LEFT, (-538.2, 102.0, 726.0): (-561.3, 108.9, 731.8),
+         (-549.3, 103.0, 726.4): (-572.4, 110.0, 732.1), (-534.6, 104.6, 737.1): (-539.6, 110.0, 764.7),
+         (-557.2, 102.5, 732.7): SIDE, (-543.6, 102.7, 747.1): SHUTTER,
+         (-553.2, 103.8, 727.6): (-572.4, 110.0, 732.1), (-534.1, 105.6, 740.5): (-539.6, 110.0, 764.7)}
+
+
+def checkpoint(step):
+    """The checkpoint at a saved step, or the last one before it: STORY can have changed since the character was saved."""
+    return max(i for i, s in enumerate(STORY[:step + 1]) if "back" in s)
+
+
+def door(place):
+    """Where the enemy that belongs there comes from (a group stands around its post), or None: it is there already."""
+    near = min(DOORS, key=lambda post: math.dist(post, place))
+    if math.dist(near, place) > 2.5:
+        return None
+    x, y, z = DOORS[near]
+    return x + place[0] - near[0] + random.uniform(-0.7, 0.7), y, z + place[2] - near[2] + random.uniform(-0.7, 0.7)
+
+
+def some(number, prefab, place, yaw):
+    """A group: side by side, 1.5 m apart."""
+    x, y, z = place
+    across = [(i - (number - 1) / 2) * 1.5 for i in range(number)]
+    return [(prefab, (x + a * math.cos(math.radians(yaw)), y, z - a * math.sin(math.radians(yaw))), yaw) for a in across]
+
 
 # The mission, one step after another. A step has one of
 #   movie   a TimelineMovieData key; goes on when it is over
 #   go      an objective text; goes on when the player is within `range` (4) metres of `at`
-#   fight   an objective text; goes on when all `enemies` (prefab, place, direction[, hp]) are dead
+#   fight   an objective text; goes on when all `enemies` (prefab, place, direction[, hp]) are dead. `help`: others that
+#           come when the first one has less than this share of its health, and leave when it is dead
 # and before that, if it has them:
 #   quest   the title of the objectives from here on
 #   zev     the place the Ghost waits at
@@ -61,7 +98,8 @@ MILITIA = {"n2224": (-532.3, 101.0, 713.6), "n2225": (-524.9, 101.2, 720.9), "n2
 #   back    where the player comes back after a fall (place, direction), and `floor`, the height that counts as one
 #   militia the soldiers of Haven appear
 # The places are those of the client's own level script of this mission (`Resurrection`, see docs/prologue.md); the
-# client's copy does not say how many enemies a group has or when it comes, so that part is ours.
+# client's copy names the groups and their order, but not how many enemies each has: that is ours, so that the sum is that
+# of DungeonMonstersData.
 STORY = [
     {"movie": "iec_m1_intro_new", "back": ((-148.9, 111.4, 384.9), -1.314), "floor": 95},
     {"quest": "Resurrection", "go": "Follow Zev out of the library.", "at": (-157.9, 113.2, 373.8), "zev": (-157.9, 113.2, 373.8)},
@@ -81,12 +119,12 @@ STORY = [
     {"go": "Jump across the gap.", "at": (-292.1, 123.9, 194.7), "range": 6},
     {"go": "Jump across the gap.", "at": (-328.1, 133.0, 181.8), "range": 7, "back": ((-293.9, 125.2, 185.1), -4.488)},
     {"fight": "Defeat the Fallen blocking your way.", "back": ((-335.0, 130.4, 168.5), -5.808), "floor": 100,
-     "enemies": [(WRETCH, (-357.2, 133.1, 133.1), 87), (WRETCH, (-377.7, 133.0, 142.6), 97)]},
+     "enemies": [(WRETCH, (-357.2, 133.1, 133.1), 87), *some(2, WRETCH, (-377.7, 133.0, 142.6), 97)]},
     {"fight": "Defeat the Fallen blocking your way.", "enemies": [
         (WRETCH, (-407.3, 133.2, 141.6), 81), (WRETCH, (-407.4, 133.1, 144.2), 90), (DREG, (-428.0, 133.4, 135.7), 93),
         (DREG, (-450.0, 133.2, 135.4), -1)]},
     {"fight": "Defeat the Fallen blocking your way.", "enemies": [
-        (DREG, (-448.2, 125.8, 158.0), 0), (DREG, (-450.9, 125.7, 167.4), 104)]},
+        (VANDAL, (-448.2, 125.8, 158.0), 0), (DREG, (-450.9, 125.7, 167.4), 104)]},
     {"go": "Leave the library.", "at": (-450.0, 125.6, 178.0), "zev": (-450.1, 127.4, 154.9),
      "back": ((-449.9, 125.6, 174.1), -2.934)},
     {"quest": "The Old City", "go": "Traverse the urban district of the Old City.", "at": (-477.6, 121.1, 258.4), "range": 8,
@@ -96,31 +134,36 @@ STORY = [
     {"fight": "Defeat the Fallen.", "gun": LAUNCHER, "back": ((-546.3, 125.1, 267.2), -3.091), "floor": 88, "enemies": [
         (DREG, (-554.0, 114.0, 297.7), 177), (DREG, (-558.7, 103.6, 316.0), 165), (VANDAL, (-559.3, 103.7, 318.0), 143)]},
     {"fight": "Defeat the Fallen.", "back": ((-558.5, 104.8, 332.0), -3.006), "enemies": [
-        (DREG, (-549.5, 97.4, 363.5), -106), (VANDAL, (-554.2, 97.5, 355.4), -179), (SHANK, (-551.4, 98.0, 354.6), -147)]},
+        (DREG, (-549.5, 97.4, 363.5), -106), (VANDAL, (-554.2, 97.5, 355.4), -179), (SHANK, (-556.2, 98.5, 355.4), -179),
+        *some(2, SHANK, (-551.4, 98.5, 354.6), -147)]},
     {"go": "Traverse the urban district of the Old City.", "at": (-540.7, 96.0, 431.7), "range": 7,
      "back": ((-550.0, 99.5, 378.1), -2.957)},
     {"fight": "Traverse the concert hall.", "back": ((-542.2, 96.0, 473.2), -2.588), "enemies": [
-        (DREG, (-533.1, 96.4, 497.7), 173), (DREG, (-531.0, 96.4, 497.5), 173)]},
+        *some(2, WRETCH, (-533.1, 96.4, 497.7), 173), *some(2, WRETCH, (-531.0, 96.4, 497.5), 173)]},
     {"go": "Traverse the concert hall.", "at": (-499.4, 102.7, 522.6), "range": 6},
-    {"fight": "Defeat the Fallen.", "back": ((-499.6, 100.3, 513.7), -3.006), "enemies": [
-        (SHANK, (-498.6, 98.6, 553.4), -174), (SHANK, (-499.9, 98.6, 553.6), -179), (SHANK, (-503.5, 98.9, 556.4), 157)]},
-    {"go": "Wait for Zev to examine the dead Lightbearer.", "at": (-498.6, 97.1, 543.2), "zev": (-498.7, 98.5, 543.6)},
+    {"go": "Wait for Zev to examine the dead Lightbearer.", "at": (-498.6, 97.1, 543.2), "zev": (-498.7, 98.5, 543.6),
+     "back": ((-499.6, 100.3, 513.7), -3.006)},
     {"movie": "cj_m1_ghostsaomiaobajian"},
     {"movie": "iec_m1_wanjiabajian_new"},
     {"fight": "Defeat the incoming Fallen.", "skill": FLAMES_SKILL, "enemies": [
-        (DREG, (-481.6, 104.3, 573.6), -164), (DREG, (-483.3, 104.6, 576.0), -160), (DREG, (-480.8, 105.2, 579.8), -164),
-        (SHANK, (-493.1, 99.1, 554.6), -130), (SHANK, (-487.4, 105.5, 583.4), 180)]},
+        (SHANK, (-491.0, 97.7, 559.2), -152), (SHANK, (-499.1, 97.7, 555.9), 178), (SHANK, (-506.3, 97.7, 561.0), 157)]},
+    {"fight": "Defeat the incoming Fallen.", "enemies": [
+        *some(3, SHANK, (-498.6, 98.6, 553.4), -174), *some(3, SHANK, (-499.9, 98.6, 556.6), -179)]},
+    {"fight": "Defeat the incoming Fallen.", "enemies": [
+        *some(3, SHANK, (-503.5, 98.9, 556.4), 157), *some(3, SHANK, (-493.1, 99.1, 554.6), -130)]},
+    {"fight": "Defeat the incoming Fallen.", "enemies": [
+        (DREG, (-481.6, 104.3, 573.6), -164), (DREG, (-483.3, 104.6, 576.0), -160), (VANDAL, (-480.8, 105.2, 579.8), -164),
+        (ELITE, (-487.4, 105.5, 583.4), -164)]},
     {"go": "Head toward Haven.", "at": (-499.0, 106.9, 603.6), "range": 6},
     {"go": "Head toward Haven.", "at": (-517.9, 100.2, 700.1), "range": 8, "back": ((-499.2, 106.8, 607.3), -3.026), "militia": True},
     {"quest": "Help the militia", "fight": "Help the Haven militia.", "back": ((-518.5, 97.6, 700.7), -3.673), "enemies": [
-        (DREG, (-531.8, 101.2, 724.1), 149), (DREG, (-537.6, 100.7, 721.4), 108), (VANDAL, (-535.8, 100.4, 722.3), 143),
-        (SHANK, (-538.2, 102.0, 726.0), 136)]},
-    {"fight": "Help the Haven militia.", "enemies": [
-        (SHANK, (-534.6, 104.6, 737.1), 157), (SHANK, (-549.3, 103.0, 726.4), 88), (WRETCH, (-557.2, 102.5, 732.7), 108),
-        (WRETCH, (-543.6, 102.7, 747.1), 177)]},
-    {"fight": "Help the Haven militia.", "enemies": [
-        (VANDAL, (-553.3, 102.3, 725.3), 172), (VANDAL, (-537.1, 102.7, 739.6), 172)]},
-    {"fight": "Destroy the Fallen Walker.", "enemies": [(WALKER, (-550.8, 102.6, 742.2), 140, 2500.0)]},
+        (DREG, (-531.8, 101.2, 724.1), 149), (DREG, (-537.6, 100.7, 721.4), 108), *some(4, SHANK, (-538.2, 102.0, 726.0), 136),
+        (ELITE, (-535.8, 100.4, 722.3), 143)]},
+    {"fight": "Destroy the Fallen Walker.", "enemies": [(WALKER, (-550.8, 102.6, 742.2), 140, 5000.0)], "help": [
+        (0.9, [*some(3, SHANK, (-549.3, 103.0, 726.4), 88), *some(3, SHANK, (-534.6, 104.6, 737.1), 157),
+               *some(2, WRETCH, (-557.2, 102.5, 732.7), 108), *some(2, WRETCH, (-543.6, 102.7, 747.1), 177)]),
+        (0.5, [(ELITE, (-553.3, 102.3, 725.3), 172), (ELITE, (-537.1, 102.7, 739.6), 172),
+               *some(3, SHANK, (-553.2, 103.8, 727.6), 172), *some(3, SHANK, (-534.1, 105.6, 740.5), 172)])]},
     {"movie": "iec_m1_outro_new"},
 ]
 
@@ -176,6 +219,7 @@ class Prologue:
     def prologue_init(self):
         self.monsters = {}  # enemies: entity id -> hp
         self.marked = None  # the enemy the mark is on
+        self.full = {}  # and at the beginning
         self.places = {}  # where each one stands (they do not walk)
         self.grenades = set()  # the numbers of those in the air
         self.position, self.yaw = None, 0.0  # where the player is, and which way he looks
@@ -185,6 +229,7 @@ class Prologue:
         self.zev_at = None
         self.quest = ""
         self.fight = []  # the enemies of this step
+        self.helpers, self.to_come = [], []  # and the `help` that has come, and that has not
         self.back, self.floor = None, -1000.0
         self.frozen = False
         self.fell = 0.0  # when that was
@@ -198,6 +243,9 @@ class Prologue:
         """Go on to the next step of STORY (or to step `number`)."""
         self.end_node()
         self.unfreeze()
+        for monster in self.helpers:
+            self.remove_entity(monster)
+        self.helpers, self.to_come = [], []
         self.step = self.step + 1 if number is None else number
         if self.step >= len(STORY):
             self.finish()
@@ -226,9 +274,14 @@ class Prologue:
         elif "go" in step:
             self.start_node(NODE_TARGET_POS, self.quest, step["go"], step["at"], step.get("range", 4))
         elif "fight" in step:
-            self.fight = [self.enemies.add(*enemy) for enemy in step["enemies"]]
+            self.fight, self.to_come = self.enter(step["enemies"]), list(step.get("help", []))
             self.mark_enemy()
         self.later(step.get("timeout", 300 if "movie" in step else 0), self.step, self.next_step)
+
+    def enter(self, enemies):
+        """The enemies of a fight, with the health of the tables."""
+        return [self.enemies.add(prefab, place, yaw, *(hp or [combat.health(prefab, self.combat.scene, self.combat.level)]), door=door(place))
+                for prefab, place, yaw, *hp in enemies]
 
     def unfreeze(self):
         """The scene of the sword leaves the player frozen, holding it, until the server says otherwise: the first
@@ -296,7 +349,8 @@ class Prologue:
         if alive and alive[0] != self.marked:
             self.end_node()
             self.marked = alive[0]
-            self.start_node(NODE_TARGET_POS, self.quest, STORY[self.step]["fight"], self.places[self.marked], 1)
+            self.start_node(NODE_TARGET_POS, self.quest, STORY[self.step]["fight"],
+                            self.enemies.find(self.marked).post or self.places[self.marked], 1)
 
     def end_node(self):
         if self.node:
@@ -420,7 +474,7 @@ class Prologue:
                                                    combatSceneId=self.combat.scene, WeakSpot_weakSpotData={
                                                        name: {"weakSpotName": name, "state": spot["initialState"]}
                                                        for name, spot in combat.weak_spots(prefab_id).items()}), position)
-        self.monsters[eid] = hp
+        self.monsters[eid] = self.full[eid] = hp
         self.places[eid] = position
         return eid
 
@@ -457,16 +511,22 @@ class Prologue:
                 self.ammo[self.slot][2] = max(0, self.ammo[self.slot][2] - 1)
                 self.show_ammo(self.slot)
             if command == CMD_HIT:
-                grenade = data.get(KEY_ID) in self.grenades
+                grenade = data.get(KEY_ID) in self.grenades and data.get(KEY_BLAST) != 1
                 for hit in hits_in(data):
                     monster = hit[KEY_TARGET_ID].encode()
                     if self.step >= 0:  # in the mission, where the sword and the fist are a strike
                         if data.get(KEY_ID) not in self.abilities.spells:
-                            self.damage(monster, hit, GRENADE_DAMAGE if grenade else HIT_DAMAGE)
+                            self.shoot(monster, hit, grenade)
                     else:
                         share = self.abilities.hit(data.get(KEY_ID), monster, hit)
-                        if share and self.slot in self.ammo and (enemy := self.enemies.find(monster)):
-                            self.damage(monster, hit, *self.combat.strength(self.ammo[self.slot][0], grenade, enemy.prefab_id, hit, share))
+                        if share:
+                            self.shoot(monster, hit, grenade, share)
+
+    def shoot(self, monster, hit, grenade, share=1.0):
+        if self.slot in self.ammo and (enemy := self.enemies.find(monster)):
+            uid, weapon, *_ = self.ammo[self.slot]
+            level = self.weapons.get(uid, {}).get("level", 1)
+            self.damage(monster, hit, *self.combat.strength(weapon, level, grenade, enemy.prefab_id, hit, share))
 
     def strike(self, start, direction, length, width, amount, most=None):
         """A blow the client leaves to the server: it hurts the enemies (the `most` nearest) that are less than
@@ -481,7 +541,7 @@ class Prologue:
         for _, monster, body in sorted(reached)[:most]:
             self.damage(monster, {KEY_HIT_POS: list(body)}, amount)
 
-    def damage(self, monster, hit, amount=HIT_DAMAGE, weak=False):
+    def damage(self, monster, hit, amount, weak=False):
         hp = self.monsters.get(monster, 0)
         if hp <= 0:
             return
@@ -490,6 +550,8 @@ class Prologue:
         info = {KEY_HIT_POS: hit.get(KEY_HIT_POS), KEY_HIT_WEAK: weak, KEY_HIT_RATIO: 1.0, KEY_SOURCE_TYPE: 1,
                 KEY_ELEMENT_TYPE: 0, KEY_IS_KILLED: hp <= 0}
         self.entity_call("Behavior.ShowDamageHintList", [[monster.decode(), info, amount]], eid=self.avatar_id)
+        if monster in self.fight[:1] and self.to_come and hp < self.to_come[0][0] * self.full[monster]:
+            self.helpers += self.enter(self.to_come.pop(0)[1])
         if hp <= 0:
             if self.step < 0 and (enemy := self.enemies.find(monster)):
                 self.more_ammo(1)
@@ -499,7 +561,7 @@ class Prologue:
                                                          "zone": "", "elementType": 0}, eid=monster)
             asyncio.get_running_loop().call_later(6, self.remove_entity, monster)
             step = STORY[self.step] if 0 <= self.step < len(STORY) else {}
-            if "fight" in step:
+            if "fight" in step and monster in self.fight:
                 self.mark_enemy()
                 if not any(self.monsters.get(m, 0) > 0 for m in self.fight):
                     self.later(1.5, self.step, self.next_step)
@@ -509,6 +571,7 @@ class Prologue:
         guid = self.guids.pop(eid, None)
         self.in_space.pop(eid, None)
         self.monsters.pop(eid, None)
+        self.full.pop(eid, None)
         self.places.pop(eid, None)
         self.people.discard(eid)
         if guid:

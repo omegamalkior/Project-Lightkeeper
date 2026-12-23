@@ -574,7 +574,7 @@ class GateSession(prologue.Prologue, quests.Handlers):
             spaceno = int(os.environ.get("DRGATE_SPACENO", "100101"))
             if mission:
                 reached = avatar.get("prologue_step")
-                self.enter_dungeon(PROLOGUE_M1, prologue.STORY[reached]["back"] if reached else None)
+                self.enter_dungeon(PROLOGUE_M1, prologue.STORY[prologue.checkpoint(reached)]["back"] if reached else None)
             elif spaceno:
                 self.enter_space(spaceno, SPAWN, 0.0)
 
@@ -687,9 +687,11 @@ class GateSession(prologue.Prologue, quests.Handlers):
 
     def cs_Space__RefreshAoiEntityListToClient(self, eid, missing):
         """The client has lost entities (GGameController.CheckRequestEntity): when many come at once, soon after
-        a travel, some do not get created. It wants them again."""
+        a travel, some do not get created. It wants them again. But one that was sent just before it asks is not lost,
+        only late: a second one would stay there forever, as a ghost. So the first one leaves."""
         for who in missing:
             if who.encode() in self.in_space:
+                self.call("update_aoi_guid", pb_field(1, self.guids[self.avatar_id]) + pb_field(5, self.guids[who.encode()]))
                 self.call("area_create_entity", self.in_space[who.encode()])
 
     # ---- server-side PlayerAvatar ----
@@ -769,13 +771,13 @@ class GateSession(prologue.Prologue, quests.Handlers):
     def cs_Space__OnTeleportDoneSec(self, eid, *rest):
         if self.avatar.get("login_step") == LOGIN_STEP_M1 and self.step < 0:
             if self.avatar.get("prologue_step"):
-                self.resume(self.avatar["prologue_step"])
+                self.resume(prologue.checkpoint(self.avatar["prologue_step"]))
             else:
                 self.entity_call("OpenUIFromEts", "CreateRoleFastUI", 0, {}, eid=self.avatar_id)
         elif self.equipped and not game_table("SpaceData").get(str(self.spaceno), {}).get("NonCombatArea"):
             self.arm()
             self.draw(self.slot or next(iter(self.equipped)))
-        else:  # nobody has a weapon in his hands in Haven
+        elif self.step < 0:  # nobody has a weapon in his hands in Haven; in the mission, back at a checkpoint, he keeps them
             self.ammo = {}
         # DRGATE_CALLS: [[method, args...], ...] sent to the player once it is in the place, for experiments
         for name, *args in json.loads(os.environ.get("DRGATE_CALLS") or "[]"):

@@ -118,8 +118,51 @@ checkpoint is where the player returns to after a fall below `floor` or a death,
 What is not like the original:
 
 - **The enemies stand still.** They shoot, but the Wretches with their spears and the Walker do nothing yet.
-- The Walker has one health bar, not legs and a core. Damages are ours, except the sword's 276.
+- The Walker has one health bar, not legs and a core, and 5,000 health instead of 16,825, because its weak spots do not count
+  yet. The damage of the fist (60) is ours.
 - No tutorial hints, no voices of the militia, no doors or other machinery of the level script.
+
+### Who fights where
+
+Three sources agree on the enemies of this mission (`DungeonData` 602201):
+
+- `DungeonMonstersData` has the sum of each kind: 34 Shanks, 14 + 1 Wretches, 9 Dregs, 4 Vandals, 4 elite Vandals, 2 Skiffs,
+  2 Tomb Ships and the Walker. It counts the Dregs, Shanks and others placed one by one in the level script, and those
+  of its groups (`BatchSpawn`), but not the Dregs of the groups.
+- The names that the designers gave to the groups (`Edit.editName`) say what comes and when: "theatre, encounter 2, right,
+  shank 1", "square, stage 2, high on the left". The numbers of enemies in a group are not in the client.
+- The recording shows the order. After the sword come waves of Shanks, then Dregs, a Vandal and an elite one (orange bar).
+  The stages 1 and 2 of the square are the **reinforcements during the fight with the Walker** (`help` in `STORY`), not
+  fights before it.
+
+How many are in each group is our choice, made so that the sums are those of the table: 34 Shanks, 4 Vandals, 4 elites and
+13 Wretches (two of the 15 are templates that lie outside the way). We have 16 Dregs. The ships are missing. When the
+stages of the Walker begin (at 90 % and 50 % of its health) is ours too.
+
+Health and damage are those of the tables (`combat.health`, `Combat.strength`), and the recording has the same numbers:
+27.9 for a shot, 1.5 times that for a weak spot, 54.4 for a grenade that hits and 251.6 for its explosion, which are two hits
+(`KEY_BLAST`). The sword's 276 leaves a Dreg (303) with almost nothing. The Shanks shoot only with
+`SunshineData/MonsterSkillData/MS_Shank_Pistol_01`: the client loads it with the first one, then `tools/pydump.py` and
+`tools/tables.py` get it ("Fights" in `port.md`).
+
+### The doors they come from
+
+The enemies of the theatre and the square do not appear at their posts. Each group of the level script has the place where they
+come out, seen from the post: `capsuleModelBornAngleYaw`, `capsuleModelBornAnglePitch` and `capsuleModelBornDistance`. In the
+theatre these places are the two doors above the stands (the script calls them "fog door, left" and "right"), in the square a
+shutter and the far side. `DOORS` in `prologue.py` has them by post. An enemy is created at its door and goes to its post with
+`moveMode` "Chase" (`Enemy.post`), at 7 m/s, which is ours. It shoots when it is there. Where the angle points at the open sky
+(the default, 50 m straight up) the enemy is at its post from the start.
+
+The dark fog at the back of these rooms belongs to the map. The script has more fog and an invisible wall in the doors
+(`SceneEffect` e19234, `HollowCoverSpherical`): created as entities they show nothing and stop nobody, so they are left out.
+
+Two traps:
+
+- The client can ask for an entity again (`Space.RefreshAoiEntityListToClient`) that was sent a moment before. A second
+  `area_create_entity` with the same id leaves a ghost that hangs there and never dies. So the first one is removed before.
+- A character saved in the middle of the mission has the number of a step of `STORY`. When the steps change, that one may not
+  be a checkpoint any more: `checkpoint()` takes the last one before it.
 
 ### Objectives
 

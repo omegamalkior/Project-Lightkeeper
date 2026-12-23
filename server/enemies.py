@@ -32,10 +32,10 @@ SOLDIERS = {"Fallen": ["Dreg_Pistol", "Dreg_Pistol", "Vandal_Rifle", "Wretch_Spe
             "Cabal": ["Legionary_SlugRifle", "Legionary_SlugRifle", "Phalanx_SlugRifle"]}
 SNIPERS = {"Fallen": "Vandal_WireRifle", "Cabal": "Psion_SniperRifle"}
 ARMED = [*{f"Common_{race}_{kind}_Normal" for race in SOLDIERS for kind in [*SOLDIERS[race], SNIPERS[race]]},
-         "Destination_Cabal_Centurion_BFG_MiniBoss_RS", "M1_Fallen_Shank_Normal_FastRun"]  # DRGATE_LEVELS: all that shoot
+         "Destination_Cabal_Centurion_BFG_MiniBoss_RS", "Common_Fallen_Shank_Pistol_Normal"]  # DRGATE_LEVELS: all that shoot
 
 NEAR, FAR = 100.0, 130.0  # metres from the player where a group appears and disappears
-WALK, TURN = 1.5, math.radians(20)  # metres a second; the most that the legs turn in one step
+WALK, RUN, TURN = 1.5, 7.0, math.radians(20)  # metres a second (RUN: from a door to its post); the most that the legs turn in one step
 STEP = 0.1  # seconds between two positions (UConst.NONPLAYER_SYN_INTERVAL)
 FORGET = 6.0  # seconds without seeing the player until a group goes on
 RETURN, UNSEEN = 180.0, 60.0  # seconds until a group that was killed is back, and how far away the player must be; ours
@@ -50,6 +50,7 @@ class Enemy:
         self.warns, self.warnings = False, 0  # it misses on purpose, and how often it will
         self.shoots = 0.0  # when it shoots again
         self.to = None  # where it is walking to
+        self.post = None  # the same, while it comes from a door
         self.wait = math.inf  # when it goes on; it cannot walk before the client has asked for its states
         self.sees, self.turning = 0, False
 
@@ -142,11 +143,12 @@ class Enemies:
         """The enemy with this entity id, or None."""
         return next((e for group in self.groups for e in group.members if e.eid == eid), None)
 
-    def add(self, prefab_id, position, yaw=0.0, *hp):
-        """An enemy of a mission. It comes only once."""
+    def add(self, prefab_id, position, yaw=0.0, *hp, door=None):
+        """An enemy of a mission. It comes only once, and from its door if it has one."""
         group = Group([prefab_id], position, math.radians(yaw))
         group.once = True
-        group.members.append(self.enemy(prefab_id, position, group.yaw, *hp))
+        group.members.append(self.enemy(prefab_id, door or position, group.yaw, *hp))
+        group.members[0].post = list(position) if door else None
         self.groups.append(group)
         return group.members[0].eid
 
@@ -176,22 +178,24 @@ class Enemies:
         """The client has the states of an enemy: from now on it can walk."""
         if enemy := self.find(eid):
             enemy.wait = time.monotonic() + random.uniform(2, 8)
+            if enemy.post:
+                self.walk(enemy, enemy.post, "Chase")
 
-    def walk(self, enemy, to):
+    def walk(self, enemy, to, mode="Patrol"):
         enemy.to = to
         enemy.yaw = math.atan2(to[0] - enemy.pos[0], to[2] - enemy.pos[2])
         self.session.set_props(enemy.eid, {"focusDir": enemy.yaw})  # the upper body looks ahead
-        self.session.entity_call("State.HandleFromRPC", MOVE_NORMAL, {"exArgs": {"path": [to]}, "moveMode": "Patrol"}, eid=enemy.eid)
+        self.session.entity_call("State.HandleFromRPC", MOVE_NORMAL, {"exArgs": {"path": [to]}, "moveMode": mode}, eid=enemy.eid)
 
     def stop(self, enemy):
-        enemy.to, enemy.wait = None, time.monotonic() + random.uniform(4, 12)
+        enemy.to, enemy.post, enemy.wait = None, None, time.monotonic() + random.uniform(4, 12)
         self.session.entity_call("State.HandleFromRPC", IDLE, {}, eid=enemy.eid)
 
     def notice(self, group, alert):
         """The group sees the player, or has lost sight of the player."""
         group.alert = alert
         for e in group.members:
-            if alert and e.to:
+            if alert and e.to and not e.post:
                 self.stop(e)
             if alert and e.gun:
                 e.warnings = random.randint(*e.gun.warnings)
@@ -248,13 +252,14 @@ class Enemies:
     def advance(self, enemy):
         """One step on its way; returns the PositionInfo."""
         way = math.dist(enemy.pos, enemy.to)
-        if way > WALK * STEP:
-            enemy.pos = [a + (b - a) * WALK * STEP / way for a, b in zip(enemy.pos, enemy.to)]
+        speed = RUN if enemy.post else WALK
+        if way > speed * STEP:
+            enemy.pos = [a + (b - a) * speed * STEP / way for a, b in zip(enemy.pos, enemy.to)]
         else:
             enemy.pos = enemy.to
             self.stop(enemy)
         self.session.places[enemy.eid] = enemy.pos
-        return position_info(self.session.guids[enemy.eid], enemy.pos, enemy.yaw, WALK)
+        return position_info(self.session.guids[enemy.eid], enemy.pos, enemy.yaw, speed)
 
     def turn(self, enemy, player):
         """The legs follow when the player is too far to the side for the upper body."""
