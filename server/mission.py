@@ -2,6 +2,7 @@
 from dataclasses import dataclass
 import json
 import math
+import os
 from pathlib import Path
 import re
 import struct
@@ -138,7 +139,71 @@ def read_position(gate, fields, avatar):
 
 
 def session_class(gate, mission):
-    class MissionSession(gate.GateSession):
+    class RosterSession(gate.GateSession):
+        """Resolve a validated mission choice before the native character builder."""
+        _pending_choice = None
+
+        def avatar_login(self, roleid):
+            if not hasattr(self, "characters"):
+                return super().avatar_login(roleid)
+            try:
+                avatar = gate.DB.avatars()[self.role]
+                # Select before the synchronous builder makes the roster, equipment,
+                # appearance, abilities and combat state. Preserve Characters.take's
+                # original choice when the temporary override ends.
+                choice = self._roster_choice(avatar)
+                if choice is not None and choice != avatar.get("role"):
+                    self._pending_choice = avatar, "role" in avatar, avatar.get("role")
+                    avatar["role"] = choice
+                return super().avatar_login(roleid)
+            except Exception:
+                # A partially built character may still belong to the previous role.
+                self.role = None
+                self._primary_weapon = None
+                raise
+            finally:
+                self._restore_choice()
+
+        def _restore_choice(self):
+            if self._pending_choice is None:
+                return
+            avatar, had_role, previous = self._pending_choice
+            self._pending_choice = None
+            if had_role:
+                avatar["role"] = previous
+            else:
+                avatar.pop("role", None)
+
+        def _roster_choice(self, avatar):
+            if avatar.get("login_step") == gate.LOGIN_STEP_M1 or os.environ.get("DRGATE_RELIQUARY"):
+                return None
+            record = self.progress()
+            if record.get("equipped") and record.get("unlocked") == mission.reward:
+                selected = mission.reward
+            elif "role" not in avatar and hasattr(gate.DB, "profile"):
+                selected = gate.DB.profile.read(self.role).system("play").get("character")
+            else:
+                return None
+            if type(selected) is int and f"h{selected}" in gate.characters.everybody():
+                return f"h{selected}"
+
+        @property
+        def primary_weapon(self):
+            # Inventory's copy ID and definition are separate from the roster's
+            # weapon records. Follow subsequent native character switches too.
+            if not hasattr(self, "characters"):
+                return self._primary_weapon
+            if self.role is None or not hasattr(gate.DB, "primary_weapon"):
+                return None
+            if self.avatar.get("login_step") == gate.LOGIN_STEP_M1:
+                return None
+            return gate.DB.primary_weapon(self.role, int(self.characters.role[1:]))
+
+        @primary_weapon.setter
+        def primary_weapon(self, value):
+            self._primary_weapon = value
+
+    class MissionSession(RosterSession):
         """Use the real avatar DB and payload. Keep trial state outside the client roster."""
         role = None
         position = None
@@ -185,7 +250,15 @@ def session_class(gate, mission):
             return super().entity_call(name, *args, eid=eid)
 
         def area_create(self, cls, props=None):
-            if cls == "PlayerAvatar" and self.role is not None:
+            # The builder has consumed the choice. Restore the saved selection
+            # before delegating, including before any quest or world callbacks.
+            self._restore_choice()
+            if cls == "PlayerAvatar" and self.role is not None and props is not None:
+                if "uid" in props and str(props["uid"]) != self.role:
+                    raise ValueError("Avatar does not belong to the selected role.")
+                # A full roster has already been assembled for the selected character.
+                if hasattr(self, "characters"):
+                    return super().area_create(cls, props)
                 record = self.progress()
                 if record.get("equipped") and record.get("unlocked") == mission.reward:
                     props = dict(props, Reliquary_nowReliquaryID=mission.reward)
