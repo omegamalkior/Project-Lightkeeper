@@ -133,7 +133,7 @@ jobs:
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
           python -I -B tools/tests/test_archive_metadata.py
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
-          foreach ($test in 'tools/test_bulwark_elements.py','tools/test_commander.py','tools/test_cordon_bests.py','tools/test_lightcard.py','tools/test_mutated_drops.py','tools/test_nine_refresh.py','tools/test_prey_ammo.py','tools/test_rampage.py','tools/test_trove_cards.py') {
+          foreach ($test in 'tools/test_bulwark_elements.py','tools/test_commander.py','tools/test_cordon_bests.py','tools/test_lightcard.py','tools/test_mutated_drops.py','tools/test_nine_refresh.py','tools/test_prey_ammo.py','tools/test_rampage.py','tools/test_recording.py','tools/test_trove_cards.py') {
             Write-Host "Testing $test"
             python -I -B $test
             if ($LASTEXITCODE) { exit $LASTEXITCODE }
