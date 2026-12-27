@@ -52,6 +52,7 @@ def session(role="h104"):
     made.avatar_id, made.position = b"P" * 16, (0.0, 0.0, 0.0)
     made.characters.role = role
     made.dungeon, made.spaceno, made.back = None, 100101, None
+    made.arrived = True  # he stands in the place: nothing hurts him on the way there
     return made
 
 
