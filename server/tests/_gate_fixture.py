@@ -25,7 +25,7 @@ def wire_free_session(gate, avatar=None, avatar_id=b"avatar1"):
     """A real GateSession that sends nothing. avatar: the saved record he plays (he is logged in as avatar_id then).
     Messages for the client are kept in session.sent as (kind, args) with kind "entity_call", "set_props", "set_attr",
     "set_map" or "call"; replace any of those methods (or `log`) with a Mock when a test wants to look closer."""
-    session = gate.GateSession(SimpleNamespace(transport=None), ("127.0.0.1", 0), bytes(6))
+    session = gate.GateSession(SimpleNamespace(transport=None, sessions={}), ("127.0.0.1", 0), bytes(6))
     session.sent = sent = []
     session.logged = logged = []
     session.log = logged.append

@@ -132,7 +132,7 @@ def make_session(gate, avatar=None, role=b"A", **parts):
     body["sent_of"] = lambda self, kind: [entry[1:] for entry in sent if entry[0] == kind]
     body["calls"] = lambda self, name: [entry[2:] for entry in sent if entry[:2] == ("entity_call", name)]
     session = type("FakeSession", (gate.GateSession,), body)(
-        SimpleNamespace(transport=None), ("127.0.0.1", 0), bytes(6))
+        SimpleNamespace(transport=None, sessions={}), ("127.0.0.1", 0), bytes(6))
     session.sent = sent
     session.avatar = {} if avatar is None else avatar
     session.avatar_id = session.entity_id = role

@@ -26,7 +26,7 @@ class FreshProfileInvariantTests(unittest.TestCase):
         self.CharacterStore = CharacterStore
 
     def make_session(self, eid=b"acct000000000001"):
-        session = self.gate.GateSession(Mock(), ("127.0.0.1", 1), b"\x7f\x00\x00\x01\x11\x96")
+        session = self.gate.GateSession(Mock(sessions={}), ("127.0.0.1", 1), b"\x7f\x00\x00\x01\x11\x96")
         session.entity_id = eid
         session.guids[eid] = 1
         session.call = Mock()

@@ -14,7 +14,10 @@ import rewards
 
 STATES = READ, TAKEN = "read", "rewarded"  # as NewMailManager calls them. The client sends others itself, when it deletes a letter
 FOREVER = 10 * 365 * 86400  # seconds that a letter is kept; ours
-LIST = 323  # the client's question for its letters
+LIST, MARK = 323, 329  # the client's questions: for its letters, and what it has done with some
+# What else a letter of the live game has in `extra`, for the kinds of things that ours do not hold
+EXTRA = {"equipLvInfo": {}, "equipList": [], "artifactFragmentList": [], "moduleList": [], "icon": "icon_mail_avatar_01", "survey": "",
+         "isOperGM": False, "mailTemplateID": 0, "escapeDict": {}, "titleDict": {}}
 ASKS = {"before_time", "beg_ts", "end_ts", "limit", "fields", "tags", "types", "includeStates", "excludeStates", "reverse", "content_key"}
 SECONDS = 1e11  # a time below this is in seconds, one above in milliseconds
 
@@ -57,11 +60,12 @@ class Mail:
         return state
 
     def row(self, name):
-        """A letter as the client wants it (MailInfo). Times are in milliseconds."""
+        """A letter as the client wants it (MailInfo). Times are in milliseconds. What is in it is in `extra`, as in the live game."""
         letter, one = letters()[name], self.state()[name]
+        extra = {"itemDict": {str(item): number for item, number in things(letter).items()}, **EXTRA}
         sender = str(letter.get("from", ""))
         return {"mailId": name, "uniqueId": name, "from": sender, "from_str": sender, "type": 0, "title": str(letter.get("title", "")),
-                "content": str(letter.get("text", "")), "extra": "{}", "states": list(one["states"]), "send_at": one["sent"],
+                "content": str(letter.get("text", "")), "extra": json.dumps(extra), "states": list(one["states"]), "send_at": one["sent"],
                 "view_send_at": one["sent"], "create_at": one["sent"], "valid_time": FOREVER * 1000,
                 "expire_at": one["sent"] + FOREVER * 1000}
 
@@ -77,11 +81,11 @@ class Mail:
         return sorted(found, key=lambda name: -state[name]["sent"])
 
     def answer(self, wish):
-        """The client's questions differ in what they hold: we go by that, not by their numbers, of which we only know one."""
+        """The client's questions differ in what they hold: we go by that, not by their numbers, of which we only know two."""
         if "mails" in wish:  # what he has done with some letters
             done = [one for one in wish["mails"] if self.mark(str(one.get("mailId")), one.get("states") or (), one.get("del_states") or ())]
-            return {"mails": [{"mail": {"mailId": one["mailId"], "uniqueId": one.get("uniqueId", ""), "states": one.get("states") or [],
-                                        "del_states": one.get("del_states") or []}} for one in done]}
+            # The live server sends the whole letter back, with all its states and not only the new ones
+            return {"mails": [{"mail": {**self.row(str(one["mailId"])), "del_states": one.get("del_states") or []}} for one in done]}
         if "mailIds" in wish:
             found = [name for name in map(str, wish["mailIds"]) if name in self.listed({})]
             return {"mails": {name: self.row(name) for name in found}}
@@ -89,7 +93,7 @@ class Mail:
         if not {"limit", "before_time", "beg_ts"} & {*wish}:
             return {"total": len(found), "has_more": False}
         some = found[:wish.get("limit") or None]
-        return {"count": len(some), "has_more": len(some) < len(found), "nextCursor": 0, "data": [self.row(name) for name in some]}
+        return {"count": len(some), "has_more": len(some) < len(found), "nextCursor": -1, "data": [self.row(name) for name in some]}
 
     def mark(self, name, more, less=()):
         """TAKEN is ours to say: otherwise a letter could be emptied without its things."""
@@ -121,7 +125,7 @@ class Mail:
 
 def meant(number, wish):
     """Whether a question to igc is about mail: the chat asks there too. A question about letters that does not name any names states."""
-    return isinstance(wish, dict) and (number == LIST or "mails" in wish or "mailIds" in wish or {*wish} <= ASKS and bool(
+    return isinstance(wish, dict) and (number in (LIST, MARK) or "mails" in wish or "mailIds" in wish or {*wish} <= ASKS and bool(
         {"includeStates", "excludeStates"} & {*wish}))
 
 

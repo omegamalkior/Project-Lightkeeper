@@ -31,6 +31,9 @@ all by itself. At its end it reports `Movie.PlayMontageOver` and stops the time 
 Without an answer everything stands still, actors of the scene included, while the objectives go on. After
 `Movie.FreezeTime(False)` the scene ends, and stops the time, **once more**; the second answer sets the player free.
 
+It shows six Wretches of the level script `Sword` (`MontageData`), and waits up to 10 s for each that is not there. They are the enemies of
+the fight after it, created one step earlier: see "Films" in [prologue.md](prologue.md).
+
 ## Weapons of the enemies
 
 Captains, the Servitor and Sabikis shoot only with `SunshineData/MonsterSkillData/MS_Captain_Rifle_10`,

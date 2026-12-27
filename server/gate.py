@@ -21,6 +21,7 @@ the same prefix. Layers, as recorded from the real client (docs/port.md, M5 step
 import asyncio
 import base64
 import contextlib
+import copy
 import hashlib
 import importlib
 import os
@@ -47,6 +48,7 @@ import bulwark
 import catalysts
 import chase
 import characters
+import chat
 import combat
 import commander
 import commissions
@@ -60,6 +62,7 @@ import enemies
 import feats
 import fishing
 import football
+import friends
 import handbook
 import haven
 import highs
@@ -69,6 +72,7 @@ import mail
 import missions
 import nine
 import mpack
+import others
 import mutated
 import perks
 import platforms
@@ -310,7 +314,7 @@ class GateSession(prologue.Prologue, quests.Handlers, handbook.Handlers, season.
                   sparrow.Handlers, races.Handlers, relics.Handlers, artifacts.Handlers, weaponry.Handlers, prey.Handlers, bulwark.Handlers,
                   archive.Handlers, duels.Handlers, mutated.Handlers, research.Handlers, emanare.Handlers,
                   enchant.Handlers, resonance.Handlers, catalysts.Handlers, synthesis.Handlers, social.Handlers, playercard.Handlers,
-                  mail.Handlers, commissions.Handlers, wardrobe.Handlers, triumphs.Handlers):
+                  mail.Handlers, commissions.Handlers, wardrobe.Handlers, triumphs.Handlers, chat.Handlers, others.Handlers, friends.Handlers):
     def __init__(self, proto, addr, prefix):
         self.proto, self.addr, self.prefix = proto, addr, prefix
         ip = ".".join(str(x) for x in prefix[:4])
@@ -367,6 +371,8 @@ class GateSession(prologue.Prologue, quests.Handlers, handbook.Handlers, season.
         self.race = races.Race(self)
         self.football = football.Football(self)
         self.haven = haven.Haven(self)
+        self.others = others.Others(self)
+        self.over = False
         self.bounties = bounties.Bounties(self)
         self.fishing = fishing.Fishing(self)
         self.duels = duels.Duels(self)
@@ -433,6 +439,8 @@ class GateSession(prologue.Prologue, quests.Handlers, handbook.Handlers, season.
 
     # ---- datagrams from the client ----
     def datagram(self, b):
+        if self.over:  # somebody else plays this character now
+            return None
         self.last_seen = time.monotonic()
         if len(b) == 30 and b[4:6] in HS_STEPS:
             return self.handshake(b)
@@ -677,6 +685,7 @@ class GateSession(prologue.Prologue, quests.Handlers, handbook.Handlers, season.
 
     def avatar_login(self, roleid):
         """Experimental: create the player's entity (PlayerAvatar). DRGATE_AVATAR=0 turns it off."""
+        self.take_over(str(roleid))
         if os.environ.get("DRGATE_AVATAR", "1") == "1":
             self.avatar = avatar = DB.avatars().get(str(roleid), {})
             step = avatar.get("login_step", LOGIN_STEP_DONE)
@@ -738,6 +747,7 @@ class GateSession(prologue.Prologue, quests.Handlers, handbook.Handlers, season.
                               **self.playercard.props(), **self.commissions.props(), **self.triumphs.props(),
                               "Gameplay_highRewardDict": self.highs.all(),
                               "Gameplay_mutatorWish": {int(k): wish for k, wish in avatar.get("wishes", {}).items()}})
+            props.update(self.chat_props())
             # Bare hands are a weapon too, in a slot of their own. The client shows the player when he has a weapon in his hands.
             # In Haven, and before the first weapon in the first mission, it takes these
             props["Backpack_tempWeaponData"] = {BARE_HANDS: dict(weapon_record(BARE_HANDS, BARE_HANDS, int(time.time())),
@@ -747,6 +757,7 @@ class GateSession(prologue.Prologue, quests.Handlers, handbook.Handlers, season.
             props["Weapon_usingSlot"] = NO_WEAPON
             # DRGATE_PROPS: extra or replaced properties as a JSON object, for experiments
             props.update(json.loads(os.environ.get("DRGATE_PROPS") or "{}"))
+            self.others.login(props)
             self.avatar_id = self.area_create(os.environ.get("DRGATE_AVATAR_CLASS", "PlayerAvatar"), props, eid)
             self.entity_call("ServerOpenTimestamp", OPENED, SERVER_ZONE, "", eid=eid)  # first: the client remembers what is open
             self.shops.open()
@@ -808,6 +819,7 @@ class GateSession(prologue.Prologue, quests.Handlers, handbook.Handlers, season.
         self.race.leave()
         self.football.leave()
         self.haven.leave()
+        self.others.reset()
         self.fishing.leave()
         self.duels.leave()
         self.sparrow.leave()
@@ -928,6 +940,8 @@ class GateSession(prologue.Prologue, quests.Handlers, handbook.Handlers, season.
         a travel, some do not get created. It wants them again. But one that was sent just before it asks is not lost,
         only late: a second one would stay there forever, as a ghost. So the first one leaves."""
         for who in missing:
+            if self.others.again(who.encode()):
+                continue
             if who.encode() in self.in_space:
                 self.call("update_aoi_guid", pb_field(1, self.guids[self.avatar_id]) + pb_field(5, self.guids[who.encode()]))
                 self.call("area_create_entity", self.in_space[who.encode()])
@@ -951,6 +965,7 @@ class GateSession(prologue.Prologue, quests.Handlers, handbook.Handlers, season.
         if self.filled == self.space_id:
             return
         self.filled = self.space_id
+        self.chat_place()
         for state in (enemies.IDLE, enemies.ALIVE, enemies.ENTER_SPACE):  # the live server does it at every arrival
             self.entity_call("State.HandleFromRPC", state, eid=self.avatar_id)
         self.rewards.new_day()  # the client leaves out the chests when the player has opened enough of them today
@@ -1094,13 +1109,25 @@ class GateSession(prologue.Prologue, quests.Handlers, handbook.Handlers, season.
         if who.encode() == self.avatar_id:  # without an answer he is in no state at all, and cannot use an ability
             self.entity_call("State.SyncStateData", who, {"activeStateKeys": ["LowerIdle", "UpperIdle"], "activeStateParams": {},
                                                           "suspendStateKeys": [], "suspendStateParams": {}}, eid=self.avatar_id)
+        elif who.encode() in self.others.shown:
+            self.entity_call("State.SyncStateData", who, others.IDLE, eid=who.encode())
         elif who.encode() in self.monsters or who.encode() in self.parts or who.encode() in self.ships:
-            self.monster_state(eid, who.encode())
-            self.enemies.ready(who.encode())
+            if not self.enemies.waits(who.encode()):
+                self.monster_state(eid, who.encode())
+                self.enemies.ready(who.encode())
         elif who.encode() in self.people:
             state = "BattleState" if who.encode() in self.free else "Interact"
             self.entity_call("State.SyncStateData", eid.decode(), {"activeStateKeys": ["LowerIdle", state], "activeStateParams": {},
                                                                   "suspendStateKeys": [], "suspendStateParams": {}}, eid=who.encode())
+        elif who.encode() not in self.guids:
+            self.enemies.ship_comes()
+
+    def cs_SyncEntityLocationInfo(self, eid, *rest):
+        """The model of a character is there (Npc.OnSkeletonLoaded), or all of an enemy with turrets (CompositeMonster.LoadFinsh)."""
+        if eid == self.zev.eid:
+            self.zev.shine()
+        else:
+            self.enemies.heads(eid)
 
     def cs_Perception__UpdateCandidateDataPacked(self, eid, who, flags):
         """What an enemy sees, whenever it changes (NonPlayerPerceptionComponent)."""
@@ -1400,11 +1427,15 @@ class GateSession(prologue.Prologue, quests.Handlers, handbook.Handlers, season.
     def set_props(self, eid, props):
         """Change properties of an entity the client already has; its listeners (AddPropertyNotify) run."""
         self.call("update_aoi_props", aoi_prop(self.guids[eid], props))
+        if eid == self.avatar_id:
+            self.others.changed(props)
 
     def set_attr(self, eid, path, value, oper=None):
         """Change one field inside a property: path is [property, ..., field]. Listeners of the field run
         (custom_property_notify), which those of the property do not (PropItem.path). In a map, the field is a key,
         which can be new, and None deletes it."""
+        if eid == self.avatar_id:
+            self.others.changed_at(path, value, oper)
         *path, name = path
         item = prop_field(value, name, element=False) + b"".join(pb_field(6, prop_value(p)) for p in path)
         if value is None:
@@ -1463,7 +1494,25 @@ class GateSession(prologue.Prologue, quests.Handlers, handbook.Handlers, season.
         # client's native argument conversion (ConvertError ... [OnLogin]).
         self.entity_call("OnLogin", "local", "local", 1)
         DB.offer_character()
-        self.entity_call("GameDBAvatarsRet", DB.avatars(), "local")
+        self.entity_call("GameDBAvatarsRet", self.free_characters(), "local")
+
+    def take_over(self, roleid):
+        """Nobody plays a character twice: two sessions would write to the same save. Whoever comes last has it, so that one can also come
+        back after a crash. The other one is not answered any more, and its client says that the connection is lost."""
+        for one in list(self.proto.sessions.values()):
+            if one is not self and not one.over and str((getattr(one, "avatar", None) or {}).get("roleid")) == roleid:
+                one.log(f"character {roleid} is played on another connection now")
+                one.over = True
+                if roleid in DB.avatars():  # what the other one still does later (a reward, a timer) changes the old copy, which nobody saves
+                    DB.data["avatars"][roleid] = copy.deepcopy(DB.avatars()[roleid])
+
+    def free_characters(self):
+        """The characters that nobody plays right now, so that a second game window gets another one. All of them if none is free: after a
+        crash, the old connection is still there for a while."""
+        now = time.monotonic()
+        taken = {str(one.avatar.get("roleid")) for one in self.proto.sessions.values()
+                 if one is not self and not one.over and getattr(one, "avatar", None) and now - one.last_seen < others.SILENT}
+        return {roleid: one for roleid, one in DB.avatars().items() if roleid not in taken} or DB.avatars()
 
 
 _oid_counter = random.randrange(1 << 24)
@@ -2163,6 +2212,8 @@ class GateUdp(asyncio.DatagramProtocol):
                     s.close()
                     del self.sessions[key]
                     continue
+                if s.over:
+                    continue
                 try:
                     if s.snd_buf:
                         s.flush()
@@ -2189,5 +2240,6 @@ class GateUdp(asyncio.DatagramProtocol):
                     s.fishing.tick(time.monotonic())
                     s.duels.tick(time.monotonic())
                     s.sparrow.tick(time.monotonic())
+                    s.others.tick(time.monotonic())
                 except Exception as e:  # keep the emulator running
                     s.log(f"enemies: error {type(e).__name__}: {e}")

@@ -118,6 +118,7 @@ class Enemy:
         self.walk_started = 0.0  # when it set off on this way: it has not walked before that
         self.seeks = False  # it goes to where the player was
         self.post = None  # where it is walking to from a door
+        self.waits, self.asked = False, math.inf  # hidden until its time comes, and when the client asked for its states
         self.arrival, self.arrives = None, math.inf  # how it comes (BornInfo) and how many seconds that takes; when it is there
         self.wait = math.inf  # when it goes on; it cannot walk before the client has asked for its states
         self.sees, self.turning = 0, False  # sees: what the client has said (PackedCandidateData)
@@ -343,7 +344,32 @@ class Enemies:
         if enemy is None or enemy.arrival is None:
             return ["LowerIdle", "Alive"], {}, []
         how, seconds = enemy.arrival
-        return ["Born"], {"Born": {**how, BORN_END: time.time() + seconds, "enterTimeStamp": time.time()}}, ["LowerIdle"]
+        starts = time.time() + self.loads(enemy)
+        return ["Born"], {"Born": {**how, BORN_END: starts + seconds, "enterTimeStamp": starts}}, ["LowerIdle"]
+
+    def loads(self, enemy):
+        """How much later than now it may begin to arrive."""
+        return walker.LOADS if enemy.arrival[0][BORN_TYPE] == walker.BY_SHIP else 0.0
+
+    def waits(self, eid):
+        """The client asks for the states of an enemy. Without an answer it stays hidden, with its models loaded."""
+        enemy = self.find(eid)
+        if enemy and enemy.waits:
+            enemy.asked = min(enemy.asked, time.monotonic())
+        return bool(enemy and enemy.waits)
+
+    def heads(self, eid, nudge=0.0):
+        """The skiff flies where the enemy that it brings looks at that moment. The client has to be told, and passes over a value that it has."""
+        enemy = self.find(eid)
+        if enemy and enemy.arrival and self.loads(enemy):
+            self.session.entity_call("ServerDirctionModify", enemy.yaw + nudge, eid=eid)
+
+    def ship_comes(self):
+        """The client has created a thing of its own: the skiff that brings an enemy, if one waits for it."""
+        for group in self.groups:
+            for enemy in group.members:
+                if enemy.arrival and self.loads(enemy) and enemy.arrives < math.inf:
+                    enemy.arrives = min(enemy.arrives, time.monotonic() + enemy.arrival[1])
 
     def arrived(self, enemy):
         """An enemy stands where it was going to."""
@@ -366,7 +392,7 @@ class Enemies:
         if enemy and self.session.monsters.get(eid, 1) > 0:
             enemy.wait = time.monotonic() + random.uniform(2, 8)
             if enemy.arrival:
-                enemy.arrives = time.monotonic() + enemy.arrival[1]
+                enemy.arrives = time.monotonic() + self.loads(enemy) + enemy.arrival[1]
                 if enemy.walker:
                     enemy.walker.show_bar(walker.NO_BAR)
             if enemy.post:
@@ -380,6 +406,8 @@ class Enemies:
 
     def look(self, enemy, flags):
         """The client says what an enemy sees."""
+        if enemy.waits:
+            return
         if (enemy.sees ^ flags) & IN_SIGHT:
             enemy.seen = enemy.lost = time.monotonic()
         enemy.sees = flags

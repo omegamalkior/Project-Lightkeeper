@@ -68,7 +68,7 @@ sent, given = [], []
 me.entity_call = lambda name, *args, **kw: sent.append((name, *args))
 me.rewards.give = lambda *rewards, **more: given.append((rewards, more))
 
-same("no file, no mail", ask(323, ALL), {"count": 0, "has_more": False, "nextCursor": 0, "data": []})
+same("no file, no mail", ask(323, ALL), {"count": 0, "has_more": False, "nextCursor": -1, "data": []})
 for broken in ("{", '{"a": 1}', "[1]", "[{}]", "null"):
     write(broken)
     same("a broken file is left out", ask(323, ALL)["data"], [])
@@ -77,7 +77,9 @@ write([{"id": "a", "title": "A", "text": "one", "items": {str(ITEM): 5, "9999999
 found = ask(323, ALL)
 same("all letters", sorted(one["mailId"] for one in found["data"]), ["3", "a", "b"])
 letter = next(one for one in found["data"] if one["mailId"] == "a")
-same("what is in it", (letter["title"], letter["content"], letter["type"], letter["states"], json.loads(letter["extra"])), ("A", "one", 0, [], {}))
+same("what is in it", (letter["title"], letter["content"], letter["type"], letter["states"]), ("A", "one", 0, []))
+same("the things in it, those that there are", json.loads(letter["extra"])["itemDict"], {str(ITEM): 5})
+same("none in the others", {one["mailId"]: json.loads(one["extra"])["itemDict"] for one in found["data"] if one["mailId"] != "a"}, {"b": {}, "3": {}})
 same("not over, by the rule of the client", (letter["send_at"] + letter["valid_time"]) / 1000 > me.avatar["mail"]["a"]["sent"] / 1000, True)
 same("a number of them", (len(ask(323, {**ALL, "limit": 2})["data"]), ask(323, {**ALL, "limit": 2})["has_more"]), (2, True))
 same("how many", ask(999, {"excludeStates": ["deleted"]}), {"total": 3, "has_more": False})
@@ -112,6 +114,9 @@ ask(999, {"mails": [{"mailId": "a", "states": [], "del_states": ["rewarded", "re
 me.cs_Mail__GetSingleMailReward(b"", "a")
 me.cs_Mail__GetAllMailReward(b"")
 same("only once", len(given), 1)
+back = ask(mail.MARK, {"mails": [{"mailId": "a", "uniqueId": "", "states": ["read"], "del_states": []}]})["mails"][0]["mail"]
+same("the whole letter comes back, with all its states", (back["title"], sorted(back["states"]), json.loads(back["extra"])["itemDict"]),
+     ("A", ["read", "rewarded"], {str(ITEM): 5}))
 ask(999, {"mails": [{"mailId": "a", "states": ["read"]}]})
 same("those that can be deleted", [one["mailId"] for one in ask(999, {"beg_ts": 0, "end_ts": 0, "limit": 0, "includeStates": ["read"],
                                                                     "excludeStates": ["keep"]})["data"]], ["a"])

@@ -12,6 +12,11 @@ ENTRANCE, DETOUR = "Find the entrance to the Old City's sewage facility.", "Find
 SEWAGE, PLANT = "Defeat the Fallen combatants in the sewage facility.", "Defeat the Fallen combatants."
 HAMMER = "Resonate with the Giant Hammer to unleash your Light."
 
+# The Wretches that the film in the middle shows: their keys in the level script, and where it leaves them (MontageData)
+FILM_WRETCHES = {"7D9oBbwiEBmhPZdQAYMefY": (-116.3, 24.9, -222.3), "A3zaTW6PAnSeSLiLqHaWPa": (-110.8, 25.0, -224.7),
+                 "ijpLwS7ub93nHdpztXzTjT": (-105.4, 26.1, -225.2), "y6UqZmiN8cz6i7XLjTY9cm": (-101.1, 26.4, -228.2),
+                 "BH4jQcDVZ54mu4WzMxogTJ": (-95.7, 27.5, -228.6), "N7gNxUTHm3uVKSjQZmyLNS": (-89.3, 28.9, -230.8)}
+
 STORY = [
     {"movie": "iec_m2_intro_new", "back": ((-269.6, 77.9, 150.9), -2.967), "floor": 30},
     # 1: the way down to the sewers
@@ -37,11 +42,11 @@ STORY = [
     {"go": SEWAGE, "at": (-107.1, 33.0, -118.0), "range": 6, "back": ((-106.5, 32.8, -118.0), -3.124), "floor": 5},
     {"go": "Approach the Sentinel's Piece and observe the Light.", "at": (-104.7, 25.5, -195.3), "range": 7},
     {"go": "Resonate with the Sentinel's Piece to unleash Wolf's Light.", "at": (-134.0, 27.0, -206.6), "range": 6,
-     "back": ((-108.6, 25.3, -200.4), -1.763)},
+     "back": ((-108.6, 25.3, -200.4), -1.763), "actors": FILM_WRETCHES},
     {"movie": "iec_m2_mid01", "freezes": True},  # it has the lesson of Wolf's Strike: the player casts it
     # 3: the factory
     {"quest": "Underneath the Old City", "fight": "Proceed onward.", "back": ((-126.5, 23.9, -213.9), 2.199), "enemies": [
-        *some(3, WRETCH, (-105.8, 24.6, -224.3), -65), *some(3, WRETCH, (-109.0, 24.6, -221.5), -65)]},
+        (WRETCH, at, -65) for at in FILM_WRETCHES.values()]},
     {"go": "Proceed onward.", "at": (-82.8, 29.0, -237.3), "range": 5},
     {"go": "Proceed onward.", "at": (-77.0, 28.8, -253.0), "range": 3, "back": ((-83.3, 28.9, -231.7), 3.089)},
     {"quest": "Water Purification Plant", "go": PLANT, "at": (-70.0, 17.5, -263.0), "range": 6, "back": ((-78.3, 28.8, -249.8), 2.897)},

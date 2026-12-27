@@ -178,6 +178,7 @@ class Handlers:
 
     def cs_State__Handle(self, eid, command=0, *rest):
         """What the player does now."""
+        self.others.does("State.HandleFromRPC", command, *rest)
         if command in (SPEEDS_UP, SLOWS_DOWN):
             self.sparrow.fast = command == SPEEDS_UP
 

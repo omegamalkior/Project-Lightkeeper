@@ -9,6 +9,7 @@ import time
 
 import combat
 import gate
+import hotfix
 import missions
 
 BIRDS = {  # SceneEffect, by its key in the level script: a flock that he scares up -> where, and how near he has to be
@@ -26,6 +27,7 @@ WORDS = "Task_etsKeyWords"  # what the button with the words of the mission show
 class Sights:
     def __init__(self, session):
         self.session = session
+        self.framed = False  # the client knows what the bubble of a Ghost looks like
         self.forget()
 
     def forget(self):
@@ -100,6 +102,9 @@ class Sights:
         """Zev shows what he thinks. It is the picture that a player of the team can send (PingData, type quickMsg); the client says how long."""
         zev = self.session.zev.eid
         if zev in self.session.guids:
+            if not self.framed:
+                self.framed = True
+                hotfix.send(self.session, hotfix.ghost_bubble((NOTICE, THUMB, HEART)))
             self.session.entity_call("Ping.EnsureAddPingData", zev.decode(), {QUICK_MESSAGE: [{
                 "spaceNo": self.session.spaceno, "targetId": zev.decode(), "bubbleId": image}]}, True, eid=self.session.avatar_id)
 

@@ -9,6 +9,7 @@ FAST = 9.0  # metres a second: a little more than the player runs
 AHEAD, AGAIN = 9.0, 8.0  # metres that he likes to be ahead of the player, and how near the player has to come when he waits
 ASIDE = 4.0  # so far the player may be from the path before it counts as being behind
 SLOW = 0.5  # he does not creep
+LIGHT = "me20323"  # BaseModel, "M1 Ghost shining effect 2": the glow around him
 PICKS_UP = 12.0  # metres a second, every second: he neither starts nor stops at once
 
 
@@ -72,6 +73,10 @@ class Zev:
         self.pos = list(position)
         self.eid = self.session.create_person("NPC_Zev", self.pos, free=True, **{
             "npcNickName": "3757510135", **identity(self.session.mission, position)})
+
+    def shine(self):
+        """His model has no light of its own. The client does without an effect whose entity has no model yet."""
+        self.session.entity_call("SFX.PlayEffectCharIDByServer", LIGHT, LIGHT, eid=self.eid)
 
     def leave(self):
         """He hides himself."""

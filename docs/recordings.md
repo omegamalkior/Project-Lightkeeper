@@ -64,6 +64,8 @@ in a row, and an `index.json`. What to know:
   inside (`gate.GAME_SERVICE`); everything else is from the server (`gate.CLIENT`): 8 `update_aoi_info`, 9 `update_aoi_guid`,
   10 `update_aoi_props`, 12 `area_create_entity`, 14 `set_space_data`, 15 `traceroute`, 16 `ping`.
 - What the server sends is there two or three times. The reader leaves out the copies.
+- A long message is several files of up to 128 KB, one after the other in its direction, and only the first begins with a length. That of a player who
+  has played for long is one of these. The reader puts them together.
 - `index.json` has the time of each message (`t_ms`), unless the recorder was stopped the hard way. Then the reader goes by
   the pings, which are 2 seconds apart.
 - Somewhere in the middle there is a stretch of older messages, from about two and a half minutes earlier. The reader

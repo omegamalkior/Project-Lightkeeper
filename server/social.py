@@ -3,7 +3,11 @@ docs/social.md says what goes over the wire."""
 import base64
 import json
 import struct
+import sys
+import time
 
+import chat
+import friends
 import gate
 import mail
 import rankings
@@ -13,7 +17,12 @@ HEAD = struct.Struct("<IHB")  # of a frame: its length, which part of the servic
 BASE, KEEP_ALIVE, LIST, USERS, HELLO = 1, 1, 3, 4, 5  # the part that is always there, and its commands
 # The parts of the service and the number that we give each of them. The client asks for the list and uses it from then on
 MODULES = {name: 16 + n for n, name in enumerate(("svc-user", "saf", "igc", "ngsocial", "mesh", "namecard", "socialmatrix_base"))}
-sessions = {}  # {aid: the session on the game server}
+SEARCH = {"name", "cursor", "limit"}  # what a search for players holds
+NOW = 19  # svc-user: what time it is
+BROKEN = 500  # an error of ours; the client has a text for it
+BIGGEST = 1 << 20  # bytes of a frame; ours
+sessions = {}  # {aid: the session on the game server}. It stays when he leaves
+connections = {}  # {aid: his connection to this service}: those are online
 
 
 def token(aid):
@@ -32,29 +41,71 @@ async def serve(reader, writer):
     """One connection. We speak first: a hello without encryption, and three empty texts for what would belong to it."""
     connection = Connection(writer)
     writer.write(struct.pack("<IBBHHH", 12, 0, 0, 0, 0, 0))
-    size, = struct.unpack("<I", await reader.readexactly(4))
-    await reader.readexactly(size - 4)
-    while True:
-        try:
+    try:
+        size, = struct.unpack("<I", await reader.readexactly(4))
+        await reader.readexactly(size - 4)
+        while True:
             size, part, command = HEAD.unpack(await reader.readexactly(HEAD.size))
+            if not HEAD.size <= size <= BIGGEST:
+                raise ConnectionError(f"a frame of {size} bytes")
             data = await reader.readexactly(size - HEAD.size)
-        except (EOFError, ConnectionError):  # IncompleteReadError is an EOFError
-            gate.LOGF("social: closed")
-            return
-        connection.receive(part, command, json.loads(data or b"{}"))
-        await writer.drain()
+            connection.receive(part, command, json.loads(data or b"{}"))
+            await writer.drain()
+    except (EOFError, ConnectionError) as error:  # IncompleteReadError is an EOFError
+        gate.LOGF(f"social: closed ({type(error).__name__})")
+    finally:
+        connection.close()
+
+
+def push(aid, part, command, payload):
+    """Something that he did not ask for, if he is there."""
+    if connection := connections.get(aid):
+        connection.push(part, command, payload)
+
+
+def exists(aid):
+    return aid in sessions or aid in gate.DB.avatars()
 
 
 def user(aid):
+    aid = str(aid)
     session = sessions.get(aid)
-    return {"aid": aid, "name": session.avatar.get("name", "") if session else "", "is_online": bool(session)}
+    avatar = session.avatar if session else gate.DB.avatars().get(aid, {})
+    return {"aid": aid, "name": avatar.get("name", ""), "is_online": aid in connections}
+
+
+def search(wish):
+    """Players by a part of the name. The client asks for the rest about them itself."""
+    wanted, start, many = str(wish["name"]).strip().lower(), friends.number(wish["cursor"]), friends.number(wish["limit"]) or 20
+    everybody = {**gate.DB.avatars(), **{aid: session.avatar for aid, session in sessions.items()}}
+    found = sorted(aid for aid, avatar in everybody.items() if wanted and wanted in avatar.get("name", "").lower())
+    return {"users": [user(aid) for aid in found[start:start + many]], "cursor": start + many if len(found) > start + many else 0}
+
+
+def keep(aid):
+    """His name card as it is now, for when he is not here."""
+    if session := sessions.get(aid):
+        friends.STORE.get("cards")[aid] = json.loads(json.dumps(session.playercard.fields()))
+        friends.STORE.save()
+
+
+def moved(aid, online):
+    """He has come or gone. That he has does not depend on whether his friends can be read."""
+    try:
+        friends.Friends(sys.modules[__name__], aid).tell(online)
+        keep(aid)
+    except OSError as error:
+        gate.LOGF(f"social: {friends.path()} cannot be read or written: {error!r}")
 
 
 def card(aid, fields):
-    """The name card of a player who is on our server: the fields that he asks for."""
-    if not (session := sessions.get(str(aid))):
+    """The name card of a player: the fields that he asks for. Of somebody who is not here, it is the last one."""
+    aid = str(aid)
+    session = sessions.get(aid)
+    data = session.playercard.fields() if session else friends.STORE.get("cards").get(aid)
+    if not data:
         return {}
-    data = session.playercard.fields()
+    data = {**data, "onlineState": int(aid in connections)}
     return {name: data[name] for name in fields.split(",") if name in data} if fields else data
 
 
@@ -75,28 +126,82 @@ def web(service, path, body):
 
 class Connection:
     def __init__(self, writer):
-        self.writer, self.aid = writer, None
+        self.writer, self.aid, self.pushed, self.over = writer, None, 0, False
+        self.later = None  # while a question is answered: what is pushed meanwhile comes after the answer
+
+    def enter(self, aid):
+        """The first question says whose connection it is, and that stays so. Whether he is who he says is not checked: before the
+        server lets in anybody from another computer, it has to be."""
+        aid = str(aid or "")
+        self.aid = self.aid or aid or None
+        if self.over or aid and aid != self.aid:
+            return False
+        if self.aid in sessions and connections.get(self.aid) is not self:  # he may be here before he is on the game server
+            before, connections[self.aid] = connections.get(self.aid), self
+            if before:
+                before.over = True
+            else:
+                moved(self.aid, True)
+        return True
+
+    def close(self):
+        if self.aid and connections.get(self.aid) is self:  # not when he is back already
+            del connections[self.aid]
+            moved(self.aid, False)
+        self.over = True
+
+    def push(self, part, command, payload):
+        if self.later is not None:
+            self.later.append((part, command, payload))
+            return
+        self.pushed += 1
+        head = {"rpcid": f"P{self.pushed}", "errorcode": 0, "metaData": {"first-push-packet": "1"} if self.pushed == 1 else {}}
+        self.writer.write(frame(part, 0, {"header": head, "body": {
+            "cmd": command, "payload": base64.b64encode(json.dumps(payload).encode()).decode()}}))
+        gate.LOGF(f"social: to {self.aid}: {part} {command}")
 
     def receive(self, part, command, message):
         if part == 0:
             self.writer.write(frame(0, 0, {"code": 0}))
             return
         head, body = message.get("header", {}), message.get("body", {})
-        self.aid = head.get("aid", self.aid)
+        if not self.enter(head.get("aid")):
+            raise ConnectionError("a question in the name of somebody else, or on a connection that another one has replaced")
         payload = json.loads(base64.b64decode(body["payload"])) if body.get("payload") else None
-        answer = self.answer(part, command, body.get("cmd", 0), payload)
-        if (part, command) != (BASE, KEEP_ALIVE):
-            gate.LOGF(f"social: {part}.{command} {body.get('cmd')} {str(payload)[:1500]} -> {str(answer)[:1500]}")
-        self.writer.write(frame(part, command, {"header": {"rpcid": head.get("rpcid"), "errorcode": 0}, "body": {
-            "cmd": body.get("cmd", 0) + 1, "errorcode": 0, "payload": base64.b64encode(json.dumps(answer).encode()).decode()}}))
+        error, self.later = 0, []
+        try:
+            answer = self.answer(part, command, body.get("cmd", 0), payload)
+        except friends.Refused as refused:
+            answer, error = {}, refused.args[0]
+        except OSError as other:
+            gate.LOGF(f"social: {part}.{command} {body.get('cmd')}: {other!r}")
+            answer, error = {}, BROKEN
+        later, self.later = self.later, None
+        if part == MODULES["igc"] and body.get("cmd") in chat.COMMANDS:  # what players write to each other is not for the log
+            gate.LOGF(f"social: chat {body['cmd']}, {len(str(payload))} characters -> {error or 'done'}, {len(str(answer))} characters")
+        elif (part, command) != (BASE, KEEP_ALIVE):
+            gate.LOGF(f"social: {part}.{command} {body.get('cmd')} {str(payload)[:1500]} -> {error or ''}{str(answer)[:1500]}")
+        self.writer.write(frame(part, command, {"header": {"rpcid": head.get("rpcid"), "errorcode": error, "errormsg": ""}, "body": {
+            "cmd": body.get("cmd", 0) + 1, "errorcode": error, "payload": base64.b64encode(json.dumps(answer).encode()).decode()}}))
+        for one in later:
+            self.push(*one)
 
     def answer(self, part, command, number, payload):
         if (part, command) == (BASE, LIST):
             return {"modules": [{"name": name, "main_cmd": main} for name, main in MODULES.items()]}
         if (part, command) == (BASE, USERS):
-            return {"data": [user(aid) for aid in payload["aids"]]}
+            who = friends.Friends(sys.modules[__name__], self.aid)
+            return {"data": [who.user(str(aid)) for aid in payload["aids"]]}
+        if part == MODULES["saf"] and self.aid in sessions:
+            return friends.Friends(sys.modules[__name__], self.aid).answer(number, payload)
+        if part == MODULES["svc-user"] and number == NOW:
+            return {"ts": int(time.time())}
+        if part == MODULES["svc-user"] and isinstance(payload, dict) and SEARCH <= {*payload}:
+            return search(payload)
         if part == MODULES["svc-user"]:
             return {"client_info": user(self.aid)}
+        if part == MODULES["igc"] and number in chat.COMMANDS and self.aid in sessions:
+            return chat.Chat(sys.modules[__name__], self.aid).answer(number, payload)
         if part == MODULES["igc"] and mail.meant(number, payload) and self.aid in sessions:
             return sessions[self.aid].mail.answer(payload)
         if part == MODULES["mesh"]:

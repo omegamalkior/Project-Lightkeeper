@@ -2,6 +2,7 @@
 Nobody can hurt them, and their bullets cost nothing: the fight is the player's."""
 import math
 import random
+import time
 
 import combat
 import enemies
@@ -13,6 +14,9 @@ GUNMAN = "Common_NPC_Guerrilla_RedSea"  # MonsterPrefab: it has the skill that a
 GIVES_WAY = {"n2227": (-521.6, 100.2, 703.6), "n2228": (-514.9, 100.2, 703.4)}  # these two run back to the steps when the Fallen come; from the recording
 BACKWARDS = 4.7  # metres a second: runspeed and backSpeedRatio of BaseModel, in a fight
 REST = (0.8, 2.5)  # seconds between two bursts; ours
+BURSTS = (4, 7)  # until the rifle is empty; ours
+ANIM, ANIM_END = 44, 45  # StateCmdType
+RELOAD, RELOADS = 90010, 9.7  # MonsterShowAnimationData: he kneels down, reloads and gets up again; seconds
 
 
 class Soldier:
@@ -20,6 +24,7 @@ class Soldier:
         self.eid, self.pos, self.target = eid, position, None
         self.goes, self.way = False, way  # whether he runs, and where to
         self.shoots, self.shot, self.shots = 0.0, 0, 0  # when the next shot is, and which one of a burst
+        self.bursts, self.kneels = random.randint(*BURSTS), None  # how many are left; until when he reloads
 
 
 class Militia:
@@ -45,6 +50,10 @@ class Militia:
         fight = self.session.combat
         gun = there and combat.gun(GUNMAN, fight.scene, fight.level)
         for soldier in self.soldiers:
+            if soldier.kneels:
+                if now < soldier.kneels:
+                    continue
+                self.stand(soldier)
             enemy = min(there, key=lambda e: math.dist(e.pos, soldier.pos), default=None)
             if enemy and enemy.eid != soldier.target:
                 self.session.set_props(soldier.eid, {"faceType": enemies.FACE_ENTITY, "targetID": enemy.eid.decode()})
@@ -53,8 +62,20 @@ class Militia:
             if soldier.way and (enemy or soldier.goes):
                 moved.append(self.give_way(soldier))
             if enemy and gun and now > soldier.shoots:
-                self.shoot(soldier, gun, now)
+                if soldier.bursts or soldier.goes:
+                    self.shoot(soldier, gun, now)
+                else:
+                    self.kneel(soldier, now)
         return moved
+
+    def kneel(self, soldier, now):
+        """His rifle is empty."""
+        soldier.kneels, soldier.bursts = now + RELOADS, random.randint(*BURSTS)
+        self.session.entity_call("State.HandleFromRPC", ANIM, {"nonPlayerShowID": RELOAD, "enterTimeStamp": time.time()}, eid=soldier.eid)
+
+    def stand(self, soldier):
+        soldier.kneels = None
+        self.session.entity_call("State.HandleFromRPC", ANIM_END, {}, eid=soldier.eid)
 
     def give_way(self, soldier):
         """He runs backwards, with his eyes and his gun on the enemy."""
@@ -76,4 +97,6 @@ class Militia:
             soldier.shot, soldier.shots = 0, random.randint(*gun.burst)
         soldier.shot += 1
         soldier.shoots = now + (gun.interval[0] if soldier.shot < soldier.shots else random.uniform(*REST))
+        if soldier.shot == soldier.shots:
+            soldier.bursts = max(soldier.bursts - 1, 0)
         self.session.combat.show_shot(soldier, gun, soldier.target.decode())

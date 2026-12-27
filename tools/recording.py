@@ -22,6 +22,7 @@ import gate, mpack
 MOVES = {'update_aoi_info', 'update_pos_info', 'update_aoi_guid'}
 QUIET = {'ping', 'traceroute', 'reg_md5_index', 'ctrl_message'}
 CLIENT = {number: name for name, number in gate.CLIENT.items()}
+LONGEST = 16 << 20  # bytes; a length above this is none
 OPER_CALL = 48  # PropItem.oper: not a property, but a call (field 5, AreaMessage). The live server packs all its calls that way
 LISTS = {9, 37, 42, 44}
 paths = os.path.join(ROOT, 'runtime', 'tables', 'UPropertyPath.json')
@@ -39,8 +40,33 @@ def files(recording):
     index = next((json.loads(read(n)) for n in names if n.endswith('index.json')), {})
     times = {f['file']: f['t_ms'] / 1000 for f in index.get('frames', []) if 't_ms' in f}
     found = sorted((int(m[1]), n) for n in names if (m := re.search(r'(\d+)_(?:c2s|s2c)\.bin$', n)))
+    open_ = {}  # c2s or s2c -> a long message whose end is still missing: number, seconds, content
     for number, name in found:
-        yield number, times.get(os.path.basename(name)), read(name)
+        way, data, seconds = name[-7:-4], read(name), times.get(os.path.basename(name))
+        if way in open_:
+            first, since, start = open_[way]
+            if missing(start + data) is not None:
+                number, seconds, data = first, since, start + data
+            else:  # it does not go on here: what there is of it stays as it was
+                yield open_[way]
+            del open_[way]
+        if missing(data):
+            open_[way] = number, seconds, data
+        else:
+            yield number, seconds, data
+    yield from open_.values()
+
+
+def missing(data):
+    """How much of the last message in it is not there: 0 if it is whole, None if these are no messages. The recorder writes a long message, such as
+    the player at the login, as several files of up to 128 KB, and only the first of them begins with a length."""
+    i = 0
+    while i + 6 <= len(data):
+        n = int.from_bytes(data[i:i + 4], 'little')
+        if not 2 <= n <= LONGEST:
+            return None
+        i += 4 + n
+    return max(i - len(data), 0) if i >= len(data) else None
 
 
 def split(data):
