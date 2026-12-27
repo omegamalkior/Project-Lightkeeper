@@ -483,8 +483,9 @@ class Prologue:
         self.log(f"prologue: step {self.step} {json.dumps(step)[:200]}")
         if "back" in step:  # a checkpoint fills the reserve
             for slot, ammo in self.ammo.items():
-                ammo[3] = magazine(ammo[1])[1]
-                self.show_ammo(slot)
+                if slot != strikes.HAND:  # there is no reserve for what he has found
+                    ammo[3] = magazine(ammo[1])[1]
+                    self.show_ammo(slot)
         if "take" in step:  # there is no way for him (missions.py)
             self.hole = None
             self.teleport(*step["take"])
@@ -1130,7 +1131,7 @@ class Prologue:
     def more_ammo(self, kind):
         """Another magazine for the weapons with this ammoType (WeaponData): 1 primary, 3 heavy."""
         for slot, ammo in self.ammo.items():
-            if table("WeaponData").get(ammo[1], {}).get("ammoType", 1) == kind:
+            if table("WeaponData").get(ammo[1], {}).get("ammoType", 1) == kind and slot != strikes.HAND:
                 size, reserve = magazine(ammo[1])
                 if self.beginner and kind == 3:  # in the recording a brick gives 2 to 10, and he never has more than at the start
                     ammo[3] = min(ammo[3] + random.randint(*BRICK), size + reserve - ammo[2])
@@ -1322,6 +1323,7 @@ class Prologue:
                 self.perks.fire(self.slot)
                 self.ammo[self.slot][2] = max(0, self.ammo[self.slot][2] - 1)
                 self.show_ammo(self.slot)
+                self.acts.fired()
                 if self.beginner and not self.guides and self.slot == "kinetic" and self.ammo[self.slot][2] <= BULLETS[RIFLE][0] // 4:
                     self.explain(RELOAD)
             if command == CMD_HIT:

@@ -1,6 +1,7 @@
 """The strike "Nexus Interface" (dungeon 300501 and its harder forms): the Vex build a Sentinel in a world of their own, and
 Zephyrus watches over it. Read off a video like fulminator.py (docs/missions.md). The way in, the result and the chest are strikes.py's."""
 import courses
+from courses import GONE
 
 # Texts by their number, as in rescue.py
 DATA, ANOTHER, SIMULATED, TRANSMISSION, FIREWALL, CENTRAL = (  # the titles
@@ -14,6 +15,8 @@ GOBLIN, FANATIC, HARPY, HOBGOBLIN, SNIPER, HYDRA, SPHINX = (
     "Common_Vex_Sphinx_HyperBeam_Head")
 MINOTAUR = "Strike3_Vex_Minotaur_SlapRifle_Elite"
 SHIELD = 0.77  # so much of the bar of Zephyrus was left when he began with the Sentinel
+BELTS, FANS = [f"加速带{n}" for n in (1, 3, 4, 6, 8)], [f"激光陷阱{n}" for n in (1, 2, 3)]  # in the tunnel: they speed him up; beams that turn
+SEE_THROUGH, FADES = 0, 1  # the two groups of the ArtModelMgrEntity, which changes the big arm
 GLASS = "s4332"  # BaseModel: the lens of the Vex
 
 
@@ -39,18 +42,20 @@ def story(dungeon):
         c.way(PORTAL, back(3), 12, back(3))]
     c.title = ANOTHER
     rift = [
-        c.smash(LENS, HOBGOBLIN, GLASS, "透镜7", back=c.back(back(12)), around=around(
+        c.smash(LENS, HOBGOBLIN, GLASS, "透镜7", back=c.back(back(12)), unmarked=True, around=around(
             ("机制米诺陶1", MINOTAUR), ("机制米诺陶2", MINOTAUR), ("E1_M16", FANATIC, FANATIC), ("E1_M17", FANATIC, FANATIC))),
         c.way(STREAM, back(15), 9, back(12))]
     c.title = SIMULATED
     arm = [
-        c.smash(ARM, HOBGOBLIN, GLASS, *(f"透镜{n}" for n in range(1, 7)), back=c.back(back(4)), around=around(
+        c.smash(ARM, HOBGOBLIN, GLASS, *(f"透镜{n}" for n in range(1, 7)), back=c.back(back(4)), unmarked=True,
+                sets=c.sets(锁定罩特效=None), around=around(
             ("E2_九头蛇", HYDRA), "E2米诺陶L", "E2米诺陶R", ("E2_女妖1", HARPY), ("E2_女妖4", HARPY), ("E2_L1", GOBLIN, GOBLIN), ("E2_R1", GOBLIN, GOBLIN))),
         c.fight(VEX, ("新怪试验", SPHINX), ("E2_L2", GOBLIN, GOBLIN), ("E2_R2", GOBLIN, GOBLIN), ("E2_R3", GOBLIN, GOBLIN), ("E2_狙击L", HOBGOBLIN),
-                ("E2_狙击R", HOBGOBLIN), back=c.back(back(4))),
-        c.way(FORWARD, back(5), 9, back(4))]
+                ("E2_狙击R", HOBGOBLIN), back=c.back(back(4)),
+                sets=c.sets(锁定罩特效=GONE, 锁定罩销毁特效=None, 场景对象管理器={"takeEffectID": SEE_THROUGH})),
+        c.way(FORWARD, back(5), 9, back(4), sets=c.sets(锁定罩销毁特效=GONE, 场景对象管理器={"takeEffectID": FADES}, 数据流出=None))]
     c.title = TRANSMISSION
-    ride = [c.way(SPARROW, back(6), 14, back(5))]
+    ride = [c.way(SPARROW, back(6), 14, back(5), sets=c.sets(**dict.fromkeys(BELTS + FANS)))]
     c.title = FIREWALL
     wall = [
         c.fight(INTERFACE, "E3_独眼巨人", ("E3_M7", GOBLIN, GOBLIN), ("E3_M5", GOBLIN, GOBLIN), ("E3_高等哥布林", GOBLIN, GOBLIN), ("E3_M0", FANATIC, FANATIC),
@@ -63,11 +68,12 @@ def story(dungeon):
     boss, last = "Boss1", c.back(back(9))
     core = [
         c.fight(MIND, boss, back=last, until=SHIELD),
-        c.smash(SENTINEL, HOBGOBLIN, GLASS, *(f"透镜E4{n}" for n in range(1, 6)), back=last, stands=around(boss), around=around(
+        c.smash(SENTINEL, HOBGOBLIN, GLASS, *(f"透镜E4{n}" for n in range(1, 6)), back=last, unmarked=True, sets=c.sets(Boss锁定特效=None),
+                stands=around(boss), around=around(
             "E4_独眼巨人1", ("E4_M9", GOBLIN, GOBLIN), ("E4_M10", GOBLIN, GOBLIN), ("E4_女妖1", FANATIC)), waves=[
                 (10, around("Boss米诺陶1", ("E4_M1", GOBLIN, GOBLIN), ("E4_M2", GOBLIN), ("E4_女妖4", FANATIC))),
                 (22, around("E4_独眼巨人2", "Boss米诺陶2", ("E4_M3", GOBLIN, GOBLIN), ("E4_M4", GOBLIN, GOBLIN)))]),
-        c.fight(MIND, boss, back=last, starts=SHIELD, help=[
+        c.fight(MIND, boss, back=last, starts=SHIELD, sets=c.sets(Boss锁定特效=GONE, Boss锁定特效1=None), help=[
             (0.6, around(("E4_M5", GOBLIN, GOBLIN), ("E4_M6", GOBLIN, GOBLIN))),
             (0.35, around(("E4_M32", GOBLIN, GOBLIN), ("E4_M42", GOBLIN, GOBLIN)))])]
     return ruins + rift + arm + ride + wall + core

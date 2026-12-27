@@ -1,6 +1,7 @@
 """The strike "Fulminator" (dungeon 300205 and its harder forms): the Fallen have a machine that makes storms, and Vanok runs it.
 Read off a video like rescue.py (docs/missions.md). The way in, the result and the chest are strikes.py's."""
 import courses
+from courses import GONE
 
 # Texts by their number, as in rescue.py
 ALARM, APPROACH, SNEAK, HUNT, DIVE, UP, RECAPTURE = (  # the titles
@@ -15,6 +16,7 @@ DREG, ELITE, SHANK, HEAVY, EXPLODER, WRETCH, MARAUDER, MARKSMAN, SERVITOR = (
     "Common_Fallen_Vandal_WireRifle_Normal", "Common_Fallen_Servitor_Default_Elite")
 CAPTURED = 55  # seconds until the control room was theirs, all three of them
 SHIELD = 0.55  # so much of the bar of Vanok was left when his Servitors came
+DRAWS = "boss吸取电流_L", "boss吸取电流_R", "boss吸取电流_补充L", "boss吸取电流_补充R"  # the current that Vanok draws out of the towers
 
 
 def story(dungeon):
@@ -71,11 +73,13 @@ def story(dungeon):
     boss, servitors = "Thunder Captain_RG-Strike1_ThunderCaptain_Final 0005", ("左侧闪电魔眼", "右侧闪电魔眼")
     top = c.back(back(11))
     storm = [
-        c.fight(VANOK, boss, back=top, until=SHIELD, help=[
+        c.fight(VANOK, boss, back=top, until=SHIELD, sets=c.sets(**dict.fromkeys(DRAWS)), help=[
             (0.85, around(("B5_飞机L", SHANK, SHANK, SHANK), ("B5_飞机R", SHANK, SHANK, SHANK))), (0.7, around(("B5_人形主力", DREG, DREG, DREG, ELITE)))]),
-        c.fight(CORES, *servitors, back=top, stands=around(boss)),
-        c.smash(CORES, ELITE, courses.TOWER, "充能塔L", "充能塔R", back=top, stands=around(boss)),
-        c.fight(VANOK, boss, back=top, starts=SHIELD, help=[
+        c.fight(CORES, *servitors, back=top, stands=around(boss), sets=c.sets(**dict.fromkeys(DRAWS, GONE), 召唤魔眼特效L=None, 召唤魔眼特效R=None)),
+        c.smash(CORES, ELITE, courses.TOWER, "充能塔L", "充能塔R", back=top, stands=around(boss), sets=c.sets(
+            召唤魔眼特效L=GONE, 召唤魔眼特效R=GONE, 核心逸出电流_L=None, 核心逸出电流_R=None), bursts=c.bursts(
+                充能塔L=("核心碎裂特效L",), 充能塔R=("核心碎裂特效R",))),
+        c.fight(VANOK, boss, back=top, starts=SHIELD, sets=c.sets(核心逸出电流_L=GONE, 核心逸出电流_R=GONE), help=[
             (0.53, around(("B5_刺客L", MARAUDER), ("B5_刺客R", MARAUDER), ("B5_飞机R", SHANK, SHANK))),
             (0.4, around(("B5_近战L", WRETCH), ("B5_近战R", WRETCH), ("B5_勇士", ELITE, ELITE)))])]
     return way_in + hall + control + lake + shaft + storm

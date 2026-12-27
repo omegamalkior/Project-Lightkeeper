@@ -52,15 +52,15 @@ def story(dungeon):
                 (hangar + "5", BEAST, BEAST), (hangar + "6", BEAST, BEAST), back=c.back(back(3))),
         c.smash(CORE, STRONG, DEVICE, hangar + "装置左1", hangar + "装置右1", back=c.back(back(3)), around=around(hangar + "掉球怪左1", hangar + "掉球怪右1"),
                 slag=BOMBERS),
-        c.way(VENT, hangar + "井盖", 6, back(3)),
-        c.way(HEAD, back(4), 12, back(4)),
+        c.way(VENT, hangar + "井盖", 6, back(3), sets=c.about("高温蒸汽", hangar + "井盖", 20) + c.about("上升气流", hangar + "井盖", 90)),
+        c.way(HEAD, back(4), 12, back(4), sets=c.about("活塞蒸汽", "跳跳乐移动平台1", 80)),
         c.way(HEAD, back(5), 9, back(4), around=around(*((f"管道{n}", PSION) for n in (1, 2, 3, 5))))]
     works = [
         c.fight(WORKSHOP, (shop + "先锋近战右1", GLADIATOR), (shop + "狗左", BEAST, BEAST, BEAST, BEAST), (shop + "狗右", BEAST, BEAST, BEAST),
                 back=c.back(back(6))),
         c.fight(OFFICER, one("百夫长_1"), one("百夫长_2"), (shop + "阵地1", STRONG), (shop + "阵地2", STRONG), (shop + "阵地5", LEGIONARY),
                 (shop + "阵地6", LEGIONARY), back=c.back(back(6))),
-        c.way(HEAD, "上升气流", 7, back(6), around=around(
+        c.way(HEAD, "上升气流", 7, back(6), sets=c.about("上升气流", "上升气流", 20), around=around(
             (shop + "高地盾1", PHALANX, PHALANX), (shop + "高地盾3", PHALANX, PHALANX), (shop + "远程1", PSION), (shop + "远程4", PSION),
             (shop + "高地霰弹1", SHOTGUN), (shop + "补充草怪1", BEAST, BEAST), (shop + "补充草怪2", BEAST, BEAST))),
         c.way(HEAD, back(7), 9, back(6)),
@@ -70,7 +70,7 @@ def story(dungeon):
         c.way(TOGURK, back(9), 14, back(8))]
     boss, room, last = "托格，乌尔克", "BOSS房", c.back(back(9))
     end = [
-        c.fight(TOGURK, boss, back=last, until=GONE, help=[
+        c.fight(TOGURK, boss, back=last, until=GONE, sets=c.about("蒸汽特效", boss, 60) + c.about("上升气流", back(9), 60), help=[
             (0.9, around((room + "小怪第一波1", LEGIONARY, BEAST), (room + "小怪第一波2", LEGIONARY, BEAST))),
             (0.75, around((room + "小怪第二波1", STRONG, BEAST), (room + "小怪第二波2", PSION, BEAST)))]),
         c.fight(TROOP, (lord + "左精英1", STRONG), (lord + "左精英2", STRONG), (lord + "右精英1", STRONG), (lord + "右精英2", STRONG),
@@ -79,7 +79,9 @@ def story(dungeon):
                 back=last, stands=around(boss)),
         c.smash(STABILIZER, STRONG, DEVICE, room + "装置左", room + "装置右", room + "装置中1", back=last, stands=around(boss), around=around(
             one(room + "掉球怪左"), one(room + "掉球怪右"), one(room + "掉球怪中"), (lord + "机制中盾1", SHIELD), (lord + "机制左盾1", PHALANX),
-            (lord + "机制右盾1", PHALANX)), slag=BOMBERS),
+            (lord + "机制右盾1", PHALANX)), slag=BOMBERS, bursts=c.bursts(**{
+                f"{room}装置左": ("左预警特效", "左灼烧范围特效1"), f"{room}装置右": ("右预警特效", "右灼烧范围特效1"),
+                f"{room}装置中1": ("中后预警特效", "中后灼烧范围特效1")})),
         c.fight(TOGURK, boss, back=last, starts=GONE, help=[
             (0.45, around((room + "小怪第三波左1", LEGIONARY, BEAST), (room + "小怪第三波右1", LEGIONARY, BEAST))),
             (0.3, around(("刷怪笼 - 霰弹左", SHOTGUN), ("刷怪笼 - 霰弹右", SHOTGUN), ("刷怪笼 - 远程左", PSION), ("刷怪笼 - 远程右", PSION)))])]

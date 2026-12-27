@@ -20,7 +20,9 @@ of its own, which prologue.Prologue runs. Besides what that knows, a step can ha
   cries   (share, DialogData key): what one hears then
   code    a passcode that he is to enter (Script.enter, codes.py)
   unmarked  the objective has no mark in the world
-  sets    things of the level script that are there from here on, or change: (key, Status_state or None) of each (Script.sets)
+  sets    things of the level script that are there from here on, or change: (key, Status_state, None, GONE or properties) of each (Script.sets)
+  bursts  what one sees when something is broken: {its key: (key of an effect,)}, or (key of a warning, key of the hot ground that is there
+          then). It stays hot, and hurts (Script.bursts)
   message what appears for some seconds at the top of the screen (MessageData key)
   zone    a place that he is to capture: (key of the script, seconds that he has to stand in it) (Script.capture)
   slag    words in the names of the enemies that leave slag, which he can throw at what is to be broken (orbs.Slag)
@@ -53,9 +55,15 @@ CARRY = "10008"  # SkillLiteTransformData: he carries a power cell with a shield
 CELL = "Raid1BarrierBattery"  # SunshinePrefabData, as the level script says
 ACCESS, GRAB = 1000028, 41  # BuffLiteData: he has the Access Key; InteractData: "Take", the client itself asks for it at a RaidHopeKey
 SHAPE = ("translation", "position", "rotation", "direction")  # what create_in_space says
-CANNON, LIES = "10004", "raid1huojiantong(kezhudongtuichu)"  # the same for the Scorch Cannon, and what it is while it lies there
-CANNONEER = "Vandal_Cannon"  # so the prefabs of those are called who have one
+# What some enemies leave for that: so their prefabs are called -> (the form, what it is while it lies there, what the button says (InteractData),
+# its mark, how many hits break a thing). The Scorch Cannon, and the prism of the Nexus. The last number is ours; in the video each of the lenses
+# cost about as many. The marks are as there: the one of GuideIconData for a rocket launcher, and a green one (with a hand in it there)
+ARMS = {"Vandal_Cannon": ("10004", "raid1huojiantong(kezhudongtuichu)", 1014, {"GuideUI_template": "Raidrocket"}, 1),
+        "Strike3_Vex_Minotaur": ("10009", "LaserPrism", 70, {"GuideUI_style": 1, "GuideUI_offset": [0, 2.4, 0]}, 8)}
+SPIN = [0.0, 0.0, 45.0]  # degrees a second: the beams in the tunnel of the Nexus, as in the video
+GONE = -1  # for the key `sets`: it is not there any more
 VOLTAGE, EVERY = 150.0, 0.5  # what a high-voltage line costs him, how often (seconds); ours, like the lid of The Pit
+HOT, WARNING, WIDE = 110.0, 1.5, 10.0  # what hot ground costs him every time (100 to 130 in the video), seconds until then, metres
 LONG = 240  # seconds, then he goes on although some of it is still there
 SHOW = 2  # UConst.SceneLevelShowType
 FLAGS = ("playSoundEffect", "is3DSoundEffect", "forceNotHLOD", "customSoundEffectType", "delayHide", "onlyPhysic", "selfIsTransitionLevel",
@@ -118,8 +126,17 @@ class Script:
         return {**self.stay(text, name, LONG), "cell": (self.keys[name], self.by[name]["Type"], self.spot(name)), "back": self.back(since), **more}
 
     def sets(self, **states):
-        """For the key `sets`. states: {name: Status_state}."""
+        """For the key `sets`. states: {name: Status_state, None if it has none, GONE, or a dict with other properties}."""
         return [(self.keys[name], state) for name, state in states.items()]
+
+    def about(self, words, name, near):
+        """For `sets`, too: all effects near a place whose names begin so. Many have the same name."""
+        return [(key, None) for key, thing in self.things.items() if thing["Type"] == "SceneEffect" and
+                (thing["Edit"].get("editName") or "").startswith(words) and math.dist(missions.place(thing), self.spot(name)) < near]
+
+    def bursts(self, **names):
+        """For the key `bursts`. names: {thing: (effect,) or (warning, hot ground)}."""
+        return {self.keys[name]: tuple(self.keys[one] for one in shows) for name, shows in names.items()}
 
     def pick(self, text, name, since, **more):
         """He is to take the Access Key."""
@@ -146,11 +163,12 @@ class Acts:
         self.ride = None  # behind Radegast (chase.py)
         self.code = None  # the passcode that he is to enter (codes.py)
         self.cell, self.own, self.fell = None, None, False  # the power cell; the slot of the weapon he had; he died with it in his hands
-        self.cannons, self.cannon, self.mine = {}, None, None  # Scorch Cannons (entity -> key of the script); the one he has, the slot of his weapon
+        self.cannons, self.cannon, self.mine = {}, None, None  # entity -> (key of the script, name in ARMS); the one he has, its slot
         self.scene, self.key = {}, None  # what `sets` has put there: key of the script -> entity; the Access Key that lies there
         self.zone = None  # what he captures (contracts.Point)
         self.slag = []  # what lies there or flies (orbs.Slag)
         self.keyed = False  # he has the Access Key
+        self.hot, self.breaks = [], {}  # places that are hot; what is to be shot -> its key
         self.shock = 0.0  # when high voltage hurts him again
         self.data = None  # the entity that says which parts of the map are there
 
@@ -191,8 +209,8 @@ class Acts:
         self.code = codes.Code(session, *step["code"]) if "code" in step else None
         if self.cell and "brings" not in step:
             self.put_down()
-        if "breaks" not in step:  # they are there for that
-            self.clear()
+        if "breaks" not in step:  # they are there for that. What the script gives him for some time he keeps
+            self.clear(keep=self.cannon and self.lasts(self.cannon) > 0)
         if "cell" in step:
             key, cls, spot = step["cell"]
             self.cell = session.create_in_space(cls, {
@@ -273,12 +291,16 @@ class Acts:
             self.take()
             session.held()
         if eid in self.cannons and not self.cannon and not self.own:
-            key = self.cannons[eid]
-            self.mine = strikes.arm(session, CANNON, eid, {"belongEtsName": missions.script(session.dungeon)[key]["script"],
+            key, arm = self.cannons[eid]
+            self.mine = strikes.arm(session, ARMS[arm][0], eid, {"belongEtsName": missions.script(session.dungeon)[key]["script"],
                                                            "entityType": WEAPON, "entityKey": key}, loaded=True)
             if self.mine:
                 self.cannon = eid
-                session.set_props(eid, {"visible": False})
+                session.ammo[strikes.HAND][3] = 0  # there is nothing in reserve
+                session.show_ammo(strikes.HAND)
+                session.set_props(eid, {"visible": False, "GuideUI_visible": 0})
+                if self.lasts(eid) > 0:
+                    asyncio.get_running_loop().call_later(self.lasts(eid), self.expire, eid)
         if eid == self.cell and not self.own:
             self.drop()
             key = self.step["cell"][0]
@@ -317,13 +339,22 @@ class Acts:
     def set(self, key, state, **more):
         """Something of the level script is there, or changes."""
         session, thing = self.session, missions.script(self.session.dungeon)[key]
-        now = {"Status_state": state, "changeStatusTime": time.time()} if state else {}
+        if state == GONE:
+            eid = self.scene.pop(key, None)
+            if eid in session.guids:
+                session.remove_entity(eid)
+            return None
+        now = state if isinstance(state, dict) else {"Status_state": state, "changeStatusTime": time.time()} if state else {}
         if self.scene.get(key) in session.guids:
             session.set_props(self.scene[key], now)
         else:
             known = {name: value for name, value in thing["Property"].items() if value not in (None, "", [], {}) and name not in SHAPE}
             if thing["Type"] == "FilterDoor":  # the script does not say what lets one through
                 known["canPassBuffID"] = ACCESS
+            if thing["Type"] == "LaserEntity":  # beams that turn
+                known.update(MovingEnt_curRot=missions.ids(missions.script(session.dungeon), key)["rotation"], MovingEnt_speed=1.0,
+                             MovingEnt_rotationBeginTime=time.time(), MovingEnt_rotationPerSecond=SPIN, MovingEnt_needSyncRotate=0,
+                             Status_state=THERE)
             self.scene[key] = session.create_in_space(thing["Type"], {
                 **known, **missions.ids(missions.script(session.dungeon), key), **now, **more}, missions.place(thing))
         return self.scene[key]
@@ -353,36 +384,71 @@ class Acts:
             self.shock = now + EVERY
             self.session.combat.wound(None, VOLTAGE, None)
 
-    def leave(self, monster):
-        """Where one with a Scorch Cannon has died it lies, if the level script has any."""
+    def heat(self, warning, shows):
+        """The ground gets hot there."""
+        if self.session.acts is self:
+            self.set(warning, GONE)
+            self.set(shows, None)
+            self.hot.append(missions.place(missions.script(self.session.dungeon)[shows]))
+            if len(self.hot) == 1:
+                self.scorch()
+
+    def scorch(self):
+        """It hurts him as long as he stands on it."""
+        session = self.session
+        if session.acts is self and time.monotonic() - session.last_seen < 60:
+            x, y, z = session.position
+            if any(math.hypot(x - at[0], z - at[2]) < WIDE and abs(y - at[1]) < DEEP / 5 for at in self.hot):
+                session.combat.wound(None, HOT, None)
+            asyncio.get_running_loop().call_later(EVERY, self.scorch)
+
+    def leave(self, monster, arm):
+        """Where an enemy with such a weapon has died it lies, if the level script has any. arm: its name in ARMS."""
         session = self.session
         script = missions.script(session.dungeon) if session.dungeon else {}
         keys = [key for key, thing in script.items() if thing["Type"] == WEAPON]
         if keys:
-            key = next((key for key in keys if key not in self.cannons.values()), keys[0])
+            form, looks, number, mark, _ = ARMS[arm]
+            taken = {key for key, _ in self.cannons.values()}
+            key = next((key for key in keys if key not in taken), keys[0])
             self.cannons[session.create_in_space(WEAPON, {
-                **missions.ids(script, key), "sunshinePrefabID": LIES, **strikes.usable(1014, 0, None, pickUpLiteTransformID=int(CANNON))},
-                session.enemies.find(monster).pos)] = key
+                **missions.ids(script, key), "sunshinePrefabID": looks,
+                "GuideUI_visible": 1, **mark, **strikes.usable(number, 0, None, pickUpLiteTransformID=int(form))},
+                session.enemies.find(monster).pos)] = key, arm
+
+    def lasts(self, eid):
+        """For how many seconds he can keep such a weapon, as the level script says, or -1."""
+        return missions.script(self.session.dungeon)[self.cannons[eid][0]]["Interact"].get("pickedLifeTm", -1)
+
+    def expire(self, eid):
+        if eid == self.cannon:
+            self.drop()
+
+    def fired(self):
+        """An empty one is gone, as its bullet settings (noneBulletDestroy) say."""
+        if self.cannon and self.session.slot == strikes.HAND and self.session.ammo[strikes.HAND][2] <= 0:
+            asyncio.get_running_loop().call_later(1, self.expire, self.cannon)
 
     def drop(self):
         """He has his own weapon in his hands again."""
         if self.cannon:
             eid, self.cannon = self.cannon, None
-            strikes.disarm(self.session, CANNON, self.mine)
-            self.cannons.pop(eid, None)
+            strikes.disarm(self.session, ARMS[self.cannons.pop(eid)[1]][0], self.mine)
             if eid in self.session.guids:
                 self.session.remove_entity(eid)
 
-    def clear(self):
-        """No Scorch Cannon is there any more, and no slag."""
-        self.drop()
+    def clear(self, keep=False):
+        """None of these weapons is there any more, and no slag. keep: but the one he has."""
+        mine = {self.cannon: self.cannons[self.cannon]} if keep else {}
+        if not keep:
+            self.drop()
         for one in self.slag:
             one.remove()
         self.slag = []
-        for eid in self.cannons:
+        for eid in self.cannons.keys() - mine.keys():
             if eid in self.session.guids:
                 self.session.remove_entity(eid)
-        self.cannons = {}
+        self.cannons = mine
 
     def over(self):
         """He leaves the mission: with his own weapon, and without what he has found."""
@@ -431,21 +497,31 @@ class Acts:
                                                 "maxhp": health, "hp": health, "camp": 3}, spot)
             self.things[eid] = health
             self.spots[eid] = spot
+            self.breaks[eid] = key
             if cls == PILLAR:
                 session.later(3.0, session.step, lambda eid=eid: eid in self.things and session.set_props(eid, {"Status_state": THERE}))
 
     def hit(self, thing, damage):
-        """Whether the player has hit such a thing. damage: a function, or None for an ability: that is enough, and so is one of a Scorch Cannon."""
+        """Whether the player has hit such a thing. damage: a function, or None for an ability: that is enough."""
         if thing not in self.things:
             return False
         session = self.session
-        health = self.things[thing] = self.things[thing] - damage(self.step["kind"]) if damage and not self.cannon else 0.0
+        if damage and self.cannon:
+            cost = combat.health(self.step["kind"], session.combat.scene, session.combat.level) / ARMS[self.cannons[self.cannon][1]][4] + 1.0
+        else:
+            cost = damage(self.step["kind"]) if damage else self.things[thing]
+        health = self.things[thing] = self.things[thing] - cost
         if health > 0:
             session.set_props(thing, {"hp": health})
         else:
             del self.things[thing]
             self.spots.pop(thing, None)
             session.set_props(thing, {"hp": 0.0, "Status_state": BROKEN})
+            shows = self.step.get("bursts", {}).get(self.breaks.pop(thing, None))
+            if shows:
+                self.set(shows[0], None)
+                if len(shows) > 1:
+                    asyncio.get_running_loop().call_later(WARNING, self.heat, *shows)
             if self.step["look"] != TOWER:  # that one stands there broken
                 asyncio.get_running_loop().call_later(3, session.remove_entity, thing)
             if not self.things:
@@ -491,8 +567,9 @@ class Acts:
     def gone(self, monster):
         """An enemy is dead."""
         enemy = self.session.enemies.find(monster)
-        if enemy and CANNONEER in enemy.prefab_id:
-            self.leave(monster)
+        for arm in ARMS:
+            if enemy and arm in enemy.prefab_id:
+                self.leave(monster, arm)
         if enemy and any(kind in enemy.prefab_id for kind in self.step.get("slag", ())):
             self.slag.append(orbs.Slag(self.session, 0, tuple(enemy.pos), lambda thing: self.hit(thing, None)))
             self.slag[-1].spots = self.spots

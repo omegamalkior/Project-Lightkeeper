@@ -170,6 +170,19 @@ same course (`missions.STRIKES`) and their own level script, so where that puts 
   He takes it like the weapons of Shifting Gates (`SkillLiteTransformData` 10004, the weapon `o1027`), and one hit breaks a circuit breaker or a
   crystal. It is gone when he dies or when there is nothing more to break. Ours: that any other weapon breaks them, too, only slower, and that
   the cannon has a whole magazine (99).
+- **The prisms of the Nexus** (`Acts.leave`, too). The Minotaurs of this strike (`Strike3_Vex_Minotaur`) leave a `LaserPrism` (form 10009, the weapon `o1031`):
+  100 bullets, no reserve, and 40 s, then it is gone (`pickedLifeTm` in the level script). He keeps it when the last lens is broken, as in the
+  video. The blue box around the big arm (`锁定罩特效`), how it bursts, the arm that turns to glass and falls apart (`ArtModelMgrEntity`,
+  `takeEffectID` 0 and 1: its groups), the stream of data where he goes on and the light that holds Zephyrus are things of the level script; when
+  they are there is from the video (`sets`, with `GONE` for what is not there any more). Ours: that eight hits break a lens (in the video each
+  cost about as many), that every other weapon breaks them, too, and that the mark over a prism has no hand in it.
+- **The tunnel of the Nexus**: five belts that speed up the Sparrow (`AccelerateArea`; the client does that) and three fans of beams (`LaserEntity`).
+  They turn by 45° a second, clockwise for him who comes, as in the video. The level script does not say that. Whether a beam hurts is not known.
+- **Hot ground** (the key `bursts`). When a Stabilizer in the room of Tog'urk breaks, the platform in front of it gets hot and stays so (`左灼烧范围特效1`
+  and the others). It costs 110 every half second; in the video it was 100 to 130. Ours: how far it reaches (10 m) and the warning of 1.5 s.
+- **What one sees** (`sets`, `Script.about`): the steam over the vent of the Foundry and the air that rises, the current that Vanok draws out of
+  the towers, the one that comes out of their cores when his Servitors are dead, and how a core breaks. The effects and their places are in the
+  level scripts. When they are there is from the video for the vent, the current and the cores, and ours for the rest.
 - **Break In**: two consoles (`RaidHopeAltar`, `Status_state` 1 a white beam, 2 captured, blue), the Access Key (`RaidHopeKey`: InteractData 41 and
   buff 1000028) and the drawbridge (`RaidBuildingBridge`: 1 up, 2 down, with `changeStatusTime`) that comes down when both consoles are captured. Who
   has the key gets through the big round doors (`FilterDoor`: 1 not there, 2 closed for everybody, else open for the buff in `canPassBuffID`, which
