@@ -41,7 +41,8 @@ jobs:
         run: |
           $env:VULKAN_SDK = "$PWD/vulkan-headers"
           $cc = 'C:/Program Files/LLVM/bin/clang.exe'
-          cmake -S loader -B build -G Ninja "-DCMAKE_C_COMPILER=$cc" "-DCMAKE_ASM_COMPILER=$cc"
+          # The runner's Clang is older than the one its MSVC headers ask for (STL1000); the code does not need the newer one.
+          cmake -S loader -B build -G Ninja "-DCMAKE_C_COMPILER=$cc" "-DCMAKE_ASM_COMPILER=$cc" "-DCMAKE_CXX_FLAGS=-D_ALLOW_COMPILER_AND_STL_VERSION_MISMATCH"
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
           cmake --build build
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
