@@ -8,27 +8,22 @@ import unittest
 from unittest.mock import Mock, patch
 
 SERVER = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+
+from _session_fixture import use_server
 
 
 class FreshProfileInvariantTests(unittest.TestCase):
     def setUp(self):
         self.root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
         self.path = self.root / "gate_db.json"
-        self.enterContext(patch.dict(os.environ))
-        for key in list(os.environ):
-            if key.startswith(("DRGATE_", "LIGHTKEEPER_")):
-                del os.environ[key]
-        os.environ.update(DRGATE_DB=str(self.path), DRGATE_TEAM_XP_PER_LEVEL="100")
-        self.enterContext(patch.object(sys, "path", [str(SERVER), *sys.path]))
-        self.enterContext(patch.dict(sys.modules))
-        for name in ("gate", "abilities", "characters", "combat", "enemies", "prologue", "quests", "rewards"):
-            sys.modules.pop(name, None)
-        import gate
+        # No game data: every table is empty unless a test puts rows in self.tables
+        self.tables = {}
+        self.gate = use_server(self, db_path=self.path, tables=self.tables)
+        os.environ["DRGATE_TEAM_XP_PER_LEVEL"] = "100"
         from progress.game import CharacterStore
 
-        self.gate = gate
         self.CharacterStore = CharacterStore
-        self.enterContext(patch.object(gate, "game_table", return_value={}))
 
     def make_session(self, eid=b"acct000000000001"):
         session = self.gate.GateSession(Mock(), ("127.0.0.1", 1), b"\x7f\x00\x00\x01\x11\x96")
@@ -39,7 +34,11 @@ class FreshProfileInvariantTests(unittest.TestCase):
 
     def test_offer_character_is_clean_across_avatars_save_and_refresh(self):
         for prologue in (False, True):
-            with self.subTest(prologue=prologue), patch.object(self.gate, "PROLOGUE", prologue):
+            # The first mission is offered when its tables are there (gate.PROLOGUE_TABLES)
+            self.tables.clear()
+            if prologue:
+                self.tables.update(dict.fromkeys(self.gate.PROLOGUE_TABLES, {"1": {}}))
+            with self.subTest(prologue=prologue):
                 path = self.root / f"offer-{prologue}.json"
                 db = self.gate.DB = self.gate.GateDb(str(path))
                 db.offer_character()
@@ -67,8 +66,9 @@ class FreshProfileInvariantTests(unittest.TestCase):
         session.cs_ReqCreateAvatar(session.entity_id, "a803", "WolfFresh",
                                    {"uid": rid, "bodyType": 0, "voice": 2, "pronoun": 2})
         session.cs_Space__OnTeleportDone(session.avatar_id)
-        self.assertNotIn("quests", session.avatar)
+        # What the login and the arrival have put into the save (the quests, the season, ...) is in the file
         before_save = self.path.read_bytes()
+        self.assertEqual(json.loads(before_save)["avatars"][rid], session.avatar)
         with patch.object(os, "replace", side_effect=AssertionError("unexpected no-op write")):
             self.assertFalse(db.save())
         self.assertEqual(self.path.read_bytes(), before_save)

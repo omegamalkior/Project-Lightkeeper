@@ -137,6 +137,7 @@ With `run.ps1 --run-seconds 90 --capture-frame 4500` the engine draws the full l
   - `VK_KHR_android_surface` becomes `vkCreateWin32SurfaceKHR` on our HWND. Extensions and layers that do not exist on Windows are filtered out.
   - The system's implicit layers are disabled inside the process; `--vk-layers` keeps them.
   - Swapchain: identity transform, opaque alpha, and `TRANSFER_SRC` added so frames can be captured.
+  - Every render pass is preceded by a full memory barrier (`pass_barrier`). The engine leaves out barriers between passes, and on an RTX 5070 a pass read what an earlier one was still writing: dark 64x64 squares blinked for one frame at a time, in about 30 % of the frames in Jiangshi. With the barrier: none in 1357 frames. Waiting for the queue after every submit does not help, so the missing order is inside a submit.
 - **The silent crash (0xC0000005 with no VEH)**: the engine reserves stack frames larger than 256 KB without stack probes. On Linux the whole stack is mapped; on Windows it only grows page by page through the guard page. The write landed beyond the guard and the kernel could not deliver the exception.
   - Fix: thread stacks (4 MB minimum) and the main thread's stack (16 MB) are **fully committed** when created.
   - Diagnosed with `--debug`, a small built-in debugger (`debugger.c`) that relaunches the loader as a debuggee and logs first-chance exceptions with registers and stack (`runtime/debugger.log`).
@@ -156,7 +157,7 @@ With `run.ps1 --run-seconds 90 --capture-frame 4500` the engine draws the full l
   - Verified with real and simulated clicks: the launcher responds. "Repair Game" opens its dialog, and CANCEL/CONFIRM work.
   - **Careful:** confirming "Repair Game" would make the game delete its resources (in `runtime`, with whiteouts).
 - **Audio** (`audio_sl.c`): the sound engine is **Wwise** (`g_pAKPluginList`, Opus `_AK`).
-  - On Android, Wwise tries AAudio first. We do not provide it, so it uses **OpenSL ES**: `slCreateEngine`, output mix, audio player and buffer queue, implemented on top of `waveOut`. Each `Enqueue` copies the buffer, and one thread per player calls the game's callback when Windows finishes playing it.
+  - On Android, Wwise tries AAudio first. We do not provide it, so it uses **OpenSL ES**: `slCreateEngine`, output mix, audio player and buffer queue, implemented on top of WASAPI (`audio_out.c`; `waveOut` until 2026-12-24, see `docs/audio.md`). Each `Enqueue` copies the buffer, and one thread per player calls the game's callback when the device has taken it.
   - 16-bit PCM and float (`PCM_EX`) are accepted. Without an audio device, buffers are consumed in real time, silently.
   - **Wwise does not initialize in the launcher**: it starts in the game itself. `--test-audio` exercises the backend the way the game would (SysV calls through the vtables, refilling from the callback): 15 buffers, 440 Hz tone, OK.
 - **New options**: `--tap SEC,X,Y` (simulated tap, repeatable; quote it in PowerShell), `--test-audio`, `--probe-list LIB+0xOFF`.
@@ -367,7 +368,8 @@ With `run.ps1 --run-seconds 90 --capture-frame 4500` the engine draws the full l
       `RefreshRandomNewName(usedNames, randomNames, registerName)` (our own generator).
     - **Character creation**: `ReqCreateAvatar(prefabID, name, faceData)` ->
       `OnCreateAvatarResult(0, roleId)`; roleId is a ten-digit int in RPCs and a str in the list.
-      With isFullLogin, `faceData["uid"]` is the unfinished character to complete.
+      With isFullLogin, `faceData["uid"]` is the unfinished character to complete. `faceId` and `faceCreateData` in it
+      are the face: the client gets them back at the login as `Head_faceID` and `Head_faceCreateData`, and shows it in Haven.
       Characters are kept in `runtime/gate_db.json`; the list entries need `pub_info`
       (`teamLevel`, `region`, `name`, `lastOnline`; for the role screen also `bodyType`, `voice`,
       `pronoun`) and `region`. With a finished character listed the
@@ -437,7 +439,9 @@ With `run.ps1 --run-seconds 90 --capture-frame 4500` the engine draws the full l
       1 kinetic, 2 energy), else those of its trial version (`g…`), or Wolf's two without the user's
       tables. The screen then shows Wolf, the role a new account starts with (`docs/prologue.md`),
       with an auto rifle and a grenade launcher at level 1, listed as owned.
-    - **Season**: `Season_seasonID` (`DRGATE_SEASON`, default 6, Season of Revival). Without it the
+    - **Season**: `Season_seasonID` (6 Season of Revival, 7 Season of Afterglow, which began on 2026-12-24).
+      It is the newest one in the user's table `BountySeasonRewardData`: after an update of the game, run
+      `tools/gamedata.py` again. `DRGATE_SEASON` picks another one. Without it the
       player stays in the pre-season, whose title picture is missing (a white box; issue #27). The
       season's start screen comes back after every login and travel while
       `Season_showedSeasonID` is lower. The client calls `Season.SetShowedSeason` when it opens
@@ -514,7 +518,7 @@ With `run.ps1 --run-seconds 90 --capture-frame 4500` the engine draws the full l
         (`Guide.ClientTriggerGuidance(guide)`), and until it is done one cannot talk to anybody. The
         client then calls `Guide.RecordGuidanceProgress(guide)`. It shows the guide again until it is
         in `Guide_triggeredTutor` ({guide: True}); the emulator keeps that with the character.
-      Duels and matchmaking are not answered yet.
+      Duels: `docs/duels.md`.
     - **Buying** (issue #55, `server/shops.py`) as in recordings of the live game (docs/recordings.md). The client calls
       `ShopVendor.OnBuy(shop, goods, times)`. `VendorItem` has the price (`currencyNum` of `currency`), what one gets for it
       (`count` of `itemId`; `weaponLevel` is the gear level of a weapon) and the limit: `purchaseLimit` times (-1: as often
@@ -529,16 +533,59 @@ With `run.ps1 --run-seconds 90 --capture-frame 4500` the engine draws the full l
       Other bundles and chests the player opens in the inventory: `Item.UseItem(item, number, how)`. Where he has the choice,
       `how` is {"index": {key in `RewardDetail`: how many}}. The server answers `Item.OnUseItem({item: number}, True)` and
       gives him what was inside.
-      The shop of the battle pass needs `Seasonpass_seasonID` (12 in December 2026). Without it, it fails and leaves the
-      other shops empty.
+      The shop of the battle pass needs `Seasonpass_seasonID` (12 at the end of season 6; 13 and 14 belong to
+      season 7, and the emulator sends 13). Without it, it fails and leaves the other shops empty.
       Not there yet: the live server's choice of Wu Ming's cards (six at a time; here he sells all of them); a place for
       engrams (bag 90), titles, plaques and chat frames, so nobody can buy these; and wearing the cosmetics.
+    - **Draws** (DRAW in the menu, issue #55, `server/draws.py`) as in a recording of the live game (docs/recordings.md).
+      `GachaPoolData` has the pools and `GachaRewardData[pool]` the cards that can be in them. The server deals a deck of ten
+      cards (keys of `GachaRewardData`) for each pool: `Gacha_poolReward` {pool: the cards that are left}, `Gacha_selectReward`
+      (those that are gone) and `Gacha_postReward` (the new ones for the next deck). The client shows a pool that has a deck
+      and is open (`ScheduleData`).
+      `Gacha.StartGacha(pool, True for ten)` costs charms (`currency`); for the ones that he does not have, the player can give
+      180 Lumia Leaves each: `Gacha.ConvertAndGacha(silver, leaves, product, pool, ten)`. Each draw takes a random card of
+      the deck. Besides, there can be a mythic character, with the chance `GachaSSRWeightData[n]` in the nth draw since the
+      last one (`Gacha_standardGachaCount`, `Gacha_featuredGachaCount`, `Gacha_eventPoolGachaCounts`: the next n).
+      The answer is `Gacha.MultiGachaResult(pool, result)` with (`UConst.GachaResultType`) 1: the cards, 2: {number of the
+      draw: the card of a mythic character}, 3 and 4: what comes with the card and with the mythic character ({number:
+      {item: how many}}), 5: what was in a random pack ({number: [pack, item, how many]}), 7: the parts of illustrations, a
+      list as JSON ([part, what comes with it, what the player gets if he had it]). `Gacha.SingleGachaResult` has the same
+      without the numbers. For a character that one has there are his Light Crystal and 18 Fortuna Crystals, for everything
+      else 20 Fortuna Dust.
+      How the live server deals a deck, no recording shows. We put one legendary character into every deck, and choose the
+      others so that the averages are those under DETAILS (11.3 % legendary characters, 32.9 % cosmetics).
+      Not there yet: the pools for ornaments (2001 and 2002, with a counter for luck instead of a deck), and
+      buying the rest of an illustration (`Gacha.UnlockTreasureCard`).
+    - **Every part of the game can have its own clock**: `System_systemTimeOffsets` {part: seconds} on the player. A
+      recording has 58 parts, all with 0 (`gacha`, `live_ops_event`, `season`, `shop_vendor`, `flash_event`, `rank` and so on).
+      So the server can open what `ScheduleData` has closed. The draws use this for the banner where the player chooses the
+      mythic character himself (pool 1012 of Season 7, in the game's own schedule from January 28 to February 22, 2027): the
+      clock of the draws stays in its first week, so it is open now and never closes. All pools share that one clock, and no
+      other banner with a limited time is open in these weeks. `DRGATE_DRAWS=1005` opens this pool instead, a week before its end;
+      `DRGATE_DRAWS=weekly` opens the pools on their dates, and after the last one they come back, another one each week. So does
+      a copy of the game whose tables have no pool to choose in.
+    - **The banner with a choice** has `isOptional` and `optionalRoleList` in `GachaPoolData`. The client sends
+      `Gacha.SetOptionalRole(pool, role)` and reads the choice from `Gacha_optionalSelections` {pool: role}; without one it does not
+      let the player draw. The card with `isDynamicRole` is then this character, and the thing with `isDynamicFragment` in a random
+      pack his fragment. Read from the client's code, not from a recording.
+    - **"Long term" on that banner** (`server/hotfix.py`). The client counts down to the end in its own `ScheduleData`
+      (`GachaUtil.GetPoolRemindTimeStr`), and texts can only be replaced for all countdowns at once. So the server sends a correction of this
+      one function, only for this pool, through the client's own call for them: `PlayerAvatar.Hotfix([[data]])`, base64 of 16
+      bytes and a marshalled code object. Text to compile is refused (`[BanCompile] Please compile the script in advance`;
+      `PlayerAvatar.DoHotfix` hides the error, `Account.DoHotfix` logs it), so `hotfix.py` puts the instructions together with the
+      numbers in the user's `runtime/opmap.json` (`tools/opmap.py`, step 12). Without that file the banner counts down. The text
+      is the client's own, `TID_GameEvent_PY_All_LongTimeOpen`, seen in the game in English ("Long term"), Spanish ("Largo plazo"), Japanese
+      and both kinds of Chinese.
+      The same call takes the dates out of DETAILS (`DetailTitleItemUI.SetData`: the first line of the text, which only says when the
+      draws start and end; `CUIRichText.getString` gives it with `{end_year}` and so on not filled in, and that is how the line is known)
+      and puts "Long term" above the draw history (`GachaRuleUI.SwitchPool`), only for this pool. In a language where the dates are not in
+      the first line the text stays whole.
     - **Rewards** (`server/rewards.py`). The client has the tables of all rewards, because it shows
       previews of them. For a chest or butterfly: `entityRewardIndex` -> `DestBoxRewardData.rewardID` -> the
       drops in `RewardDetail[rewardID]`. `dropID` is an item or the name of a list in `RewardDrop`, from which
       one is picked by `weight` at a time; `dropWeight` is how many (0.15: in 15 of 100 cases); `Rate` is a
       probability; of the drops with the same `Group` there is only one, by `Weight`. A drop can be for some
-      team levels (`levelS` to `levelE`) or reward levels (`rankRange`; `RoleTeamLevelData.rewardLevel`), and
+      reward levels (`rankRange`, or `levelS` to `levelE`; a team level has its own in `RoleTeamLevelData.rewardLevel`), and
       `LV` is the gear level. `RewardDetail["Mission_M2"]` is just what the recording in docs/prologue.md
       shows. `RewardControlData` has the limits: 10 chests a day in Jiangshi and 20 in the Red Sea. The
       client counts along in `Reward_dailyCounts` {controlId: times}, and removes all chests at the limit.
@@ -567,10 +614,21 @@ With `run.ps1 --run-seconds 90 --capture-frame 4500` the engine draws the full l
       second (`update_aoi_info`, `AoiInfo.pos`: a `PositionInfo` {guid, pos, dir, speed, stamp} for each
       enemy; the stamp is a clock in ms, of which 15 bits count). Positions without the command move
       nothing. `State.EnterStateFromRPC` does not exist for monsters.
+      In a fight `moveMode` is "Chase" and `Behavior_posture` says how the enemy moves: "MoveF" is a walk in any
+      direction with the eyes on the player, "RunF" a run (`faceType` 5: it looks where it goes).
+      `SetMoveNavPath([...])` gives an enemy that already runs another way. The speeds are
+      `BaseModel[charid].TempProperty` (`walkspeed`, `runspeed`) times the `scale` of the prefab, exactly those of
+      the live server.
+      The client puts a walking enemy on the ground when the height is wrong by up to about four metres, but it
+      lets it walk through walls. The live server had a map of the ground (`WorldData/Navigate/<place>.navmap`),
+      which is not in the packages. So `server/ground.py` learns where one can walk: where the player has been, and
+      between him and an enemy that sees him.
       With `targetID` (the player's entity id) and `faceType` 1 it looks and aims at the player, with
       `faceType` 0 in the direction `focusDir`. The upper body turns by 90 degrees at most; `yawAngle` turns
       the whole body at once. The client does the seeing: `Perception.UpdateCandidateDataPacked(player id,
-      flags)` from the enemy, 4 = in sight, 2 = close and in front, 1 = the player is invisible.
+      flags)` from the enemy, 4 = in sight, 2 = close and in front, 1 = the player is invisible. It only does so
+      when that changes. A player farther away than `visualAreaRadius` (70 m for most) is dropped without a
+      message (`NonPlayerPerceptionComponent.OnPopCandidate`), so the server has to forget him there by itself.
       An entity leaves the place with `update_aoi_guid` (`AoiGuid`, remove = field 5) or `destroy_entity`
       (`EntityInfo`, id = field 3).
     - **Where the enemies stand** is in the level scripts of a place, which no table of the client has. They
@@ -588,6 +646,15 @@ With `run.ps1 --run-seconds 90 --capture-frame 4500` the engine draws the full l
       `entitiesInfo`). `harmID` has to be text. `cidList` [{1: n}] gives the bullet its number. With `maxCount`
       and `curCount`, the shots of a burst and which one this is, the client makes the first ones miss
       (`ShootAccuracy.py`), and all of them with `isWarnFire`.
+      A blow is `State.HandleFromRPC(222, {"skillID", "harmID", "rseed", "meleeCid", "targetID", "timeStamp",
+      "enterTimeStamp"})` with one of `Skill.meleeSkills`; 223 with the skill ends it. Most of them have a
+      `NonPlayerActionMotionCtrl`, the leap to the player, for which the client waits: at its `time` it wants
+      `Skill.RpcSkillTimelineAction({"frameID", "skillID", "harmID", "targetID"})`, and after its `duration` the same with
+      "isEnd". Without that the enemy strikes where it stands, and half of the blows never hit. The client says whom
+      a blow has hit with `Skill.ReportSkillTimelineActionData({"skillID", "frameID", "data": {"hitInfoList":
+      [{"targetID", ...}]}})`, but not for a frame of the type `Attack`, which hurts all around an enemy (a Goblin, a Minotaur, a Walker):
+      there the server has to look who is near enough. And it says where a leap has taken the enemy with
+      `MoveAnimation.SyncMoveAnimationPos(position, ...)`.
       Bursts and pauses are in `MonsterDifficultyConfigData[DifficultyTemplate][level]` (`emitNum`,
       `emitInterval`, `GlobalCd`, `warnFireRound`). `CombatSceneData` has the level for each place; an enemy
       needs its `combatSceneId`, or the client reports an error.
@@ -595,8 +662,8 @@ With `run.ps1 --run-seconds 90 --capture-frame 4500` the engine draws the full l
       those of the player's bullets and those of the enemies in the property `SkillLite_assistReportList`:
       command 3 and {1: n, 16: [{21: who was hit, 26: body part, 27: position}]}. An event without an entity
       has the one of the event before.
-      What a hit costs: `BulletData.maxHitDamage` times 1 + `MonsterLevelGrowthData.baseSkillAttack` times
-      `attackMulti1` of the place. The shield catches it first; from the health it takes only half
+      What a hit costs: `BulletData.maxHitDamage`, or for a blow `damageData.avatarRatio` of the frame that has hit,
+      times 1 + `MonsterLevelGrowthData.baseSkillAttack` times `attackMulti1` of the place. The shield catches it first; from the health it takes only half
       (`DamageHPShieldData`). Both come back 4 and 2.5 seconds after the last hit (ConstData), by
       `shieldAutoRecover` and `hpAutoRecover` a second (`RoleData`); `RoleTeamLevelData` has how much there is.
       The other way round it is `FixPerkData[fixPerkPropID].Bullet.maxHitDamageMonster`, less with the distance
@@ -612,10 +679,28 @@ With `run.ps1 --run-seconds 90 --capture-frame 4500` the engine draws the full l
       `State.Handle(53)`. A fall, or too long in deep water, is a death too.
       Our own: the enemies of a place have the team level of the player and the health of that level (the
       places have a factor for it, for players with better weapons), three shoot at the same time, a group is
-      back after 3 minutes when the player is 60 m away. Not there yet: blows (Wretches only have a spear),
-      cover, grenades, enemies that come closer.
-      The client loads the data of a skill with the first enemy that has it. `DRGATE_LEVELS=1` gets it to load
-      all of them, after the level scripts.
+      back after 3 minutes when the player is 60 m away. What an enemy does next is ours as well, after a recording
+      of a strike, because the prefab only names it (`AI`): a soldier walks two to six metres now and then and comes
+      closer until he is 10 to 25 metres away, a sniper only steps aside, who has just a blade runs to the player,
+      everybody strikes when the player is near enough. When they do not see him any more, they go to where he was,
+      and later back to their posts. Nobody goes more than 40 m from there. Straight to the player they only go when
+      he is less than three metres (or a tenth of the distance) higher or lower. Otherwise they need a way that we
+      know, or they would walk down from a balcony through the air. Those that fly may do that. Not there yet:
+      cover, grenades.
+      Many enemies have no skills in `MonsterPrefab`: the Hive Wizards, the Colossi with the heavy slug thrower, the Goliath Tanks, the
+      Walkers, and many bosses. The live server chose them (`AI.strategy`). The client has them all the same: nearly 900 skills in
+      `MonsterSkillData`, whose names are in the memory of the client (`tools/memre.py PID "MS_[A-Za-z0-9_]+"`), and
+      `CombatantGraphAnimation` has the ones that a model has animations for, in the names of the animations. `SECRET` in `server/combat.py` gives
+      each of these enemies a gun and blows, and some of the bosses of strikes and missions more than their prefab has. Which ones, from how
+      far and how often is ours. The skills that need more from the server (`skillData.workflow`, moving walls, magic fields) are left out.
+      The client loads the data of a shot with the first enemy that has it, and that of a blow when an enemy strikes.
+      `DRGATE_LEVELS=1` gets it to load all of them, after the level scripts. `tools/livetable.py PID
+      "Data.SunshineData.MonsterSkillData.*" --out FOLDER` saves them. A dump lacks some, as the client frees the code of
+      a module that it has loaded.
+      A tank and a Walker are more than one enemy: `MonsterMultiEntityData` names the turrets of a prefab (`Children_PrefabID`). The big one is a
+      `CompositeMonster` with the property `children` [ids], and each turret, made after it, has `parent`. The client puts the turrets on the bones
+      by itself. A turret turns to who is in its own `targetID`, so it needs that and `faceType` as well as the big one, or it shoots straight
+      ahead. Each has its own guns and skills. What hits a turret counts for the big one: that this is so is ours, and so are the pauses.
     - **What the enemies leave behind** (`Rewards.leave`) is in `CombatSceneData[place].rewardDrop`, with a
       chance for each thing. For normal enemies, in both places: 3,000 Glimmer (5 %), a rare engram (0.8 %) and
       a legendary one (0.2 %). For elites (we take those with a `numericTier` above 1): a legendary engram

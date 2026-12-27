@@ -19,19 +19,47 @@ def function(source, signature):
     return source[start:source.index("\n}", start) + 2]
 
 
+# What upstream put around these functions: frame generation, --draw-size, --perf, --render-options. All of it is
+# off here. A function that may only run with one of them on stops the test.
+NEIGHBOURS = r"""
+typedef enum { FRAME_GEN_NONE, FRAME_GEN_WAIT, FRAME_GEN_DONE } frame_gen_did;
+static bool g_frame_generation, g_perf, g_render_options;
+static int hitches;
+static void frame_gen_hitch(void) { hitches++; }
+static frame_gen_did frame_gen_present(VkQueue q, uint32_t family, const VkPresentInfoKHR *pi, VkPresentInfoKHR *mine, VkResult *result) {
+    return FRAME_GEN_NONE;
+}
+static bool frame_gen_last(VkImage *made, VkImage *scene, VkExtent2D *size) { return false; }
+static bool draw_size_present(VkQueue q, uint32_t family, const VkPresentInfoKHR *pi, VkPresentInfoKHR *mine) { return false; }
+static const VkImage *draw_size_images(VkSwapchainKHR sc, uint32_t *n) { return NULL; }
+static void frame_dump_present(void) {}
+static int64_t perf_now(void) { abort(); }
+static void waited(int64_t since) { abort(); }
+static void perf_frame(void) { abort(); }
+static void vk_watch_frame(void) { abort(); }
+static void render_options_frame(void) { abort(); }
+"""
+
 HARNESS = r"""
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 #define SYSV
+#define VK_NULL_HANDLE 0
+#define VK_IMAGE_LAYOUT_GENERAL 1
+#define VK_FORMAT_R8G8B8A8_UNORM 37
 #define VK_SUCCESS 0
 #define VK_SUBOPTIMAL_KHR 1000001003
 #define VK_ERROR_OUT_OF_DATE_KHR (-1000001004)
 #define VK_ERROR_DEVICE_LOST (-4)
-typedef int VkQueue, VkResult, VkSwapchainKHR;
+typedef int VkQueue, VkResult, VkSwapchainKHR, VkSemaphore, VkFence, VkImage, VkImageLayout, VkFormat;
+typedef struct { uint32_t width, height; } VkExtent2D;
 typedef struct {
+    uint32_t waitSemaphoreCount;
+    const VkSemaphore *pWaitSemaphores;
     uint32_t swapchainCount;
     const VkSwapchainKHR *pSwapchains;
     const uint32_t *pImageIndices;
@@ -42,11 +70,19 @@ typedef uint64_t ULONGLONG;
 static int g_dev, g_vk_capture_now, g_vk_capture_frame, g_vk_capture_at_n;
 static long g_presents;
 static double g_vk_capture_at[8];
-static struct { int sc; struct { uint32_t width, height; } ext; } g_sc;
-static int width, height, driver_result, submissions, captures, first_log_at = -1;
+// window: the size the swapchain was made for. ext is the picture of the game (another size only with --draw-size).
+static struct { int sc; VkExtent2D ext, window; } g_sc;
+static struct { VkQueue q; uint32_t family; } g_queues[16];
+static int g_nqueues;
+static VkQueue g_present_queue;
+static bool g_no_image;
+static int width, height, driver_result, submissions, captures, syncs, first_log_at = -1;
 static int first_accepted;
 
-static void window_size(int *w, int *h) { *w = width; *h = height; }
+static void window_client_size(int *w, int *h) { *w = width; *h = height; }
+// Only for a frame whose acquire failed, and for the pictures of frame generation: neither happens here.
+static void only_sync(VkQueue q, uint32_t waits, const VkSemaphore *wait, VkSemaphore signal, VkFence fence) { syncs++; }
+static void capture_image(VkQueue q, VkImage image, VkImageLayout layout, VkExtent2D e, VkFormat format, int frame, const char *what) { abort(); }
 static ULONGLONG tick_ms;
 static ULONGLONG GetTickCount64(void) { return tick_ms; }
 static long InterlockedIncrement(long *n) { return ++*n; }
@@ -73,12 +109,12 @@ static int step(const char *label, int chain, int driver, int expected,
                 int expected_captures, int pending, int accepted) {
     uint32_t image = 0;
     VkResult per_chain = 99;
-    VkPresentInfoKHR info = {1, &chain, &image, &per_chain};
+    VkPresentInfoKHR info = { .swapchainCount = 1, .pSwapchains = &chain, .pImageIndices = &image, .pResults = &per_chain };
     driver_result = driver;
     int before = submissions;
     VkResult result = vk_QueuePresentKHR(1, &info);
     bool current = chain == g_sc.sc && width > 0 && height > 0 &&
-                   (uint32_t)width == g_sc.ext.width && (uint32_t)height == g_sc.ext.height &&
+                   (uint32_t)width == g_sc.window.width && (uint32_t)height == g_sc.window.height &&
                    (result == VK_SUCCESS || result == VK_SUBOPTIMAL_KHR);
     if (current && !first_accepted) first_accepted = submissions;
     if (submissions != before + 1 || per_chain != driver || result != expected ||
@@ -92,8 +128,8 @@ static int step(const char *label, int chain, int driver, int expected,
 
 int main(void) {
     int errors = 0;
-    width = g_sc.ext.width = 2560;
-    height = g_sc.ext.height = 1440;
+    width = g_sc.window.width = 2560;
+    height = g_sc.window.height = 1440;
     g_sc.sc = 7;
     g_vk_capture_now = 1;
     errors += step("first rejected", 7, VK_ERROR_OUT_OF_DATE_KHR, VK_ERROR_OUT_OF_DATE_KHR, 1, 0, 0);
@@ -104,7 +140,7 @@ int main(void) {
     // Even a stale present must reach the driver exactly once to consume its waits.
     errors += step("stale width", 7, VK_SUCCESS, VK_ERROR_OUT_OF_DATE_KHR, 2, 0, 0);
     errors += step("stale suboptimal", 7, VK_SUBOPTIMAL_KHR, VK_ERROR_OUT_OF_DATE_KHR, 2, 0, 0);
-    g_sc.ext.width = width;
+    g_sc.window.width = width;
     g_vk_capture_now = 1;
     errors += step("new extent", 7, VK_SUBOPTIMAL_KHR, VK_SUBOPTIMAL_KHR, 3, 0, 1);
     height = 1415;
@@ -114,7 +150,7 @@ int main(void) {
     width = 2560;
     height = 1440;
     errors += step("return stale", 7, VK_SUCCESS, VK_ERROR_OUT_OF_DATE_KHR, 3, 0, 0);
-    g_sc.ext.width = width;
+    g_sc.window.width = width;
     errors += step("return recovered", 7, VK_SUCCESS, VK_SUCCESS, 3, 0, 1);
     // One invalid dimension must not cause a synthetic resize or a valid frame.
     width = 0;
@@ -145,7 +181,7 @@ int main(void) {
     width = 3440;
     errors += step("stale at deadline", 7, VK_SUCCESS, VK_ERROR_OUT_OF_DATE_KHR, 4, 0, 0);
     // The capture preceded the stale result. Recovery needs a new accepted submission.
-    g_sc.ext.width = width;
+    g_sc.window.width = width;
     tick_ms++;
     errors += step("fresh after deadline", 7, VK_SUCCESS, VK_SUCCESS, 4, 0, 1);
     tick_ms += 1600;
@@ -157,6 +193,8 @@ int main(void) {
     width = 2560;
     errors += step("stale driver failure", 7, VK_ERROR_DEVICE_LOST, VK_ERROR_DEVICE_LOST, 6, 0, 0);
     if (first_accepted != 2) errors++;
+    // Every present that captured tells frame generation that the frame was slow because of us. Nothing only synchronized.
+    if (hitches != captures || syncs || g_present_queue != 1) errors++;
     printf("calls=%d captures=%d first accepted=%d errors=%d\n",
            submissions, captures, first_accepted, errors);
     if (first_log_at == 0) puts("First-frame log preceded the driver result. Count attempts only.");
@@ -182,6 +220,8 @@ LIFECYCLE_HARNESS = r"""
 #define VK_ERROR_DEVICE_LOST (-4)
 #define VK_ERROR_OUT_OF_HOST_MEMORY (-1)
 #define VK_IMAGE_USAGE_TRANSFER_SRC_BIT 1
+#define VK_IMAGE_USAGE_TRANSFER_DST_BIT 2
+#define VK_IMAGE_LAYOUT_GENERAL 3
 #define VK_BUFFER_USAGE_TRANSFER_DST_BIT 2
 #define VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR 1
 #define VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR 1
@@ -208,18 +248,21 @@ LIFECYCLE_HARNESS = r"""
 #define VK_FORMAT_R8G8B8A8_UNORM 37
 #define VK_FORMAT_R8G8B8A8_SRGB 43
 
-typedef int VkResult, VkFormat, VkMemoryPropertyFlags, VkFlags, VkStructureType;
+typedef int VkResult, VkFormat, VkMemoryPropertyFlags, VkFlags, VkStructureType, VkImageLayout;
 typedef uintptr_t VkDevice, VkPhysicalDevice, VkInstance, VkQueue, VkSwapchainKHR;
 typedef uintptr_t VkImage, VkBuffer, VkDeviceMemory, VkCommandPool, VkCommandBuffer, VkSemaphore, VkFence;
 typedef uint64_t VkDeviceSize, ULONGLONG;
 typedef struct { uint32_t width, height; } VkExtent2D;
 typedef struct { uint32_t width, height, depth; } VkExtent3D;
+typedef struct { int32_t x, y; } VkOffset2D;
+typedef struct { VkOffset2D offset; VkExtent2D extent; } VkRect2D;
 typedef struct { int unused; } VkAllocationCallbacks;
 typedef struct {
     VkExtent2D imageExtent; VkFormat imageFormat; uint32_t minImageCount;
     int presentMode; VkFlags imageUsage; int preTransform; int compositeAlpha;
 } VkSwapchainCreateInfoKHR;
 typedef struct {
+    uint32_t waitSemaphoreCount; const VkSemaphore *pWaitSemaphores;
     uint32_t swapchainCount; const VkSwapchainKHR *pSwapchains;
     const uint32_t *pImageIndices; VkResult *pResults;
 } VkPresentInfoKHR;
@@ -271,18 +314,36 @@ static VkPhysicalDevice g_pd = 1;
 static VkInstance g_vk_last_instance = 1;
 static struct { VkQueue q; uint32_t family; } g_queues[16];
 static int g_nqueues;
-static struct { VkSwapchainKHR sc; VkFormat fmt; VkExtent2D ext; uint32_t n; VkImage img[16]; } g_sc;
+static struct { VkSwapchainKHR sc; VkFormat fmt; VkExtent2D ext, window; uint32_t n; VkImage img[16]; } g_sc;
+static VkQueue g_present_queue;
+static bool g_no_image;
 static struct { char data_root[260]; } g_opt = { "." };
 static int g_vk_capture_now, g_vk_capture_frame, g_vk_capture_at_n;
 static double g_vk_capture_at[8];
 static long g_presents;
 static int win_w = 1280, win_h = 720;
+// No --draw-size: the game draws at the size of the window.
 static void window_size(int *w, int *h) { *w = win_w; *h = win_h; }
+static void window_client_size(int *w, int *h) { *w = win_w; *h = win_h; }
+static void window_picture(int cw, int ch, int *x, int *y, int *w, int *h) { abort(); }
+static VkResult draw_size_create(const VkSwapchainCreateInfoKHR *ci, VkSwapchainKHR sc, VkExtent2D draw, VkRect2D place) { abort(); }
+static void draw_size_destroy(VkSwapchainKHR sc) { (void)sc; }
+static int told_new, told_gone, syncs;
+static VkQueue sync_queue;
+static VkSemaphore sync_signal;
+static void frame_gen_swapchain(const VkSwapchainCreateInfoKHR *ci, VkSwapchainKHR sc, VkExtent2D draw, VkRect2D place,
+                                const VkImage *images, uint32_t n) { told_new++; }
+static void frame_gen_swapchain_gone(VkSwapchainKHR sc) { (void)sc; told_gone++; }
+// The real one submits nothing but the semaphores. Here: who asked, and for which semaphore.
+static void only_sync(VkQueue q, uint32_t waits, const VkSemaphore *wait, VkSemaphore signal, VkFence fence) {
+    (void)waits; (void)wait; (void)fence; syncs++; sync_queue = q; sync_signal = signal;
+}
 static ULONGLONG GetTickCount64(void) { return 1000; }
 static long InterlockedIncrement(long *n) { return ++*n; }
 static int InterlockedExchange(int *p, int v) { int o = *p; *p = v; return o; }
 static void LOGI(const char *fmt, ...) { (void)fmt; }
 
+static int fail_acquire;
 static int fail_get_images, fail_mem_type, fail_alloc_mem, fail_create_pool, fail_submit, fail_map;
 static int bad_handle_ops, live_bufs, live_mems, live_pools, live_maps;
 static int destroy_sc_calls, present_dev1_calls, present_dev2_calls, present_null_mode;
@@ -301,7 +362,9 @@ static VkResult m_get_images(VkDevice d, VkSwapchainKHR sc, uint32_t *n, VkImage
     *n = 2; imgs[0] = 0x101; imgs[1] = 0x102; return VK_SUCCESS;
 }
 static VkResult m_acquire(VkDevice d, VkSwapchainKHR sc, uint64_t t, VkSemaphore s, VkFence f, uint32_t *idx) {
-    (void)d; (void)sc; (void)t; (void)s; (void)f; *idx = 0; return VK_SUCCESS;
+    (void)d; (void)sc; (void)t; (void)s; (void)f;
+    if (fail_acquire) return VK_ERROR_OUT_OF_DATE_KHR;
+    *idx = 0; return VK_SUCCESS;
 }
 static VkResult m_present_dev1(VkQueue q, const VkPresentInfoKHR *pi) { (void)q; (void)pi; present_dev1_calls++; return VK_SUCCESS; }
 static VkResult m_present_dev2(VkQueue q, const VkPresentInfoKHR *pi) { (void)q; (void)pi; present_dev2_calls++; return VK_SUCCESS; }
@@ -399,19 +462,22 @@ int main(void) {
     if (vk_CreateSwapchainKHR(100, &ci, NULL, &sc2) != VK_SUCCESS || g_sc.sc != sc2 || g_sc.n != 0) errors++;
     fail_get_images = 0;
 
-    // Destroying an unrelated swapchain keeps tracked g_sc intact; destroying tracked sc2 clears g_sc.
+    // Destroying an unrelated swapchain keeps tracked g_sc intact; destroying tracked sc2 makes it no swapchain:
+    // every use of g_sc asks for its handle first. Frame generation is told about both, and about each new one.
     VkAllocationCallbacks dummy_alloc = {0};
     vk_DestroySwapchainKHR(100, sc1, &dummy_alloc);
     if (g_sc.sc != sc2) errors++;
     vk_DestroySwapchainKHR(100, sc2, &dummy_alloc);
-    if (g_sc.sc != 0 || g_sc.n != 0 || g_sc.ext.width != 0 || destroy_sc_calls != 2) errors++;
+    if (g_sc.sc != 0 || destroy_sc_calls != 2 || told_gone != 2 || told_new != 2) errors++;
     win_w = 2560; win_h = 1440;
     uint32_t idx = 99;
     if (vk_AcquireNextImageKHR(100, sc2, 0, 0, 0, &idx) != VK_SUCCESS || idx != 0) errors++;
 
     // Device switch refreshes vkQueuePresentKHR pointer; missing function returns VK_ERROR_DEVICE_LOST.
     uint32_t img = 0;
-    VkPresentInfoKHR pi = { 1, &sc2, &img, NULL };
+    VkSemaphore engine_waits = 0x51;
+    VkPresentInfoKHR pi = { .waitSemaphoreCount = 1, .pWaitSemaphores = &engine_waits,
+                            .swapchainCount = 1, .pSwapchains = &sc2, .pImageIndices = &img };
     g_dev = 100;
     if (vk_QueuePresentKHR(1, &pi) != VK_SUCCESS || present_dev1_calls != 1) errors++;
     g_dev = 200;
@@ -419,6 +485,25 @@ int main(void) {
     g_dev = 300; present_null_mode = 1;
     if (vk_QueuePresentKHR(1, &pi) != VK_ERROR_DEVICE_LOST) errors++;
     present_null_mode = 0; g_dev = 100;
+
+    // An acquire that failed signals the semaphore of the engine on the queue of the last present, and the present
+    // of that frame only waits: it does not reach the driver. The next frame is a normal one again.
+    fail_acquire = 1;
+    if (vk_AcquireNextImageKHR(100, sc2, 0, 0x52, 0, &idx) != VK_ERROR_OUT_OF_DATE_KHR ||
+        syncs != 1 || sync_queue != 1 || sync_signal != 0x52) errors++;
+    if (vk_QueuePresentKHR(1, &pi) != VK_ERROR_OUT_OF_DATE_KHR || syncs != 2 || sync_signal != 0 || present_dev1_calls != 1) errors++;
+    fail_acquire = 0;
+    if (vk_AcquireNextImageKHR(100, sc2, 0, 0x52, 0, &idx) != VK_SUCCESS || syncs != 2) errors++;
+    if (vk_QueuePresentKHR(1, &pi) != VK_SUCCESS || present_dev1_calls != 2) errors++;
+
+    // A new device starts with nothing of the earlier one: no queue for only_sync, no swapchain, no failed frame.
+    g_queues[0].q = 7; g_nqueues = 1; g_sc.sc = sc1; g_sc.n = 2; g_no_image = true;
+    reset_device_state();
+    if (g_nqueues || g_sc.sc || g_sc.n || g_present_queue || g_no_image) errors++;
+    fail_acquire = 1;
+    if (vk_AcquireNextImageKHR(100, sc2, 0, 0x52, 0, &idx) != VK_ERROR_OUT_OF_DATE_KHR || syncs != 2) errors++;
+    fail_acquire = 0;
+    if (vk_AcquireNextImageKHR(100, sc2, 0, 0x52, 0, &idx) != VK_SUCCESS) errors++;
 
     // capture() fault injection: zero extent, missing memory type, alloc/pool/submit/map failures, and clean success.
     g_sc.sc = sc1; g_sc.n = 1; g_sc.img[0] = 0x101; g_sc.fmt = VK_FORMAT_R8G8B8A8_UNORM;
@@ -455,7 +540,7 @@ class PresentationTest(unittest.TestCase):
         compiler = find_clang()
         self.assertIsNotNone(compiler, "Clang is required")
         source = (Path(__file__).resolve().parents[1] / "src" / "vulkan.c").read_text(encoding="utf-8")
-        program = "\n".join((HARNESS, function(source, "static bool swapchain_size_changed("),
+        program = "\n".join((HARNESS, NEIGHBOURS, function(source, "static bool swapchain_size_changed("),
                              function(source, "static SYSV VkResult vk_QueuePresentKHR("), CASES))
         flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
         with tempfile.TemporaryDirectory() as directory:
@@ -477,11 +562,14 @@ class PresentationTest(unittest.TestCase):
         self.assertEqual(len(mip_line), 1, "Review changed vk_astc.c mip()")
         program = "\n".join((
             LIFECYCLE_HARNESS,
+            NEIGHBOURS,
             function(vk_src, "static bool swapchain_size_changed("),
             function(vk_src, "static SYSV VkResult vk_CreateSwapchainKHR("),
             function(vk_src, "static SYSV void vk_DestroySwapchainKHR("),
+            function(vk_src, "static void reset_device_state(void) {"),
             function(vk_src, "static SYSV VkResult vk_AcquireNextImageKHR("),
             function(vk_src, "static uint32_t find_mem("),
+            function(vk_src, "static void capture_image("),
             function(vk_src, "static void capture("),
             function(vk_src, "static SYSV VkResult vk_QueuePresentKHR("),
             mip_line[0],

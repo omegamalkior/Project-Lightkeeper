@@ -57,7 +57,8 @@ reports roughly every five seconds. The diagnostics store counts and a peak valu
   the fallback also drains buffers, without sending sound to Windows.
 - `empty` counts transitions to an empty queue during playback before the refill callback.
   A callback can refill immediately, so this counter alone cannot prove audible glitches.
-- `errors` counts buffers with a waveOut preparation or write failure.
+- `starved` counts the times the device ran out of sound that the game should have delivered. This is audible.
+- `opened` counts the opened devices: more than 1 means that the default device changed or was lost.
 - `peak16` is the largest absolute signed 16-bit sample since the previous report, from 0 to
   32768. Other formats report -1. All counts except queue depth are cumulative per player.
 
@@ -73,31 +74,40 @@ completed 3515 and retained four. The queue never drained completely, Windows re
 write errors and the silent fallback was inactive. This confirms delivery to waveOut.
 Speaker output and sound quality still require a listening test.
 
-## Failed Windows submissions
+These numbers are from the `waveOut` backend, which WASAPI replaced on 2026-12-24.
 
-A rejected waveOutWrite can leave a header without WHDR_DONE. The old drain loop then waited
-indefinitely for the queue head, preventing the next mixer callback. A failed prepare also
-led to a write attempt. Mocking either failure with 20 ms buffers produced zero callbacks
-in 500 ms before the fix.
+## The way to Windows: WASAPI
 
-The first failure now switches just that player to silent playback. The loader resets the
-device, attempts to release prepared headers, and tracks queued lengths separately so it
-can continue without reusing driver buffers. Both this path and startup without a device
-use buffer length and bytes per second to schedule refills. They do not reopen the device.
-After the warning, completion counts show mixer progress only. If the driver still owns
-buffers at destruction, the loader retains that player's storage to avoid a use-after-free.
+`audio_sl.c` is the OpenSL ES side (the queue of buffers, play states, the game's callback), `audio_out.c` the
+Windows side: a shared-mode, event-driven WASAPI stream. Windows signals each period (10 ms), the thread of the
+player fills what is free in the device buffer, and Windows converts the format to that of its mixer.
 
-Run the isolated test on Windows from the repository root with clang on PATH.
+- The refill callback comes when the device has taken a buffer completely, not when it has been played. The
+  difference is at most the device buffer (22 ms at 48 kHz on the PC where this was written).
+- When another device becomes the default, or the current one disappears, the player opens the new default and goes
+  on with the next sample of the queue. What the old device still held is lost.
+- Without a device the buffers are consumed in real time, silently, and the player looks for a device every second.
+  Before, it stayed silent until the game was restarted, and a removed device that kept its buffers without
+  reporting an error would have stopped the game's mixer. The thread now looks at the device at least every 100 ms.
+- A device that fails right after it was opened is tried again after a second, not in a loop.
+- Only the player's thread uses the device. It runs with the "Audio" priority of Windows (MMCSS).
+
+The sound of the videos (`video_player.c`) still goes to `waveOut`.
+
+## Tests
+
+`loader/tests/audio_test.c` runs the player against a pretended device: real-time pace, every sample once and in
+order, pause, stop, another default device, no device, a device that always fails. It makes no sound and needs no
+game files:
 
 ```powershell
-clang loader/tests/audio_failure.c -lwinmm -o build/audio_failure.exe
-.\build\audio_failure.exe
+clang loader/tests/audio_test.c -lole32 -o build/audio_test.exe
+.\build\audio_test.exe
 ```
 
-The test injects failed preparation, failed first write and failure with a preceding buffer
-in flight. It checks that the player stops submitting to Windows, releases prepared headers
-and continues callbacks at approximately the expected rate for 20 ms and 80 ms buffers.
-No audio device or game files are needed. Physical device removal remains untested.
-If a removed device stops completing queued buffers without reporting a submission error,
-the mixer could still stall. No callback would request the next write, so the fallback
-would never start. This behavior has not been observed on hardware.
+`drloader --test-audio` plays a tone on the real device.
+
+In the game (client 1.3.61482375 with the emulator, 2026-12-24): 75 seconds of sound up to and in Haven, 3519 buffers,
+`starved=0`, `empty=0`, one device opened. It sounds right to the ear.
+
+Not tested yet: a real change of device while the game plays, and how the delay compares with `waveOut`.

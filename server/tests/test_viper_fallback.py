@@ -1,4 +1,4 @@
-"""Offline regression tests for drserver.py loopback viper.txt fallback. -G"""
+"""Offline regression tests for drserver.py: the guarded /viper.txt server list and CDN lookups. -G"""
 from pathlib import Path
 import sys
 import tempfile
@@ -12,19 +12,34 @@ with patch.object(sys, "path", [str(SERVER), *sys.path]):
 
 
 class ViperFallbackTests(unittest.TestCase):
-    def test_loopback_fallback_when_override_absent(self):
+    def assert_server_list(self, body):
+        """Upstream's list: one server per line, nine fields, an address the gate recognizes (docs/port.md)."""
+        self.assertEqual(body, drserver.SERVER_LIST)
+        self.assertNotIn(b"\r", body)
+        self.assertFalse(body.endswith(b"\n"))
+        lines = body.decode("ascii").split("\n")
+        self.assertGreaterEqual(len(lines), 1)
+        for line in lines:
+            with self.subTest(line=line):
+                fields = line.split(" ")
+                self.assertEqual(len(fields), 9)
+                self.assertTrue(fields[1].isdigit() and fields[2].isdigit())
+                self.assertTrue(fields[4].isdigit() and fields[8].isdigit())
+                address = fields[6].split(":")
+                self.assertEqual(len(address), 5)
+                self.assertTrue(all(part.isdigit() for part in address[1:]))
+                self.assertTrue(drserver.is_gate(address[0], int(address[1])))
+        self.assertEqual(len({line.split(" ")[4] for line in lines}), len(lines))
+
+    def test_server_list_when_override_absent(self):
         with tempfile.TemporaryDirectory() as tmp:
             with patch.object(drserver, "CONTENT_DIR", tmp):
                 res = drserver.route("g108na.update.easebar.com", "GET", "/viper.txt?v=1", {}, b"")
         self.assertIsNotNone(res)
         status, ctype, body = res
         self.assertEqual(status, 200)
-        self.assertEqual(ctype, "text/plain; charset=utf-8")
-        self.assertNotIn(b"\r", body)
-        self.assertFalse(body.endswith(b"\n"))
-        fields = body.decode("ascii").split(" ")
-        self.assertEqual(len(fields), 8)
-        self.assertEqual(fields, ["America", "1", "1", "NA", "6001", "publish_gb", "192.0.2.1:4502:1:1:11", "America"])
+        self.assertEqual(ctype.split(";")[0], "text/plain")
+        self.assert_server_list(body)
 
     def test_runtime_override_wins_over_fallback(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -53,7 +68,7 @@ class ViperFallbackTests(unittest.TestCase):
                         res = drserver.route(host, "GET", "/viper.txt?v=1", {}, b"")
                         self.assertIsNotNone(res)
                         self.assertEqual(res[0], 200)
-                        self.assertEqual(res[2], b"America 1 1 NA 6001 publish_gb 192.0.2.1:4502:1:1:11 America")
+                        self.assert_server_list(res[2])
 
     def test_malformed_or_bare_easebar_host_not_intercepted(self):
         with tempfile.TemporaryDirectory() as tmp:

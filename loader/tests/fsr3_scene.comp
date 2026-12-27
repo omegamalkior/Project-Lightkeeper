@@ -1,0 +1,71 @@
+#version 450
+// The scene of fsr3_test.cpp: colour (as shown on a screen), depth with near = 1, vectors "where it was minus where it is" and view depth.
+layout(local_size_x = 8, local_size_y = 8) in;
+layout(binding = 0, rgba16f) uniform writeonly image2D color;
+layout(binding = 1, r32f) uniform writeonly image2D depth;
+layout(binding = 2, rg16f) uniform writeonly image2D motion;
+layout(binding = 3, r32f) uniform writeonly image2D linear_depth;
+layout(push_constant) uniform P { vec4 cam, last, size, misc; };  // x y z yaw | the same, last frame | w h jitter | time, last time, detail, samples
+const float T = 0.5774, NEAR = 0.1, FAR = 500.0;  // 60 degrees
+float hash(vec2 p) { return fract(sin(dot(p, vec2(127.1, 311.7))) * 43758.5453); }
+float noise(vec2 p) { vec2 i = floor(p), f = fract(p); f = f * f * (3 - 2 * f); return mix(mix(hash(i), hash(i + vec2(1, 0)), f.x), mix(hash(i + vec2(0, 1)), hash(i + 1), f.x), f.y); }
+// Square waves and noise averaged over a pixel, as mip levels do
+float wave(float x, float w) { w = max(w, 1e-4); vec2 a = vec2(x - w / 2, x + w / 2), t = abs(fract(a / 2) - 0.5) * 2; return clamp(0.5 + (t.y - t.x) / w, 0, 1); }
+float detail(vec2 p, float w) { float s = 0, a = 0.5; for (int i = 0; i < 5; i++) { s += a * mix(noise(p), 0.5, smoothstep(0.35, 1.0, w)); p = p * 2.03 + 7.1; w *= 2.03; a *= 0.5; } return s; }
+vec2 fan(float t) { return vec2(cos(t * 2.0), sin(t * 2.0)); }
+vec3 ball(float t) { return vec3(sin(t * 1.3) * 3.0 - 1.0, 1.0, 8.0); }
+vec3 trace(vec2 uv, out float z, out vec3 before) {
+    vec3 f = vec3(sin(cam.w), 0, cos(cam.w)), r = vec3(f.z, 0, -f.x), o = cam.xyz;
+    vec3 d = f + r * (uv.x * 2 - 1) * T * size.x / size.y + vec3(0, 1, 0) * (1 - 2 * uv.y) * T;
+    float px = misc.z * 2 * T / 1080.0, t;
+    vec3 c = mix(vec3(0.75, 0.85, 0.95), vec3(0.25, 0.45, 0.8), clamp(d.y, 0, 1)), p;
+    z = FAR; before = o + d * z;
+    if (d.y < 0 && (t = -o.y / d.y) < z) {  // ground
+        z = t; p = before = o + d * t;
+        float w = px * t / max(-d.y / length(d), 0.02), a = wave(p.x, px * t * 1.5), b = wave(p.z, w);
+        c = mix(vec3(0.62, 0.58, 0.5), vec3(0.24, 0.27, 0.3), a * (1 - b) + b * (1 - a)) * (0.6 + 0.8 * detail(p.xz * 6, w * 6));
+    }
+    t = (30 - o.z) / d.z; p = o + d * t;  // brick wall
+    if (d.z > 0 && t < z && p.y < 7 && p.y > 0) {
+        z = t; before = p;
+        float row = floor(p.y * 3), w = px * t * 3, x = p.x * 1.5 + 0.5 * mod(row, 2);
+        float line = max(smoothstep(0.42, 0.45, abs(fract(p.y * 3) - 0.5)), smoothstep(0.45, 0.47, abs(fract(x) - 0.5)));
+        c = mix(vec3(0.55, 0.27, 0.2) * (0.75 + 0.5 * hash(vec2(floor(x), row))), vec3(0.75, 0.72, 0.68), line) * (0.7 + 0.6 * detail(p.xy * 8, w * 3));
+    }
+    t = (20 - o.z) / d.z; p = o + d * t;  // wires
+    for (int i = 0; i < 4; i++) if (d.z > 0 && t < z && abs(p.y - (3.2 + i * 0.7 + 0.004 * (p.x - 2) * (p.x - 2) * (i + 1))) < 0.013) { z = t; before = p; c = vec3(0.06); }
+    t = (12 - o.z) / d.z; p = o + d * t;  // fence
+    if (d.z > 0 && t < z && p.x < -1 && p.y < 1.9 && (abs(fract(p.x * 4) - 0.5) < 0.05 || abs(p.y - 1.7) < 0.02 || abs(p.y - 0.4) < 0.02)) { z = t; before = p; c = vec3(0.12, 0.2, 0.14) + 0.25 * step(0.5, fract(p.x * 4)); }
+    t = (9 - o.z) / d.z; p = o + d * t;  // leaves
+    if (d.z > 0 && t < z && length(p.xy - vec2(4.2, 2.2)) < 1.7 + 0.3 * noise(p.xy * 4)) {
+        vec2 g = p.xy * 11, k = floor(g), q = fract(g) - 0.5; float a = hash(k) * 6.28, h = hash(k + 9); q = mat2(cos(a), -sin(a), sin(a), cos(a)) * q;
+        if (h > 0.25 && length(q * vec2(1, 2.4)) < 0.46) { z = t; before = p; c = mix(vec3(0.1, 0.3, 0.07), vec3(0.45, 0.65, 0.2), h) * (abs(q.y) < 0.02 ? 1.5 : 1); }
+    }
+    t = (10 - o.z) / d.z; p = o + d * t;  // fan, turning
+    vec2 q = p.xy - vec2(-4.2, 3.1), e = fan(misc.x); q = vec2(dot(q, e), dot(q, vec2(-e.y, e.x)));
+    if (d.z > 0 && t < z && length(q) < 1.25 && (length(q) < 0.12 || abs(fract(atan(q.y, q.x) / 6.2832 * 7) - 0.5) < 0.16)) {
+        z = t; vec2 l = fan(misc.y); before = vec3(vec2(-4.2, 3.1) + q.x * l + q.y * vec2(-l.y, l.x), 10);
+        c = mix(vec3(0.85, 0.8, 0.7), vec3(0.8, 0.2, 0.12), step(0.5, fract(length(q) * 3)));
+    }
+    vec3 b = ball(misc.x), m = o - b; float A = dot(d, d), B = dot(m, d), D = B * B - A * (dot(m, m) - 0.8);  // ball, moving
+    if (D > 0 && (t = (-B - sqrt(D)) / A) > 0 && t < z) {
+        z = t; p = o + d * t; before = p - b + ball(misc.y); vec3 n = (p - b) / 0.894;
+        c = mix(vec3(0.95), vec3(0.1, 0.25, 0.7), step(0.5, fract(n.y * 4 + 0.4 * sin(n.x * 9)))) * (0.45 + 0.6 * max(0, dot(n, normalize(vec3(-0.5, 0.8, -0.6)))));
+    }
+    return clamp(c, 0, 1);
+}
+void main() {
+    ivec2 at = ivec2(gl_GlobalInvocationID.xy);
+    if (any(greaterThanEqual(at, ivec2(size.xy)))) return;
+    float z; vec3 before, sum = vec3(0);
+    int n = int(misc.w), k = int(sqrt(misc.w) + 0.5);
+    for (int i = 0; i < n && n > 1; i++) sum += trace((vec2(at) + (vec2(i % k, i / k) + 0.5) / k) / size.xy, z, before);
+    vec2 uv = (vec2(at) + 0.5 - size.zw) / size.xy;  // depth and vectors of the centre, without averaging
+    vec3 c = trace(uv, z, before);
+    vec3 d = before - last.xyz, f = vec3(sin(last.w), 0, cos(last.w)), r = vec3(f.z, 0, -f.x);
+    vec2 was = vec2(dot(d, r) / (T * size.x / size.y), -d.y / T) / dot(d, f) * 0.5 + 0.5;
+    imageStore(color, at, vec4(n > 1 ? sum / n : c, 1));
+    imageStore(depth, at, vec4(NEAR * (FAR - z) / (z * (FAR - NEAR))));
+    imageStore(motion, at, vec4(was - uv, 0, 0));
+    imageStore(linear_depth, at, vec4(z / FAR));  // as the engine: the far plane is 1
+}

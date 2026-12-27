@@ -7,11 +7,17 @@
 # places, as in ParseEtsDataMgr._etsName2Data. SpaceData and DungeonData (startEvent) name the scripts. The
 # client loads one for an entity that names it in belongEtsName. --levels FOLDER saves it and all others that are
 # loaded, one NAME.json each (FOLDER = runtime/levels).
+# MODULE can also be all modules of a package that are loaded (Data.SunshineData.MonsterSkillData.*, a table for each
+# blow of an enemy, or Universal.UData.TaskFlowData.*, the quests). --out is a folder then, and gets their tables, one
+# NAME.json each: the table Data of a module, or all its variables when it has none.
 import ctypes, ctypes.wintypes as w, json, os, re, struct, sys
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from tables import Table, text_keys
 
 TAGGED = 'taggeddict.taggeddict'
 _SAFE_NAME = re.compile(r'^[A-Za-z0-9._-]+$')
 _MAX_SCRIPTS = 4096
+PLAIN = 'dict', TAGGED, 'bindict.bindict', 'list', 'tuple', 'str', 'int', 'bool', 'float'  # the types of a module's variables that are data
 
 
 def _safe_filename(name):
@@ -104,6 +110,14 @@ class Reader:
                         left -= 1
                     at += 16
                 return out
+        if t == 'bindict.bindict':  # a table. This is a whole one if its pairs come right after the root
+            o = self.q(o + 16)
+            size = self.q(self.q(o) + 16)
+            blob = self.rd(self.q(o) + 32, size) if 0 < size < 1 << 30 else None
+            start, pairs = self.q(o + 16), self.q(o + 64)
+            root = struct.unpack('<I', self.rd(start, 4) or bytes(4))[0]
+            if blob and root < pairs - start < root + 16:
+                return text_keys(Table(blob).root())
         return f'<{t}>'
 
     def scan(self, pattern):
@@ -140,6 +154,35 @@ class Reader:
             a += 16
             emitted += 1
 
+    def modules(self, a, step):  # sys.modules is a dict: its entries (name, module) lie next to each other, with gaps. a is one of them
+        for a in range(a, a + (step << 15), step):
+            if a < 8:
+                break
+            if self.tname(self.q(a)) == 'str':
+                if self.tname(self.q(a + 8)) == 'module':
+                    yield self.text(self.q(a)), self.q(a + 8)
+            elif self.q(a) or self.q(a + 8):
+                break
+
+    def variables(self, pairs):  # those of a module that are data
+        return {name: self.value(o) for name, o in pairs if o and not name.startswith('__') and self.tname(o) in PLAIN}
+
+    def extract_package(self, prefix):
+        """The tables of all loaded modules whose name begins with prefix ('Package.'): {short name: table}, or None."""
+        at = None
+        for name in {a - hdr for a in self.scan(prefix.encode()) for hdr in (56, 48, 40) if a >= hdr and self.tname(a - hdr) == 'str'}:
+            at = next((a for a in self.scan(struct.pack('<Q', name)) if a % 8 == 0 and self.tname(self.q(a + 8)) == 'module'), None)
+            if at:
+                break
+        if not at:
+            return None
+        found = {name: m for step in (-16, 16) for name, m in self.modules(at, step) if name.startswith(prefix)}
+        tables = {}
+        for name, m in found.items():
+            data = {self.text(a): b for a, b in self.entries(self.q(self.q(m + 16) + 32)) if a and b}
+            tables[name[len(prefix):]] = self.value(data['Data']) if 'Data' in data else self.variables(data.items())
+        return tables
+
     def extract(self, module, levels_mode=False):
         """Return ('module', dict, summary) | ('script', dict, summary) | ('levels', {name: addr}, '') | None."""
         names = {a - hdr for a in self.scan(module.encode() + b'\0') for hdr in (56, 48, 40)
@@ -155,13 +198,13 @@ class Reader:
                 return 'script', out, f'{len(out["Entities"])} entities'
             if a < 8 or self.tname(self.q(a - 8)) != 'str' or self.text(self.q(a - 8)) != '__name__':
                 continue
-            out = {}
+            pairs = []
             for i in range(4096):  # __name__ is the first global of a module
                 key, val = self.q(a - 8 + 16 * i), self.q(a + 16 * i)
                 if not key or self.tname(key) != 'str':
                     break
-                if val and not self.text(key).startswith('__') and self.tname(val) in ('dict', TAGGED, 'list', 'tuple', 'str', 'int', 'bool', 'float'):
-                    out[self.text(key)] = self.value(val)
+                pairs.append((self.text(key), val))
+            out = self.variables(pairs)
             if len(out) < 2:
                 continue  # its __spec__
             return 'module', out, ', '.join(out)
@@ -172,7 +215,7 @@ class Reader:
 
 def _parse_args(argv):
     if len(argv) < 2:
-        sys.exit('usage: livetable.py PID MODULE [--out FILE | --levels FOLDER]')
+        sys.exit('usage: livetable.py PID MODULE [--out FILE | --levels FOLDER] | PID PACKAGE.* --out FOLDER')
     try:
         pid = int(argv[0])
     except ValueError:
@@ -232,6 +275,21 @@ def main(argv=None):
     pid, module, out_path, levels_dir = _parse_args(sys.argv[1:] if argv is None else argv)
     reader, close = _open_process_reader(pid)
     try:
+        if module.endswith('.*'):  # all loaded modules of a package: one NAME.json each
+            if not out_path:
+                sys.exit('MODULE.* requires --out FOLDER')
+            tables = reader.extract_package(module[:-1])
+            if tables is None:
+                sys.exit(f'{module} is not loaded in process {pid}')
+            os.makedirs(out_path, exist_ok=True)
+            written = 0
+            for name, data in tables.items():
+                if not _safe_filename(name):
+                    continue
+                _write_json(os.path.join(out_path, name + '.json'), data)
+                written += 1
+            print(f'{written} tables -> {out_path}')
+            return
         found = reader.extract(module, levels_mode=levels_dir is not None)
         if not found:
             sys.exit(f'{module} is not loaded in process {pid}')

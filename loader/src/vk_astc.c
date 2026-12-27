@@ -11,12 +11,15 @@
 // - To read that buffer we need its address, so buffers, their memory and its mapping are tracked.
 //   Memory stays mapped once the game has mapped it.
 //
+// The same path shows the pictures that may be the game's logo to title_logo.c.
+//
 // Nothing here runs when the GPU supports ASTC.
 #define VK_NO_PROTOTYPES
 #include <windows.h>
 #include <vulkan/vulkan.h>
 #include "common.h"
 #include "astc.h"
+#include "title_logo.h"
 #include <smmintrin.h>
 #include <stdlib.h>
 
@@ -73,11 +76,11 @@ typedef struct {
     VkBuffer src; VkDeviceSize off;
     uint32_t row, rows;       // the source's row length and image height in texels
     uint32_t w, h, slices;
-    uint8_t bw, bh;
+    uint8_t bw, bh;           // of an ASTC block; 0: a picture for title_logo.c
     uint8_t *dst;
 } job;
 typedef struct { VkCommandPool pool; job *jobs; int n, cap; staging *blocks; VkCommandBuffer *sub; int nsub; } command;
-static table g_images, g_buffers, g_maps, g_cmds;
+static table g_images, g_logos, g_buffers, g_maps, g_cmds;
 static staging *g_free;
 static int g_nfree;
 
@@ -114,7 +117,17 @@ static SYSV VkResult h_CreateImage(VkDevice dev, const VkImageCreateInfo *ci, co
             static volatile long n;
             if (InterlockedIncrement(&n) <= 20) LOGW("vulkan: %ux%u image in format %d, which this GPU cannot sample", ci->extent.width, ci->extent.height, ci->format);
         }
-        return real.CreateImage(dev, ci, a, out);
+        VkResult r = real.CreateImage(dev, ci, a, out);
+        if (g_on && r == VK_SUCCESS && (ci->format == VK_FORMAT_BC7_UNORM_BLOCK || ci->format == VK_FORMAT_BC7_SRGB_BLOCK) &&
+            title_logo_bytes(ci->extent.width, ci->extent.height)) {
+            image *im = malloc(sizeof *im);
+            *im = (image){ 0, 0, ci->extent.width, ci->extent.height };
+            AcquireSRWLockExclusive(&g_lock);
+            free(take(&g_logos, KEY(*out)));
+            set(&g_logos, KEY(*out), im);
+            ReleaseSRWLockExclusive(&g_lock);
+        }
+        return r;
     }
     VkImageCreateInfo c = *ci;
     c.format = rgba8(srgb);
@@ -146,6 +159,7 @@ static SYSV void h_DestroyImage(VkDevice dev, VkImage img, const VkAllocationCal
     if (g_on && img) {
         AcquireSRWLockExclusive(&g_lock);
         free(take(&g_images, KEY(img)));
+        free(take(&g_logos, KEY(img)));
         ReleaseSRWLockExclusive(&g_lock);
     }
     real.DestroyImage(dev, img, a);
@@ -342,8 +356,25 @@ static uint32_t mip(uint32_t v, uint32_t level) { return level < 32 && (v >> lev
 static uint32_t up(uint32_t v, uint32_t by) { return (v + by - 1) / by; }
 static size_t slice_bytes(const job *j) { return (size_t)j->w * j->h * 4; }
 
+static void add_job(command *c, job j) {  // g_lock held
+    if (c->n == c->cap) c->jobs = realloc(c->jobs, (size_t)(c->cap = c->cap ? c->cap * 2 : 16) * sizeof *c->jobs);
+    c->jobs[c->n++] = j;
+}
+static void watch_logo(VkCommandBuffer cb, VkBuffer src, VkImage dst, uint32_t n, const VkBufferImageCopy *rg) {
+    AcquireSRWLockExclusive(&g_lock);
+    const image *im = get(&g_logos, KEY(dst));
+    for (uint32_t i = 0; im && i < n; i++) {
+        const VkBufferImageCopy *r = &rg[i];
+        if (r->imageSubresource.mipLevel || r->imageOffset.x || r->imageOffset.y || r->imageExtent.width != im->w || r->imageExtent.height != im->h ||
+            (r->bufferRowLength && r->bufferRowLength != im->w)) continue;
+        add_job(command_of(cb), (job){ .src = src, .off = r->bufferOffset, .w = im->w, .h = im->h });
+    }
+    ReleaseSRWLockExclusive(&g_lock);
+}
+
 static SYSV void h_CmdCopyBufferToImage(VkCommandBuffer cb, VkBuffer src, VkImage dst, VkImageLayout layout, uint32_t n, const VkBufferImageCopy *rg) {
     image im;
+    if (g_on && g_logos.used) watch_logo(cb, src, dst, n, rg);
     if (!g_on || !find_image(dst, &im)) { real.CmdCopyBufferToImage(cb, src, dst, layout, n, rg); return; }
     for (uint32_t i = 0; i < n; i++) {
         VkBufferImageCopy r = rg[i];
@@ -360,8 +391,7 @@ static SYSV void h_CmdCopyBufferToImage(VkCommandBuffer cb, VkBuffer src, VkImag
         staging *s = reserve(c, slice_bytes(&j) * j.slices, &off);
         if (s) {
             j.dst = s->ptr + off;
-            if (c->n == c->cap) c->jobs = realloc(c->jobs, (size_t)(c->cap = c->cap ? c->cap * 2 : 16) * sizeof *c->jobs);
-            c->jobs[c->n++] = j;
+            add_job(c, j);
         }
         ReleaseSRWLockExclusive(&g_lock);
         if (!s) { LOGE("vulkan: no staging memory for a %ux%u texture", j.w, j.h); continue; }
@@ -415,6 +445,14 @@ static void drain(batch *b) {
 }
 static VOID CALLBACK worker(PTP_CALLBACK_INSTANCE in, PVOID ctx, PTP_WORK w) { drain(ctx); }
 
+static void draw_logo(const job *j, uint8_t *at) {
+    size_t n = title_logo_bytes(j->w, j->h);
+    uint8_t *px = malloc(n);
+    if (!px) return;
+    read_wc(px, at, n);
+    if (title_logo_draw(px, j->w, j->h)) memcpy(at, px, n);
+    free(px);
+}
 static void collect(VkCommandBuffer cb, unit **u, long *n, long *cap, uint64_t *texels, int depth) {  // g_lock held
     const command *c = get(&g_cmds, KEY(cb));
     if (!c) return;
@@ -422,8 +460,9 @@ static void collect(VkCommandBuffer cb, unit **u, long *n, long *cap, uint64_t *
         const job *j = &c->jobs[i];
         const buffer *b = get(&g_buffers, KEY(j->src));
         VkResult r = VK_SUCCESS;
-        const uint8_t *base = b ? map_whole(b->mem, &r) : NULL;
+        uint8_t *base = b ? map_whole(b->mem, &r) : NULL;
         if (!base) { LOGW("vulkan: cannot read the staging buffer of a %ux%u texture (%d)", j->w, j->h, r); continue; }
+        if (!j->bw) { draw_logo(j, base + b->off + j->off); continue; }
         uint32_t step = j->bh * 2u;  // lines per unit of work: whole block rows
         for (uint32_t s = 0; s < j->slices; s++)
             for (uint32_t y = 0; y < j->h; y += step) {

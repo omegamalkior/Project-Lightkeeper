@@ -23,7 +23,7 @@ MOVES = {'update_aoi_info', 'update_pos_info', 'update_aoi_guid'}
 QUIET = {'ping', 'traceroute', 'reg_md5_index', 'ctrl_message'}
 CLIENT = {number: name for name, number in gate.CLIENT.items()}
 OPER_CALL = 48  # PropItem.oper: not a property, but a call (field 5, AreaMessage). The live server packs all its calls that way
-LISTS = {9, 37, 44}
+LISTS = {9, 37, 42, 44}
 paths = os.path.join(ROOT, 'runtime', 'tables', 'UPropertyPath.json')
 PATHS = json.load(open(paths, encoding='utf-8'))['Data'] if os.path.exists(paths) else []
 
@@ -196,4 +196,5 @@ def main():
             print(line, file=out)
 
 
-main()
+if __name__ == '__main__':
+    main()

@@ -24,6 +24,8 @@ import sys
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))  # -I leaves the script folder out
 import gate  # noqa: E402
+import newcomers  # noqa: E402
+import social  # noqa: E402
 
 LOG = None
 EVENTS = None  # optional local calendar, owned by event_display()
@@ -265,6 +267,19 @@ def cdn_file(host, path):
     return None
 
 
+# The list of game servers (/viper.txt, asked for on the title screen and again when it is tapped). One
+# server per line, nine fields with a space between them: region, two status numbers, name, host number,
+# branch, addresses (ip:first port:ports:step:zone), area, main host number. Without it the client says
+# "Failed to acquire server info", 10050, and goes on with the list it saved the last time.
+# drloader takes every address to this emulator.
+SERVER_LIST = "\n".join((
+    "US 1 0 NA 6001 local 34.86.93.193:4500:8:1:11 America 6001",
+    "US 1 0 EMEA 6002 local 35.246.129.54:4500:8:1:31 Europe 6002",
+    "US 1 0 APAC 6003 local 34.87.13.119:4500:8:1:43 Europe 6002",
+    "US 1 0 LATAM 6004 local 34.176.159.85:4500:8:1:51 America 6001",
+)).encode()
+
+
 def route(host, method, path, headers, body):
     """(status, content_type, body) for a request, or None for 404. Grows as we learn the protocol."""
     p = path.split("?", 1)[0]
@@ -273,19 +288,13 @@ def route(host, method, path, headers, body):
         with open(f, "rb") as fh:
             return 200, "application/octet-stream", fh.read()
     if method == "GET" and p == "/viper.txt":
+        # Fork guard: only the CDN host that the client asks (a real *.update.easebar.com name, any case, with or
+        # without the final dot) gets the list. runtime/server_content/<host>/viper.txt wins above.
         host_norm = (host[:-1] if host and host.endswith(".") else (host or "")).lower()
         if (host_norm.endswith(".update.easebar.com")
                 and len(host_norm) > len(".update.easebar.com")
                 and all(host_norm.split("."))):
-            # Non-routable RFC 5737 TEST-NET-1 server list fallback when runtime/server_content has no
-            # viper.txt. shim_net.c skips redirecting raw 127.x.x.x, so 192.0.2.1 ensures TCP/UDP gate
-            # traffic routes strictly through the local drserver proxy (zero external traffic).
-            # Format (LocalConfig.pyc / LoginUtils.GetRemoteServerList):
-            #   REGION_NAME ONLINE_FLAG ONLINE_NUM NAME HOSTNUM BRANCH IP:PORT:COUNT:STEP:ZONE SERVER_REGION
-            # LF-only, no CR and no trailing newline.
-            return 200, "text/plain; charset=utf-8", (
-                b"America 1 1 NA 6001 publish_gb 192.0.2.1:4502:1:1:11 America"
-            )
+            return 200, "text/plain", SERVER_LIST
     if p.endswith("/sdk/server_time"):
         stamp = time.time()
         if EVENTS is not None:
@@ -294,9 +303,8 @@ def route(host, method, path, headers, body):
             except RuntimeError:
                 pass
         now = int(stamp)
-        return 200, "application/json", (
-            f'{{"code": 0, "time": {now}, "server_time": {now}, "timestamp": {now}, "data": {{"time": {now}}}}}'
-        ).encode("ascii")
+        return 200, "application/json", json.dumps({"code": 0, "time": now, "server_time": now, "timestamp": now,
+                                                    "data": {"time": now}}).encode()
     host_l = host.lower() if isinstance(host, str) else ""
     if EVENTS is not None and host_l == "drloader.local" and method == "GET" and p == "/offline-events":
         try:
@@ -312,6 +320,9 @@ def route(host, method, path, headers, body):
         if gate.LOGIN_KEY is None:
             return 503, "text/plain", b"gate login key not initialized\n"
         return 200, "application/x-pem-file", gate.LOGIN_KEY.pem
+    if "/xyq_service/xyq-" in p:
+        _, service, uri = p.rsplit("/", 2)
+        return 200, "application/json", social.web(service, "/" + uri, json.loads(body or b"{}"))
     if "/login-server/auth" in p:
         # Login server ("xyq_service"). LoginManager.OnXyqServerLogined reads "sauth", "token" and
         # "pos" (position in the entry queue: 0 = go straight to the game server). The token is our
@@ -332,6 +343,9 @@ async def handle(reader, writer):
             log(f"{peer}: connection without the drloader preamble: {pre[:60]!r}")
             return
         host, port = parts[1], int(parts[2])
+        if host == social.HOST:
+            await social.serve(reader, writer)
+            return
         if is_gate(host, port):
             await gate_session(host, port, reader, writer)
             return
@@ -476,8 +490,9 @@ async def main():
     srv = await asyncio.start_server(handle, "127.0.0.1", a.port)
     loop = asyncio.get_running_loop()
     await loop.create_datagram_endpoint(gate.GateUdp, sock=gate.udp_socket("127.0.0.1", a.port))
+    arrivals = loop.create_task(newcomers.bring(log))  # kept, or it could be gone before it has ended
     async with srv, event_display(a.events, directory):
-        await srv.serve_forever()
+        await asyncio.gather(srv.serve_forever(), arrivals)
 
 
 if __name__ == "__main__":

@@ -1,68 +1,99 @@
-"""Empty-rank lookup guard, staged spawn recovery, and travel cleanup checks. -G"""
-from pathlib import Path
-import sys
-from types import SimpleNamespace
+"""Empty-rank lookup guard, staged spawn recovery, and travel cleanup checks. -G
+
+The real modules and a real session without a transport (see _session_fixture.py); the tables are synthetic."""
 import unittest
 from unittest.mock import Mock, patch
 
+from _session_fixture import make_session, use_loop, use_server
 
-SERVER = Path(__file__).resolve().parents[1]
-with patch.object(sys, "path", [str(SERVER), *sys.path]), patch.dict(
-        sys.modules, gate=SimpleNamespace(pb_field=lambda *args: b"", game_table=lambda *args: {})):
-    import combat
-    import enemies
-    import prologue
+
+def bullet_skill(frame, **skill_data):
+    """A skill that fires bullet 10 (SunshineData/MonsterSkillData): its frames are listed by phase."""
+    return {**skill_data, "skillList": {"mainTrackList": [{"Type": "NonPlayerCreateBullet", "frameId": frame, "bulletID": 10}]}}
+
+
+def soldier(template, tier=1, weapons=("w1",), skill="s1", **more):
+    return {"numericTier": tier, "DifficultyTemplate": template, "Property": {},
+            "weaponIDList": list(weapons), "Skill": {"shootSkillID": [skill]}, **more}
+
+
+def synthetic_tables():
+    normal = {"monsterDifficulty": ["1", "2"], "attackMulti1": [1.0, 2.0]}
+    return {
+        "CombatSceneData": {
+            "normal": normal,
+            "default": normal,  # where no place says anything else (the open world of the sessions below)
+            "empty_diff": {"monsterDifficulty": [], "attackMulti1": []},
+            "missing_diff": {},
+        },
+        "MonsterDifficultyConfigData": {
+            "alpha": {
+                "1": {"Property": {"initMaxHpRatio": 1.0, "initSkillAttackRatio": 1.0}},
+                "2": {"Property": {"initMaxHpRatio": 2.0, "initSkillAttackRatio": 3.0}},
+            },
+            "beta": {
+                "1": {"Property": {"initMaxHpRatio": 4.0, "initSkillAttackRatio": 5.0}},
+            },
+        },
+        "MonsterLevelGrowthData": {
+            "1": {
+                "1": {"baseHp": [100.0], "baseSkillAttack": [0.0]},
+                "2": {"baseHp": [], "baseSkillAttack": []},
+            },
+        },
+        "BasePrefab/MonsterPrefab": {
+            "m_alpha": soldier("alpha"),
+            "m_beta": soldier("beta"),
+            "m_alpha_r2": soldier("alpha", tier=2),
+        },
+        "WeaponData": {"w1": {"absoluteDistance": [0.0, 40.0]}},
+        "BulletData": {"10": {"maxHitDamage": 10.0}},
+        "SunshineData/MonsterSkillData/s1": bullet_skill(1, skillData={"totalTime": {"mainTrackList": 0.25}}),
+    }
 
 
 class DifficultyLookupTests(unittest.TestCase):
     def setUp(self):
-        combat.gun.cache_clear()
-        combat.weak_spots.cache_clear()
-        self.tables = {
-            "CombatSceneData": {
-                "normal": {"monsterDifficulty": ["1", "2"], "attackMulti1": [1.0, 2.0]},
-                "empty_diff": {"monsterDifficulty": [], "attackMulti1": []},
-                "missing_diff": {},
-            },
-            "MonsterDifficultyConfigData": {
-                "alpha": {
-                    "1": {"Property": {"initMaxHpRatio": 1.0, "initSkillAttackRatio": 1.0}},
-                    "2": {"Property": {"initMaxHpRatio": 2.0, "initSkillAttackRatio": 3.0}},
-                },
-                "beta": {
-                    "1": {"Property": {"initMaxHpRatio": 4.0, "initSkillAttackRatio": 5.0}},
-                },
-            },
-            "MonsterLevelGrowthData": {
-                "1": {
-                    "1": {"baseHp": [100.0], "baseSkillAttack": [0.0]},
-                    "2": {"baseHp": [], "baseSkillAttack": []},
-                },
-            },
-            "BasePrefab/MonsterPrefab": {
-                "m_alpha": {
-                    "numericTier": 1, "DifficultyTemplate": "alpha",
-                    "weaponIDList": ["w1"], "Skill": {"shootSkillID": ["s1"]},
-                },
-                "m_beta": {
-                    "numericTier": 1, "DifficultyTemplate": "beta",
-                    "weaponIDList": ["w1"], "Skill": {"shootSkillID": ["s1"]},
-                },
-                "m_alpha_r2": {
-                    "numericTier": 2, "DifficultyTemplate": "alpha",
-                    "weaponIDList": ["w1"], "Skill": {"shootSkillID": ["s1"]},
-                },
-            },
-            "WeaponData": {"w1": {"absoluteDistance": [0.0, 40.0]}},
-            "BulletData": {"10": {"maxHitDamage": 10.0}},
-            "SunshineData/MonsterSkillData/s1": {
-                "skillData": {"totalTime": {"mainTrackList": 0.25}},
-                "skillList": [{"Type": "NonPlayerCreateBullet", "frameId": 1, "bulletID": 10}],
-            },
-        }
-        self.enterContext(patch.object(combat, "table", side_effect=lambda name: self.tables.get(name, {})))
+        self.tables = synthetic_tables()
+        self.gate = use_server(self, tables=self.tables)
+        import combat
+        import enemies
+        import prologue
+
+        self.combat, self.enemies, self.prologue = combat, enemies, prologue
+        self.loop = use_loop(self)
+
+    def session(self, **avatar):
+        """A player of team level 1 who stands in a place of the open world: scene "default", level 1."""
+        s = make_session(self.gate, {"teamLevel": 1, **avatar}, b"player")
+        s.position, s.arrived = (0.0, 0.0, 0.0), True
+        s.combat.props()
+        return s
+
+    def members(self, s):
+        return [e.eid for g in s.enemies.groups for e in g.members]
+
+    def boss_with_waves(self, second_row):
+        """A boss whose first wave has two rows, as in the story of a mission: (prefab, place, direction[, health])."""
+        s = self.session()
+        self.assertEqual((s.combat.scene, s.combat.level), ("default", 1))
+        existing = s.enemies.add("m_alpha", [0, 0, 0], 0.0, 303.0)
+        s.fight = [existing]
+        wave1 = [("m_alpha", (1, 0, 0), 0.0, 77.0), second_row]
+        wave2 = [("m_alpha", (3, 0, 0), 0.0, 50.0)]
+        s.to_come = [(0.9, wave1), (0.2, wave2)]
+        return s, existing, wave2
+
+    def expect_nothing_entered(self, s, existing, entities):
+        # Unrelated group stays intact and no partial spawn or wave loss occurred.
+        self.assertEqual(self.members(s), [existing])
+        self.assertEqual(set(s.monsters), {existing})
+        self.assertEqual(s.in_space, entities)
+        self.assertEqual(s.helpers, [])
+        self.assertEqual(len(s.to_come), 2)
 
     def test_empty_rank_lists_fall_back_without_index_error(self):
+        combat = self.combat
         self.assertEqual(combat.health("m_alpha", "empty_diff", 1), 100.0)
         self.assertEqual(combat.health("m_beta", "empty_diff", 1), 400.0)
         self.assertEqual(combat.health("m_alpha", "empty_diff", 2), 100.0)
@@ -77,123 +108,85 @@ class DifficultyLookupTests(unittest.TestCase):
         self.assertEqual(combat.health("m_beta", "normal", 1), 400.0)
 
     def test_interrupted_health_lookup_preserves_groups_and_wave_queue(self):
-        session = object.__new__(prologue.Prologue)
-        session.prologue_init()
-        session.avatar_id = b"player"
-        session.combat = SimpleNamespace(scene="normal", level=1, bullets={b"b1": 1}, enemies=[b"e1"])
-        session.enemies = enemies.Enemies(session)
-        session.set_props = Mock()
-        session.entity_call = Mock()
-        session.in_space = {}
-        next_id = [0]
+        s, existing, wave2 = self.boss_with_waves(("m_beta", (2, 0, 0), 0.0))
+        entities = dict(s.in_space)
 
-        def create_monster(prefab, pos, yaw, *hp):
-            next_id[0] += 1
-            eid = f"m{next_id[0]}".encode()
-            session.monsters[eid] = hp[0] if hp else 100.0
-            session.full[eid] = session.monsters[eid]
-            session.places[eid] = list(pos)
-            session.in_space[eid] = True
-            return eid
-
-        session.create_monster = create_monster
-        existing = session.enemies.add("m_alpha", [0, 0, 0], 0.0, 303.0)
-        session.fight = [existing]
-        wave1 = [("m_alpha", [1, 0, 0], 0.0, 77.0), ("m_beta", [2, 0, 0], 0.0)]
-        wave2 = [("m_alpha", [3, 0, 0], 0.0, 50.0)]
-        session.to_come = [(0.9, wave1), (0.2, wave2)]
-
-        with patch.object(prologue.combat, "health", side_effect=IndexError("injected lookup failure")):
+        with patch.object(self.prologue.combat, "health", side_effect=IndexError("injected lookup failure")):
             with self.assertRaises(IndexError):
-                session.damage(existing, {}, 100.0)
-        # Unrelated group stays intact and no partial spawn or wave loss occurred.
-        self.assertEqual([e.eid for g in session.enemies.groups for e in g.members], [existing])
-        self.assertEqual(len(session.to_come), 2)
+                s.damage(existing, {}, 100.0)
+        self.expect_nothing_entered(s, existing, entities)
 
-        with patch.object(prologue.combat, "health", return_value=100.0):
-            session.damage(existing, {}, 1.0)
-        self.assertEqual([e.eid for g in session.enemies.groups for e in g.members], [existing, b"m2", b"m3"])
-        self.assertEqual(len(session.to_come), 1)
-        self.assertIs(session.to_come[0][1], wave2)
+        with patch.object(self.prologue.combat, "health", return_value=100.0):
+            s.damage(existing, {}, 1.0)
+        ids = self.members(s)
+        self.assertEqual((len(ids), ids[0]), (3, existing))
+        self.assertEqual([s.monsters[eid] for eid in ids[1:]], [77.0, 100.0])
+        self.assertEqual(s.helpers, ids[1:])
+        self.assertEqual(len(s.to_come), 1)
+        self.assertIs(s.to_come[0][1], wave2)
 
     def test_interrupted_gun_lookup_does_not_allocate_entity(self):
-        session = SimpleNamespace(
-            combat=SimpleNamespace(scene="normal", level=1, bullets={}, enemies=[]),
-            create_monster=Mock(return_value=b"orphan"),
-            monsters={}, places={}, guids={}, in_space={},
-        )
-        mgr = enemies.Enemies(session)
-        with patch.object(enemies.combat, "gun", side_effect=IndexError("gun lookup failed")):
+        s = self.session()
+        s.create_monster = Mock(return_value=b"orphan")
+        entities = dict(s.in_space)
+        with patch.object(self.enemies.combat, "gun", side_effect=IndexError("gun lookup failed")):
             with self.assertRaises(IndexError):
-                mgr.add("m_alpha", [0, 0, 0], 0.0, 77.0)
-        session.create_monster.assert_not_called()
-        self.assertEqual(mgr.groups, [])
+                s.enemies.add("m_alpha", [0, 0, 0], 0.0, 77.0)
+        s.create_monster.assert_not_called()
+        self.assertEqual(s.enemies.groups, [])
+        self.assertEqual((s.monsters, s.in_space), ({}, entities))
 
     def test_leave_clears_map_enemies_and_preserves_unrelated_entities(self):
-        session = SimpleNamespace(
-            combat=SimpleNamespace(scene="normal", level=1, bullets={b"b1": 1}, enemies=[b"e1"]),
-            monsters={b"e1": 50.0, b"direct": 75.0},
-            full={b"e1": 100.0, b"direct": 75.0, b"other": 99.0},
-            places={b"e1": [1, 2, 3], b"direct": [2, 3, 4], b"other": [4, 5, 6]},
-            guids={b"e1": 11, b"direct": 12, b"other": 22},
-            in_space={b"e1": True, b"direct": True, b"other": True},
-        )
-        mgr = enemies.Enemies(session)
-        group = enemies.Group(["m_alpha"], [1, 2, 3], 0.0)
-        group.members.append(SimpleNamespace(eid=b"e1"))
+        s = self.session()
+        fight = s.combat
+        fight.bullets[1] = object()
+        s.monsters.update({b"e1": 50.0, b"direct": 75.0})
+        s.full.update({b"e1": 100.0, b"direct": 75.0, b"other": 99.0})
+        s.places.update({b"e1": [1, 2, 3], b"direct": [2, 3, 4], b"other": [4, 5, 6]})
+        s.guids.update({b"e1": 11, b"direct": 12, b"other": 22})
+        s.in_space.update({b"e1": True, b"direct": True, b"other": True})
+        mgr = s.enemies
+        group = self.enemies.Group(["m_alpha"], [1, 2, 3], 0.0)
+        group.members.append(self.enemies.Enemy(b"e1", "m_alpha", [1, 2, 3], 0.0, fight))
         mgr.groups.append(group)
+        fight.enemies.append(group.members[0])
         mgr.leave()
         self.assertEqual(mgr.groups, [])
-        self.assertEqual(session.combat.bullets, {})
-        self.assertEqual(session.combat.enemies, [])
-        self.assertEqual(session.monsters, {})
-        self.assertEqual(session.full, {b"other": 99.0})
-        self.assertEqual(session.places, {b"other": [4, 5, 6]})
-        self.assertEqual(session.guids, {b"other": 22})
-        self.assertEqual(session.in_space, {b"other": True})
+        self.assertEqual(fight.bullets, {})
+        self.assertEqual(fight.enemies, [])
+        self.assertEqual(s.monsters, {})
+        self.assertEqual(s.full, {b"other": 99.0})
+        self.assertEqual(s.places, {b"other": [4, 5, 6]})
+        self.assertEqual(s.guids, {b"player": 1, b"other": 22})
+        self.assertEqual(s.in_space, {b"other": True})
 
     def test_nonpositive_and_missing_numeric_tier_clamp_to_rank_one(self):
+        combat = self.combat
         self.tables["MonsterLevelGrowthData"]["1"]["1"] = {
             "baseHp": [100.0, 500.0],
             "baseSkillAttack": [0.0, 1.0],
         }
         for name, tier in (("m_zero", 0), ("m_neg", -2), ("m_none", None), ("m_bool", True)):
-            self.tables["BasePrefab/MonsterPrefab"][name] = {
-                "numericTier": tier, "DifficultyTemplate": "alpha",
-                "weaponIDList": ["w1"], "Skill": {"shootSkillID": ["s1"]},
-            }
+            self.tables["BasePrefab/MonsterPrefab"][name] = soldier("alpha", tier=tier)
             self.assertEqual(combat.health(name, "normal", 1), 100.0)
             self.assertEqual(combat.gun(name, "normal", 1).damage, 10.0)
         # Valid higher tiers still scale and clamp at the final list entry.
-        self.tables["BasePrefab/MonsterPrefab"]["m_rank2"] = {
-            "numericTier": 2, "DifficultyTemplate": "alpha",
-            "weaponIDList": ["w1"], "Skill": {"shootSkillID": ["s1"]},
-        }
-        self.tables["BasePrefab/MonsterPrefab"]["m_rank6"] = {
-            "numericTier": 6, "DifficultyTemplate": "alpha",
-            "weaponIDList": ["w1"], "Skill": {"shootSkillID": ["s1"]},
-        }
+        self.tables["BasePrefab/MonsterPrefab"]["m_rank2"] = soldier("alpha", tier=2)
+        self.tables["BasePrefab/MonsterPrefab"]["m_rank6"] = soldier("alpha", tier=6)
         self.assertEqual(combat.health("m_rank2", "normal", 1), 1000.0)
         self.assertEqual(combat.health("m_rank6", "normal", 1), 1000.0)
         self.assertEqual(combat.gun("m_rank2", "normal", 1).damage, 120.0)
         self.assertEqual(combat.gun("m_rank6", "normal", 1).damage, 120.0)
 
     def test_gun_handles_empty_weapon_and_difficulty_config_lists(self):
+        combat = self.combat
         self.tables["MonsterDifficultyConfigData"]["empty_cfg"] = {
             "1": {"emitNum": [], "warnFireRound": [], "firstEmitInterval": [], "emitInterval": []},
         }
-        self.tables["SunshineData/MonsterSkillData/s_noskilldata"] = {
-            "skillList": [{"Type": "NonPlayerCreateBullet", "frameId": 2, "bulletID": 10}],
-        }
-        self.tables["BasePrefab/MonsterPrefab"]["m_empty_cfg"] = {
-            "numericTier": 1, "DifficultyTemplate": "empty_cfg",
-            "weaponIDList": [], "Skill": {"shootSkillID": ["s_noskilldata"]},
-        }
+        self.tables["SunshineData/MonsterSkillData/s_noskilldata"] = bullet_skill(2)
+        self.tables["BasePrefab/MonsterPrefab"]["m_empty_cfg"] = soldier("empty_cfg", weapons=(), skill="s_noskilldata")
         self.tables["WeaponData"]["w_single"] = {"absoluteDistance": [15.0]}
-        self.tables["BasePrefab/MonsterPrefab"]["m_single_dist"] = {
-            "numericTier": 1, "DifficultyTemplate": "empty_cfg",
-            "weaponIDList": ["w_single"], "Skill": {"shootSkillID": ["s_noskilldata"]},
-        }
+        self.tables["BasePrefab/MonsterPrefab"]["m_single_dist"] = soldier("empty_cfg", weapons=("w_single",), skill="s_noskilldata")
         g_empty = combat.gun("m_empty_cfg", "normal", 1)
         self.assertEqual(g_empty.burst, [1, 3])
         self.assertEqual(g_empty.warnings, [0, 0])
@@ -205,31 +198,9 @@ class DifficultyLookupTests(unittest.TestCase):
         self.assertEqual(g_single.reach, 15.0)
 
     def test_multi_row_enter_gun_failure_preserves_groups_and_wave_queue(self):
-        session = object.__new__(prologue.Prologue)
-        session.prologue_init()
-        session.avatar_id = b"player"
-        session.combat = SimpleNamespace(scene="normal", level=1, bullets={}, enemies=[])
-        session.enemies = enemies.Enemies(session)
-        session.set_props = Mock()
-        session.entity_call = Mock()
-        session.in_space = {}
-        next_id = [0]
-
-        def create_monster(prefab, pos, yaw, *hp):
-            next_id[0] += 1
-            eid = f"m{next_id[0]}".encode()
-            session.monsters[eid] = hp[0] if hp else 100.0
-            session.full[eid] = session.monsters[eid]
-            session.places[eid] = list(pos)
-            session.in_space[eid] = True
-            return eid
-
-        session.create_monster = create_monster
-        existing = session.enemies.add("m_alpha", [0, 0, 0], 0.0, 303.0)
-        session.fight = [existing]
-        wave1 = [("m_alpha", [1, 0, 0], 0.0, 77.0), ("m_beta", [2, 0, 0], 0.0, 64.0)]
-        wave2 = [("m_alpha", [3, 0, 0], 0.0, 50.0)]
-        session.to_come = [(0.9, wave1), (0.2, wave2)]
+        combat = self.combat
+        s, existing, wave2 = self.boss_with_waves(("m_beta", (2, 0, 0), 0.0, 64.0))
+        entities = dict(s.in_space)
 
         real_gun = combat.gun
 
@@ -241,32 +212,25 @@ class DifficultyLookupTests(unittest.TestCase):
         with patch.object(combat, "gun", side_effect=flaky_gun), patch.object(
                 combat, "health", side_effect=AssertionError("explicit health must not call health lookup")):
             with self.assertRaises(IndexError):
-                session.damage(existing, {}, 100.0)
-        self.assertEqual([e.eid for g in session.enemies.groups for e in g.members], [existing])
-        self.assertEqual(len(session.to_come), 2)
+                s.damage(existing, {}, 100.0)
+        self.expect_nothing_entered(s, existing, entities)
 
         with patch.object(combat, "health", side_effect=AssertionError("explicit health must not call health lookup")):
-            session.damage(existing, {}, 1.0)
-        self.assertEqual([e.eid for g in session.enemies.groups for e in g.members], [existing, b"m2", b"m3"])
-        self.assertEqual((session.monsters[b"m2"], session.monsters[b"m3"]), (77.0, 64.0))
-        self.assertEqual(len(session.to_come), 1)
-        self.assertIs(session.to_come[0][1], wave2)
+            s.damage(existing, {}, 1.0)
+        ids = self.members(s)
+        self.assertEqual((len(ids), ids[0]), (3, existing))
+        self.assertEqual([s.monsters[eid] for eid in ids[1:]], [77.0, 64.0])
+        self.assertEqual(len(s.to_come), 1)
+        self.assertIs(s.to_come[0][1], wave2)
 
     def test_enemies_create_stages_multi_prefab_group_atomically(self):
+        combat, enemies = self.combat, self.enemies
         self.tables["BasePrefab/MonsterPrefab"]["m_alpha"]["Property"] = {"race": "Fallen"}
         self.tables["BasePrefab/MonsterPrefab"]["m_beta"]["Property"] = {"race": "Cabal"}
-        next_id = [0]
-
-        def create_monster(prefab, pos, yaw, *hp):
-            next_id[0] += 1
-            return f"g{next_id[0]}".encode()
-
-        session = SimpleNamespace(
-            combat=SimpleNamespace(scene="normal", level=1, bullets={}, enemies=[]),
-            create_monster=Mock(side_effect=create_monster),
-            monsters={}, places={}, guids={}, in_space={},
-        )
-        mgr = enemies.Enemies(session)
+        s = self.session()
+        s.create_monster = Mock(side_effect=s.create_monster)
+        entities = dict(s.in_space)
+        mgr = s.enemies
         group = enemies.Group(["m_alpha", "m_beta"], [10.0, 0.0, 10.0], 0.0)
         real_gun = combat.gun
 
@@ -279,29 +243,38 @@ class DifficultyLookupTests(unittest.TestCase):
             with self.assertRaises(IndexError):
                 mgr.create(group)
         self.assertEqual(group.members, [])
-        session.create_monster.assert_not_called()
+        s.create_monster.assert_not_called()
+        self.assertEqual((s.monsters, s.in_space), ({}, entities))
 
         mgr.create(group)
-        self.assertEqual([e.eid for e in group.members], [b"g1", b"g2"])
-        self.assertEqual(session.create_monster.call_count, 2)
+        self.assertEqual([e.prefab_id for e in group.members], ["m_alpha", "m_beta"])
+        self.assertEqual(s.create_monster.call_count, 2)
+        self.assertEqual(set(s.monsters), {e.eid for e in group.members})
+        # (prefab, place, direction, health, camp): each one with the health and the camp of its own row
+        self.assertEqual([c.args[3:] for c in s.create_monster.call_args_list], [(100.0, 3), (400.0, 4)])
 
     def test_scene_reentry_and_template_isolation(self):
+        combat = self.combat
         self.tables["DungeonData"] = {
             "7": {"combatSceneId": "normal"},
             "8": {},
             "9": {"combatSceneId": "empty_diff"},
         }
+        # A mission has the level that its scene says, or that of the player as far as the scene allows it
+        self.tables["CombatSceneData"]["normal"] = {**self.tables["CombatSceneData"]["normal"], "dynamicLevel": False, "level": [1]}
+        self.tables["CombatSceneData"]["empty_diff"].update(minMonsterLevel=1, maxMonsterLevel=1)
         self.tables["CombatSceneData"]["目的地江石站"] = {"monsterDifficulty": ["2", "1"], "attackMulti1": [1.0, 1.0]}
-        session = SimpleNamespace(dungeon=None, spaceno=100201, avatar={"teamLevel": 2})
-        fight = combat.Combat(session)
+        session = make_session(self.gate, {"teamLevel": 2})
+        session.dungeon, session.spaceno = None, 100201
+        fight = session.combat
         self.assertEqual((fight.scene, fight.level), ("目的地江石站", 2))
         self.assertEqual(combat.health("m_alpha", fight.scene, 1), 200.0)
         session.dungeon = 7
         self.assertEqual((fight.scene, fight.level), ("normal", 1))
         self.assertEqual(combat.health("m_alpha", fight.scene, fight.level), 100.0)
         self.assertEqual(combat.health("m_beta", fight.scene, fight.level), 400.0)
-        session.dungeon = 8
-        self.assertEqual((fight.scene, fight.level), ("目的地江石站", 1))
+        session.dungeon = 8  # it names no scene: that of the place, and the player's level
+        self.assertEqual((fight.scene, fight.level), ("目的地江石站", 2))
         session.dungeon = 9
         self.assertEqual((fight.scene, fight.level), ("empty_diff", 1))
         self.assertEqual(combat.health("m_alpha", fight.scene, fight.level), 100.0)
@@ -310,6 +283,7 @@ class DifficultyLookupTests(unittest.TestCase):
         self.assertEqual((fight.scene, fight.level), ("目的地江石站", 2))
 
     def test_gun_normalizes_single_element_inverted_and_zero_burst_ranges(self):
+        combat, enemies = self.combat, self.enemies
         self.tables["MonsterDifficultyConfigData"]["malformed_ranges"] = {
             "1": {
                 "emitNum": [0, 0],
@@ -319,14 +293,8 @@ class DifficultyLookupTests(unittest.TestCase):
                 "GlobalCd": None,
             },
         }
-        self.tables["SunshineData/MonsterSkillData/s_null_time"] = {
-            "skillData": {"totalTime": {"mainTrackList": None}},
-            "skillList": [{"Type": "NonPlayerCreateBullet", "frameId": 3, "bulletID": 10}],
-        }
-        self.tables["BasePrefab/MonsterPrefab"]["m_ranges"] = {
-            "numericTier": 1, "DifficultyTemplate": "malformed_ranges",
-            "weaponIDList": ["w1"], "Skill": {"shootSkillID": ["s_null_time"]},
-        }
+        self.tables["SunshineData/MonsterSkillData/s_null_time"] = bullet_skill(3, skillData={"totalTime": {"mainTrackList": None}})
+        self.tables["BasePrefab/MonsterPrefab"]["m_ranges"] = soldier("malformed_ranges", skill="s_null_time")
         g = combat.gun("m_ranges", "normal", 1)
         self.assertEqual(g.burst, [1, 1])
         self.assertEqual(g.warnings, [0, 2])
@@ -334,25 +302,23 @@ class DifficultyLookupTests(unittest.TestCase):
         self.assertEqual(g.interval, [0.45, 0.45])
         self.assertEqual(g.pause, 1.5)
 
-        session = SimpleNamespace(
-            avatar_id=b"player",
-            entity_call=Mock(),
-            set_props=Mock(),
-            abilities=SimpleNamespace(guard=1.0),
-        )
-        fight = combat.Combat(session)
-        mgr = enemies.Enemies(session)
+        s = self.session()
+        fight, mgr = s.combat, s.enemies
         group = enemies.Group(["m_ranges"], [0.0, 0.0, 0.0], 0.0)
-        e = enemies.Enemy(b"e1", "m_ranges", [0.0, 0.0, 0.0], 0.0, SimpleNamespace(scene="normal", level=1))
+        e = enemies.Enemy(b"e1", "m_ranges", [0.0, 0.0, 0.0], 0.0, fight)
+        s.monsters[b"e1"] = s.full[b"e1"] = 100.0
         group.members.append(e)
+        e.warnings = -1
         mgr.notice(group, True)
         self.assertGreaterEqual(e.warnings, 0)
         fight.shoot(e, 5.0, 100.0)
         fight.shoot(e, 5.0, 101.0)
         self.assertEqual((e.shot, e.shots), (1, 1))
         self.assertAlmostEqual(e.shoots, 102.95)
+        self.assertEqual(list(fight.bullets.values()), [(e, e.gun.damage, "s_null_time")])
 
     def test_null_table_entries_and_invalid_session_scene_level_do_not_crash(self):
+        combat = self.combat
         self.tables["CombatSceneData"]["null_scene"] = None
         self.tables["MonsterDifficultyConfigData"]["null_tpl"] = None
         self.tables["MonsterLevelGrowthData"]["1"]["9"] = None
@@ -364,74 +330,58 @@ class DifficultyLookupTests(unittest.TestCase):
         self.tables["BulletData"]["99"] = None
         self.tables["SunshineData/MonsterSkillData/s_null"] = {
             "skillData": None,
-            "skillList": [{"Type": "NonPlayerCreateBullet", "frameId": 4, "bulletID": 99}],
+            "skillList": {"mainTrackList": [{"Type": "NonPlayerCreateBullet", "frameId": 4, "bulletID": 99}]},
         }
         self.assertEqual(combat.health("m_null", "null_scene", 9), 100.0)
         g = combat.gun("m_null", "null_scene", 9)
         self.assertEqual((g.reach, g.damage), (50.0, 0.0))
 
+        del self.tables["CombatSceneData"]["default"]
         for bad_level in (None, 0, -5, True, "bad"):
-            session = SimpleNamespace(dungeon=None, spaceno=None, avatar={"teamLevel": bad_level})
-            fight = combat.Combat(session)
+            session = make_session(self.gate, {"teamLevel": bad_level})
+            session.dungeon = session.spaceno = None
+            fight = session.combat
             self.assertEqual(fight.scene, "default")
             self.assertEqual(fight.level, 1)
 
     def test_lethal_hit_on_boss_skips_dead_wave_spawn_and_completes_death(self):
-        session = object.__new__(prologue.Prologue)
-        session.prologue_init()
-        session.avatar_id = b"player"
-        session.combat = SimpleNamespace(scene="normal", level=1, bullets={}, enemies=[])
-        session.enemies = enemies.Enemies(session)
-        session.set_props = Mock()
-        session.entity_call = Mock()
-        session.in_space = {}
-        session.step = 0
-        session.later = Mock()
-        next_id = [0]
+        s = self.session()
+        boss = s.enemies.add("m_alpha", [0, 0, 0], 0.0, 100.0)
+        s.fight = [boss]
+        s.to_come = [(0.9, [("m_beta", (1, 0, 0), 0.0, 50.0)])]
+        s.sent.clear()
 
-        def create_monster(prefab, pos, yaw, *hp):
-            next_id[0] += 1
-            eid = f"m{next_id[0]}".encode()
-            session.monsters[eid] = hp[0] if hp else 100.0
-            session.full[eid] = session.monsters[eid]
-            session.places[eid] = list(pos)
-            session.in_space[eid] = True
-            return eid
+        with patch.object(self.combat, "gun", side_effect=IndexError("dead boss wave must not run")):
+            s.damage(boss, {}, 500.0)
 
-        session.create_monster = create_monster
-        boss = session.enemies.add("m_alpha", [0, 0, 0], 0.0, 100.0)
-        session.fight = [boss]
-        session.to_come = [(0.9, [("m_beta", [1, 0, 0], 0.0, 50.0)])]
-        fake_loop = SimpleNamespace(call_later=Mock())
+        self.assertEqual(s.monsters[boss], 0.0)
+        self.assertEqual(s.helpers, [])
+        self.assertEqual(len(s.to_come), 1)
+        self.assertEqual(self.members(s), [boss])
+        self.assertEqual([args[0] for args in s.calls("State.Handle")], [self.prologue.STATE_DIE])
+        self.assertEqual(self.loop.scheduled, [(6, s.remove_entity, (boss,))])
 
-        with patch.object(combat, "gun", side_effect=IndexError("dead boss wave must not run")), \
-                patch.object(prologue.asyncio, "get_running_loop", return_value=fake_loop):
-            session.damage(boss, {}, 500.0)
-
-        self.assertEqual(session.monsters[boss], 0.0)
-        self.assertEqual(session.helpers, [])
-        self.assertEqual([e.eid for g in session.enemies.groups for e in g.members], [boss])
-        self.assertTrue(any(c.args[0] == "State.Handle" and c.args[1] == prologue.STATE_DIE
-                            for c in session.entity_call.call_args_list))
-        fake_loop.call_later.assert_called_once_with(6, session.remove_entity, boss)
-
-    def test_enemy_spawn_reuses_validated_gun_without_redundant_lookup(self):
-        self.tables["DungeonData"] = {"602201": {"combatSceneId": "normal"}}
-        session = SimpleNamespace(
-            dungeon=602201, spaceno=100201, avatar={"teamLevel": 1},
-            create_monster=Mock(return_value=b"e1"),
-            monsters={}, places={}, guids={}, in_space={},
-        )
-        session.combat = combat.Combat(session)
-        mgr = enemies.Enemies(session)
-        real_gun = combat.gun
-        with patch.object(enemies.combat, "gun", side_effect=real_gun) as spy_gun:
-            enemy = mgr.enemy("m_alpha", [0.0, 0.0, 0.0], 0.0, 100.0)
-        self.assertEqual(spy_gun.call_count, 1)
-        self.assertIsNotNone(enemy.gun)
-        # Direct 5-arg Enemy construction remains backwards-compatible.
-        direct = enemies.Enemy(b"e2", "m_alpha", [0.0, 0.0, 0.0], 0.0, session.combat)
-        self.assertIs(direct.gun, enemy.gun)
+    def test_enemy_spawn_looks_its_gun_up_first_and_builds_it_once(self):
+        combat, enemies = self.combat, self.enemies
+        self.tables["DungeonData"] = {"7": {"combatSceneId": "normal"}}
+        s = self.session()
+        s.dungeon, s.spaceno = 7, 100201
+        self.assertEqual((s.combat.scene, s.combat.level), ("normal", 1))
+        order = []
+        real_gun, real_create = combat.gun, s.create_monster
+        s.create_monster = lambda *args, **more: order.append("create") or real_create(*args, **more)
+        with patch.object(enemies.combat, "gun", side_effect=lambda *args: order.append("gun") or real_gun(*args)), \
+                patch.object(combat, "Gun", side_effect=combat.Gun) as built:
+            enemy = s.enemies.enemy("m_alpha", [0.0, 0.0, 0.0], 0.0, 100.0)
+            # The gun is known before the client hears of the enemy: a table that fails leaves no entity behind
+            self.assertEqual(order[:2], ["gun", "create"])
+            self.assertEqual(order.count("create"), 1)
+            self.assertIsNotNone(enemy.gun)
+            self.assertIs(enemy.gun, real_gun("m_alpha", "normal", 1))
+            # Whoever asks again gets the same gun: the tables are read once for it
+            direct = enemies.Enemy(b"e2", "m_alpha", [0.0, 0.0, 0.0], 0.0, s.combat)
+            self.assertIs(direct.gun, enemy.gun)
+            self.assertEqual(built.call_count, 1)
 
 
 if __name__ == "__main__":

@@ -112,7 +112,11 @@ static BOOL mock_set_pos(int x, int y, int w, int h, UINT flags) {
 #include "../src/window.c"
 
 int g_log_level;
-volatile LONG g_vk_capture_now;
+volatile LONG g_vk_capture_now, g_frame_generation_pause;
+void render_upscale_change(void) {}
+// --mouse stays off here: window.c only needs the names.
+void input_mouse(int action, float x, float y, int buttons) { abort(); }
+void input_mouse_relative(float dx, float dy, int buttons) { abort(); }
 void log_msg(int level, const char *tag, const char *fmt, ...) {
     if (level == LOG_ERR) ++mock_error_logs;
 }

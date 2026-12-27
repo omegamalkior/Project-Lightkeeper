@@ -12,6 +12,8 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from progress import InvalidSave, Profile, store
 from progress.game import CharacterStore, GameProfile, _credit
 
+from _session_fixture import make_session, use_server
+
 
 class RecoveryPaths(unittest.TestCase):
     def setUp(self):
@@ -118,10 +120,17 @@ class RecoveryPaths(unittest.TestCase):
                 self.assertFalse(store.same_json(left, right))
 
     def test_cross_domain_equipment_fishing_completion_and_sidecar_isolation(self):
+        # The fishing here is upstream's (server/fishing.py), on the gate's own writer over the same file: its record and its
+        # items are saved by the store that also keeps equipment, completion and team XP.
+        fish, token, rod = 5800001, 2500017, 2800105
+        gate = use_server(self, tables={
+            "ItemData": {str(fish): {"itemType": 580}, str(token): {"itemType": 250}, str(rod): {"itemType": 280}},
+            "ItemTypeData": {"580": {"itemClass": "fish"}, "250": {"itemClass": "fishToken"}, "280": {"itemClass": "fishRod"}},
+            "ItemClassData": {"fish": {"bagType": 50}, "fishToken": {"bagType": 20}},
+            "ClanFishData": {str(fish): {"sellItems": {str(token): 15}}},
+            "ClanFishRodData": {str(rod): {"durability": 30, "weaponID": "rod01"}},
+        })
         import completion_profile
-        import fishing
-        import fishing_inventory
-        import fishing_menu
 
         with patch.dict(os.environ, {"DRGATE_TEAM_XP_PER_LEVEL": "100"}):
             os.environ.pop("DRGATE_TEAM_XP_CURVE", None)
@@ -130,23 +139,27 @@ class RecoveryPaths(unittest.TestCase):
             for file_path, label in ((primary, "main"), (noext, "noext")):
                 writer = CharacterStore(file_path)
                 writer.add_avatar({"roleid": "11", "name": f"Wolf-{label}", "showedSeasonID": 0})
-            db = CharacterStore(primary)
+            db = gate.DB = gate.GateDb(primary)
+            self.assertIsInstance(db, CharacterStore)
             peer = CharacterStore(primary)
             other = CharacterStore(noext)
 
-            shop = fishing.FishingShop(payouts={"5800001": 15}, weekly_cap=100)
-            self.assertTrue(shop.record_catch(db, "11", "catch-1", 1, "5800001"))
-            self.assertFalse(shop.record_catch(db, "11", "catch-1", 1, "5800001"))
+            session = make_session(gate, db.avatars()["11"], b"11")
+            session.rewards.props({"Role_roleData": {}, "Backpack_weaponData": {}})
+            session.rewards.give(show=False, Fishing={(rod, None): 1, (fish, None): 1})  # as the pond gives a rod, and a catch
+            self.assertEqual(session.avatar["items"], {str(fish): 1})
             self.assertTrue(db.grant_and_equip_primary("11", 308, "w1", 30001))
-            self.assertTrue(shop.sell(db, "11", "sell-1", 1, "5800001", 1))
+            session.cs_Fish__ReqSellFish(session.avatar_id, {fish: 1})
+            session.cs_Fish__ReqSellFish(session.avatar_id, {fish: 1})  # a repeated request: he has no second fish
+            self.assertEqual(len(session.calls("Fish.RespSellFishSuccess")), 1)
 
-            menu = fishing_menu.FishingMenu(db, "11", self.root / "fish-ui")
             sc = completion_profile.SharedCompletion(
                 db.profile, "11", {"achievements": {"cleared": False, "kills": 0}}
             )
             self.assertTrue(sc.apply({"achievements": {"kills": 4}}, receipt="k4"))
             self.assertFalse(sc.apply({"achievements": {"kills": 2}}, receipt="k2"))
-            self.assertIsNot(menu.version, db.data)
+            # The other domains wrote through the same store: the session still holds the character that is saved
+            self.assertIs(session.avatar, db.avatars()["11"])
             self.assertTrue(sc.claim_reward(
                 ("achievements", "cleared"),
                 receipt="ach-1",
@@ -168,7 +181,9 @@ class RecoveryPaths(unittest.TestCase):
 
             reopened = CharacterStore(primary)
             self.assertEqual(reopened.primary_weapon("11", 308), ("w1", 30001))
-            self.assertEqual(fishing_inventory.snapshot(reopened, "11", 1)["items"]["2500017"], 15)
+            saved = reopened.avatars()["11"]
+            self.assertEqual(saved["items"], {str(token): 15})
+            self.assertEqual([(r["id"], r["durability"]) for r in saved["fishing"]["rods"].values()], [(rod, 30)])
             self.assertEqual(reopened.profile.read("11").system("achievements"),
                              {"cleared": True, "kills": 4})
             self.assertEqual(reopened.avatars()["11"]["teamExp"], 25)

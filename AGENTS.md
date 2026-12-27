@@ -39,8 +39,9 @@ rewrite), and `server/drserver.py` emulates the online services locally.
 
 | Path | What |
 |---|---|
-| `loader/src/` | `drloader`, C17 built with clang. `main.c` options, `elf.c` loader, `shim_*.c` bionic on Win32, `jni.c` fake JVM, `android_app.c` activity lifecycle and Java handlers, `sdk.c` NetEase SDK stand-ins, `gate_key.c` the emulator's gate login key (`--server` only), `vulkan.c`, `window.c`, `input.c`, `audio_sl.c`, `cclive.c` and `video_player.c` the game's videos (docs/login_video.md), `vfs.c`, `crash.c`, `debugger.c` |
+| `loader/src/` | `drloader`, C17 built with clang. `main.c` options, `elf.c` loader, `shim_*.c` bionic on Win32, `jni.c` fake JVM, `android_app.c` activity lifecycle and Java handlers, `sdk.c` NetEase SDK stand-ins, `gate_key.c` the emulator's gate login key (`--server` only), `vulkan.c`, `vk_draw_size.c` lets the game draw at another size than that of the window (docs/window.md), `window.c`, `input.c`, `audio_sl.c`, `cclive.c` and `video_player.c` the game's videos (docs/login_video.md), `vfs.c`, `prefetch.c` reads the packages ahead and `perf.c` measures frames (docs/performance.md), `render_options.c` sets the engine's render options and `fsr1.c` puts FSR 1 in the place of its SGSR shader (docs/upscaling.md; made from `loader/shaders/`), `title_logo.c` draws our name in the place of the game's logo (docs/title_logo.md), `vk_follow.c`, `fsr3_game.c` and `frame_dump.c` put FSR 3.1 (`loader/fsr3/`, C++) in the place of its temporal scaler (docs/fsr3.md), `frame_gen.c` shows a made picture between two of the game (docs/frame_generation.md), `crash.c`, `debugger.c` |
 | `loader/run.ps1` | Builds (if needed) and runs the loader against `dump/` with `runtime/` as the writable layer |
+| `launcher/` | `lightkeeper.exe`, Rust without dependencies: a window with the options and the saves, then the emulator and the loader together (docs/launcher.md) |
 | `server/` | Local emulator. `drserver.py`: TLS with its own CA, HTTP routes (`route()`), patch files from the dump, login server. `gate.py`: the game server (UDP/KCP, handshake, RPC, session key) |
 | `tools/` | Python analysis scripts (disassembly, xrefs, dex strings, read-only memory search, Python code-object dump and disassembler with the rebuilt opcode table, the game's data tables, native Python method tables, embedded protobuf descriptors, ETW/pktmon packet extraction, KCP session decoder) |
 | `docs/` | Project notes. Update them with every finding |
@@ -71,8 +72,8 @@ python -I server\drserver.py --port 47000 --log runtime\server.log
 - Logs: `runtime/drloader.log` (loader and game output), `runtime/server.log` (emulator).
 - `--capture-frame N` writes `runtime/frame_N.bmp`; `--capture-at SEC` (repeatable) captures the
   first frame after SEC seconds instead. Look at it to see where the game is.
-- Other options: `--touch-keys`, `--log-level 3|4`, `--strict`, `--trace-fs`, `--trace-vk`, `--debug`,
-  `--break-sym SYM`, `--probe-list LIB+0xOFF`, `--no-init`, `--no-run`, `--width/--height`,
+- Other options: `--touch-keys`, `--mouse`, `--log-level 3|4`, `--strict`, `--trace-fs`, `--trace-vk`, `--debug`,
+  `--break-sym SYM`, `--probe-list LIB+0xOFF`, `--no-init`, `--no-run`, `--width/--height`, `--draw-size WxH`,
   `--test-audio`, `--tap SEC,X,Y` (repeatable), `--trace-at LIB+0xOFF[@N]` (log registers at a
   native address, repeatable), `--crash-dump-alloc` (save the private allocation a crash happens in).
 - A run ends after `--run-seconds`; the exit report lists unimplemented imports and every Java

@@ -14,6 +14,7 @@ for entry in (str(ROOT), str(SERVER)):
     if entry not in sys.path:
         sys.path.insert(0, entry)
 
+from _gate_fixture import forget_server_modules, wire_free_session
 from progress.game import CharacterStore
 from progress.world import Checkpoints
 from tools.transition_check import TransitionCheck
@@ -29,23 +30,24 @@ class WorldTransitionTests(unittest.TestCase):
                 del os.environ[key]
         os.environ["DRGATE_DB"] = str(self.path)
         self.enterContext(patch.dict(sys.modules))
-        for name in ("gate", "abilities", "characters", "combat", "enemies", "prologue", "quests", "rewards", "shops"):
-            sys.modules.pop(name, None)
+        forget_server_modules()
         import gate
         self.gate = gate
+        self.enterContext(patch.object(gate, "LOGF", lambda *a: None))  # "table is missing" lines of the empty fixture
 
     def make_login_session(self):
-        session = object.__new__(self.gate.GateSession)
+        """A real session (every part upstream's login reads), with the wire and the travel calls replaced."""
+        session = wire_free_session(self.gate)
         session.area_create = Mock(return_value=b"avatar1")
-        session.shops = SimpleNamespace(props=Mock(return_value={}), open=Mock())
+        session.guids[b"avatar1"] = 2
+        session.entity_call = Mock()
         session.enter_space = Mock()
         session.enter_dungeon = Mock()
         session.log = Mock()
-        session.characters = SimpleNamespace(props=Mock(return_value={"Backpack_weaponData": {}}), ready=Mock())
-        session.rewards = SimpleNamespace(props=Mock(return_value={}))
-        session.combat = SimpleNamespace(props=Mock(return_value={}))
-        session.quests = SimpleNamespace(props=Mock(return_value={}))
         return session
+
+    # The login reads the saved record (strikes.team needs its roleid); cs_ReqAvatarLogin only lets known roles in.
+    SAVED = {"1": {"roleid": "1", "name": "fixture"}}
 
     def test_pin_override_only_row_enters_without_key_error(self):
         pins = {
@@ -94,7 +96,7 @@ class WorldTransitionTests(unittest.TestCase):
 
     def test_login_spawn_defaults_to_haven_and_scopes_overrides(self):
         session = self.make_login_session()
-        with patch.object(self.gate.DB, "avatars", return_value={}):
+        with patch.object(self.gate.DB, "avatars", return_value=self.SAVED):
             session.avatar_login(1)
         session.enter_space.assert_called_once_with(100101, [-31.0, 6.0, 110.0], 0.0)
 
@@ -108,14 +110,14 @@ class WorldTransitionTests(unittest.TestCase):
         os.environ["DRGATE_SPAWN_100202"] = "4, 5, -6.5"
         self.assertEqual(self.gate.spawn_position(100202), [4.0, 5.0, -6.5])
         session.enter_space.reset_mock()
-        with patch.object(self.gate.DB, "avatars", return_value={}):
+        with patch.object(self.gate.DB, "avatars", return_value=self.SAVED):
             session.avatar_login(1)
         session.enter_space.assert_called_once_with(100202, [4.0, 5.0, -6.5], 0.0)
 
     def test_missing_or_invalid_login_spawn_skips_travel_without_fallback(self):
         session = self.make_login_session()
         os.environ["DRGATE_SPACENO"] = "100202"
-        with patch.object(self.gate.DB, "avatars", return_value={}):
+        with patch.object(self.gate.DB, "avatars", return_value=self.SAVED):
             session.avatar_login(1)
         session.enter_space.assert_not_called()
         session.log.assert_called_once()
@@ -126,7 +128,7 @@ class WorldTransitionTests(unittest.TestCase):
                 os.environ["DRGATE_SPAWN_100101"] = bad
                 session.enter_space.reset_mock()
                 session.log.reset_mock()
-                with patch.object(self.gate.DB, "avatars", return_value={}):
+                with patch.object(self.gate.DB, "avatars", return_value=self.SAVED):
                     session.avatar_login(1)
                 session.enter_space.assert_not_called()
                 session.log.assert_called_once()
@@ -137,7 +139,7 @@ class WorldTransitionTests(unittest.TestCase):
                 os.environ["DRGATE_SPACENO"] = space
                 session.enter_space.reset_mock()
                 session.log.reset_mock()
-                with patch.object(self.gate.DB, "avatars", return_value={}):
+                with patch.object(self.gate.DB, "avatars", return_value=self.SAVED):
                     session.avatar_login(1)
                 session.enter_space.assert_not_called()
                 if space == "0":
@@ -146,7 +148,7 @@ class WorldTransitionTests(unittest.TestCase):
                     session.log.assert_called_once()
 
     def test_way_back_keeps_spawn_fallback(self):
-        session = object.__new__(self.gate.GateSession)
+        session = wire_free_session(self.gate)
         session.spaceno = 100101
         with patch.object(self.gate, "game_table", return_value={}):
             pos, yaw = session.way_back()
@@ -166,6 +168,8 @@ class WorldTransitionTests(unittest.TestCase):
     def test_round_trip_with_transition_check_arrivals_and_checkpoint_restore(self):
         self.path.write_text(json.dumps({"avatars": {"11": {"roleid": "11", "name": "fixture", "level": 4}}}),
                              encoding="utf-8")
+        # One store for the file: an arrival saves (as the login does), and a second handle would be a change behind its back.
+        self.gate.DB = self.gate.GateDb(str(self.path))
         pins = {
             "start": {"transportSpace": 100101, "Position": [1.0, 2.0, 3.0]},
             "station": {"transportSpace": 100202, "transportPosition": [4.0, 5.0, 6.0, 91.0], "transportYaw": 1.25},
@@ -177,37 +181,25 @@ class WorldTransitionTests(unittest.TestCase):
         staged = []
         init_counts = []
 
-        class Receiver:
-            def __init__(self):
-                self.arrived = False
-                self.filled = None
-                self.space_id = None
-                self.logged = []
-                self.events = []
-                self.rewards = SimpleNamespace(new_day=lambda: self.events.append("new_day"))
-                self.quests = SimpleNamespace(
-                    prepare=lambda: self.events.append("quests.prepare"),
-                    arrive=lambda: self.events.append("quests.arrive"),
-                )
-                self.enemies = SimpleNamespace(arrive=lambda: self.events.append("enemies.arrive"))
-                self.combat = SimpleNamespace(arrive=lambda: self.events.append("combat.arrive"))
+        # A real session, so that every part upstream's arrival calls is there; the seven steps the fork's guard is
+        # about (once per space, not again for a second OnTeleportDone) are counted instead of run.
+        receiver = wire_free_session(self.gate, {"roleid": "11"})
+        receiver.events = events = []
+        receiver.rewards.new_day = lambda: events.append("new_day")
+        receiver.join_scripts = lambda: events.append("join_scripts")
+        receiver.show_people = lambda: events.append("show_people")
+        receiver.quests.prepare = lambda: events.append("quests.prepare")
+        receiver.quests.arrive = lambda: events.append("quests.arrive")
+        receiver.enemies.arrive = lambda: events.append("enemies.arrive")
+        receiver.combat.arrive = lambda: events.append("combat.arrive")
 
-            def join_scripts(self):
-                self.events.append("join_scripts")
+        def enter_space(spaceno, position, direction):
+            ticket = check.entry(actor, spaceno, True, position=position)
+            receiver.spaceno, receiver.space_id = spaceno, f"space-{len(staged)}"
+            receiver.arrived = False
+            staged.append((spaceno, position, direction, ticket))
 
-            def show_people(self):
-                self.events.append("show_people")
-
-            def log(self, text):
-                self.logged.append(text)
-
-            def enter_space(self, spaceno, position, direction):
-                ticket = check.entry(actor, spaceno, True, position=position)
-                self.space_id = f"space-{len(staged)}"
-                self.arrived = False
-                staged.append((spaceno, position, direction, ticket))
-
-        receiver = Receiver()
+        receiver.enter_space = enter_space
 
         def arrive(spaceno, ticket, position):
             self.assertFalse(check.line("SetSpaceChangeFinished", attempt=ticket, space=spaceno))
@@ -219,14 +211,13 @@ class WorldTransitionTests(unittest.TestCase):
             self.gate.GateSession.cs_Space__OnTeleportDone(receiver, None)
             init_counts.append(len(receiver.events))
             if confirmed:
-                db = CharacterStore(self.path)
-                tracker = Checkpoints(db.profile, "11", spaceno, [0.0, 0.0, 0.0])
+                tracker = Checkpoints(self.gate.DB.profile, "11", spaceno, [0.0, 0.0, 0.0])
                 with patch("progress.world.time.monotonic", side_effect=[10.0, 11.1]):
                     self.assertFalse(tracker.observe(position))
                     self.assertTrue(tracker.observe(position))
             return confirmed
 
-        with patch.object(self.gate, "game_table", return_value=pins):
+        with patch.object(self.gate, "game_table", side_effect=lambda name: pins if name == "DestinationMapData" else {}):
             self.gate.GateSession.cs_Map__InteractPin(receiver, None, "start")
             s0, p0, _, t0 = staged[-1]
             self.assertTrue(arrive(s0, t0, p0))
@@ -239,7 +230,8 @@ class WorldTransitionTests(unittest.TestCase):
             before = self.path.read_bytes()
             self.gate.GateSession.cs_Map__InteractPin(receiver, None, "bad")
             self.assertEqual(len(staged), 2)
-            self.assertEqual(len(receiver.logged), 1)
+            # (the real football and haven parts also log that their level scripts are not there)
+            self.assertEqual(len([line for line in receiver.logged if line.startswith("fast travel")]), 1)
             self.assertEqual(self.path.read_bytes(), before)
 
             # Cancel return leg, ensure stale completion fails, then retry cleanly.
@@ -267,12 +259,9 @@ class WorldTransitionTests(unittest.TestCase):
         self.assertEqual(self.path.read_bytes(), saved_bytes)
 
     def test_create_character_handles_override_only_and_malformed_pins(self):
-        session = object.__new__(self.gate.GateSession)
+        session = wire_free_session(self.gate, {"roleid": "1"})
         session.spaceno = 100202
         session.space_id = "space-100202"
-        session.guids = {b"avatar1": 1}
-        session.in_space = {}
-        session.people = set()
         captured = []
 
         def fake_create_in_space(cls, props, pos):
@@ -310,13 +299,9 @@ class WorldTransitionTests(unittest.TestCase):
         self.assertAlmostEqual(captured[1][1][1], 0.0, places=5)
 
     def test_enter_space_clears_departed_guids_and_people_without_scripts(self):
-        session = object.__new__(self.gate.GateSession)
-        session.entity_id, session.avatar_id = b"acct", b"avatar1"
+        session = wire_free_session(self.gate, {"roleid": "1"})
+        session.entity_id = b"acct"
         session.guids = {b"acct": 1, b"avatar1": 2}
-        session.in_space = {}
-        session.scripts, session.people = [], set()
-        session.enemies = SimpleNamespace(leave=Mock())
-        session.rewards = SimpleNamespace(ground={}, remove=Mock())
         session.call = Mock()
         session.entity_call = Mock()
         session.set_props = Mock()
@@ -337,23 +322,33 @@ class WorldTransitionTests(unittest.TestCase):
         self.assertEqual(session.people, set())
         session.set_props.assert_not_called()
 
-    def test_show_people_matches_space_scripts_and_excludes_quest_doubles(self):
-        session = object.__new__(self.gate.GateSession)
+    def test_show_people_matches_space_scripts_and_leaves_out_who_a_quest_has_elsewhere(self):
+        session = wire_free_session(self.gate, {"roleid": "1"})
         session.spaceno = 100101
-        session.quests = SimpleNamespace(doubles=lambda: {"n_busy"})
+        # upstream's quests.everybody(): {NpcPrefab key: the level-script key a quest has him at}
+        session.quests = SimpleNamespace(everybody=lambda: {"n_busy": "9", "n_quest": "4"})
         created = []
         session.create_character = lambda npc: created.append(npc["entityKey"])
         tables = {
-            "SpaceData": {"100101": {"serverSpaceEvents": ["s1", "s2", "s1"]}},
+            "SpaceData": {"100101": {"serverSpaceEvents": ["s1", "s2", "s1"], "serverSpacePhaseEvents": ["s4"]}},
             "Ets2Data/NpcEtsExportData": {
                 "1": {"etsName": "s1", "prefabID": "n_ok", "entityKey": "k1"},
                 "2": {"etsName": "s2", "prefabID": "n_busy", "entityKey": "k2"},
                 "3": {"etsName": "s3", "prefabID": "n_other", "entityKey": "k3"},
+                "4": {"etsName": "s4", "prefabID": "n_quest", "entityKey": "k4"},
             },
         }
         with patch.object(self.gate, "game_table", side_effect=lambda name: tables.get(name, {})):
             session.show_people()
-        self.assertEqual(created, ["k1"])
+        self.assertEqual(created, ["k1", "k4"])
+        self.assertIsNone(session._pins)  # the pin cache of one pass does not outlive it
+
+        # A character that cannot be created does not leave the cache behind either.
+        session.create_character = Mock(side_effect=KeyError("position"))
+        with patch.object(self.gate, "game_table", side_effect=lambda name: tables.get(name, {})):
+            with self.assertRaises(KeyError):
+                session.show_people()
+        self.assertIsNone(session._pins)
 
 
 if __name__ == "__main__":

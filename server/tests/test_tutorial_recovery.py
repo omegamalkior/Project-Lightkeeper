@@ -1,4 +1,5 @@
 """Offline checkpoint tests using the real store and a two-step synthetic story."""
+from contextlib import ExitStack
 import json
 import os
 from pathlib import Path
@@ -8,21 +9,37 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from types import SimpleNamespace
 from unittest.mock import Mock, call, patch
 
 
 SERVER = Path(__file__).resolve().parents[1]
-MODULES = ("gate", "prologue", "mpack", "abilities", "characters", "combat", "enemies", "quests", "rewards", "shops")
-STEPS = [{"quest": "first"}, {"quest": "second", "back": [0, 0, 0], "floor": 1}]
+STEPS = [{"quest": "first"}, {"quest": "second", "back": [[0, 0, 0], 0.0], "floor": -9}]
 
 
 def player(gate, avatar):
-    # Exercise only the state transitions. There is no connection, timer or client.
-    session = object.__new__(gate.GateSession)
-    session.prologue_init()
-    session.avatar, session.avatar_id = avatar, 1
-    session.log, session.entity_call, session.set_props, session.later = (Mock() for _ in range(4))
+    # Exercise only the state transitions: a real session in the first mission, with no connection, timer or client.
+    session = gate.GateSession(SimpleNamespace(transport=None), ("127.0.0.1", 0), bytes(6))
+    session.avatar, session.avatar_id = avatar, b"player"
+    session.mission = session.dungeon = gate.prologue.M1
+    session.spaceno, session.space_id, session.filled = 1, "space", "space"
+    session.log, session.entity_call, session.set_props, session.set_attr, session.later = (Mock() for _ in range(5))
     return session
+
+
+def story(gate, steps):
+    """The first mission has these steps, for next_step (MISSIONS) and for checkpoint (STORY)."""
+    stack = ExitStack()
+    stack.enter_context(patch.object(gate.prologue, "STORY", steps))
+    stack.enter_context(patch.dict(gate.prologue.MISSIONS, {gate.prologue.M1: steps}))
+    return stack
+
+
+def films(session):
+    """The films that the client was told to play. An empty one only takes the last one from the screen, and upstream
+    does that at every end of a film, also at one that it does not take."""
+    return [told.args[-1] for told in session.set_attr.call_args_list
+            if told.args[1] == ["Movie_curMovie", "movieID"] and told.args[-1]]
 
 
 class TutorialRecovery(unittest.TestCase):
@@ -33,9 +50,10 @@ class TutorialRecovery(unittest.TestCase):
         cls.code = root / "server"
         cls.code.mkdir()
         cls.enterClassContext(patch.dict(sys.modules))
-        for name in MODULES:
-            shutil.copyfile(SERVER / (name + ".py"), cls.code / (name + ".py"))
-            sys.modules.pop(name, None)
+        # Every module of the server: upstream adds parts often, and the session is made of all of them.
+        for source in SERVER.glob("*.py"):
+            shutil.copyfile(source, cls.code / source.name)
+            sys.modules.pop(source.stem, None)
         # The fork's character store uses a package. Only stage its source modules.
         if (SERVER / "progress").is_dir():
             package = cls.code / "progress"
@@ -53,7 +71,7 @@ class TutorialRecovery(unittest.TestCase):
         import gate
         cls.gate = gate
         cls.real_story = gate.prologue.STORY
-        gate.prologue.STORY = STEPS
+        cls.enterClassContext(story(gate, STEPS))
 
     def setUp(self):
         self.path = self.code.parent / (self._testMethodName + ".json")
@@ -103,7 +121,7 @@ class TutorialRecovery(unittest.TestCase):
             save.assert_not_called()
         self.assertEqual(restored.ammo["slot"][3], 8)
         restored.show_ammo.assert_called_once_with("slot")
-        self.assertEqual((restored.quest, restored.floor), ("second", 1))
+        self.assertEqual((restored.quest, restored.floor), ("second", -9))
         self.assertEqual(self.path.read_bytes(), original)
 
     def test_delayed_resume_cannot_replace_a_changed_checkpoint(self):
@@ -154,24 +172,31 @@ class TutorialRecovery(unittest.TestCase):
         for field in ("bodyType", "voice", "pronoun"):
             self.assertIs(type(role["pub_info"].get(field)), int)
 
+    def ready(self, there=True):
+        """The tables of the first mission are there. Without them a new player goes to the role screen at once (upstream has
+        no option for it any more)."""
+        return patch.object(self.gate, "game_table",
+                            side_effect=lambda name: {"1": {}} if there and name in self.gate.PROLOGUE_TABLES else {})
+
     def test_fresh_creator_offer_survives_relisting(self):
-        self.assertFalse(self.gate.PROLOGUE)
         db = self.gate.GateDb(str(self.path.with_suffix(".fresh.json")))
-        db.offer_character()
+        with self.ready(False):
+            db.offer_character()
         key, = db.data["avatars"]
         self.assert_creator_offer(db, key)
-        # Leaving before confirmation must not start over, even if the option changes.
-        with patch.object(self.gate, "PROLOGUE", True), patch.object(db, "save") as save:
+        # Leaving before confirmation must not start over, even if the tables are there by then.
+        with self.ready(), patch.object(db, "save") as save:
             db.offer_character()
             self.assert_creator_offer(db, key)
             save.assert_not_called()
 
     def test_optional_prologue_precedes_the_same_creator_offer(self):
         db = self.gate.GateDb(str(self.path.with_suffix(".fresh.json")))
-        with patch.object(self.gate, "DB", db), patch.object(self.gate, "PROLOGUE", True):
-            db.offer_character()
-            key, = db.data["avatars"]
-            db.offer_character()
+        with patch.object(self.gate, "DB", db):
+            with self.ready():
+                db.offer_character()
+                key, = db.data["avatars"]
+                db.offer_character()
             self.assertEqual(list(db.avatars()), [key])
             role = db.avatars()[key]
             self.assertEqual(role["login_step"], 10)
@@ -191,7 +216,7 @@ class TutorialRecovery(unittest.TestCase):
                 db.add_avatar(dict(roleid="42", name=name, noName=not name, login_step=30))
                 with patch.object(db, "save") as save:
                     for enabled in (False, True):
-                        with patch.object(self.gate, "PROLOGUE", enabled):
+                        with self.ready(enabled):
                             db.offer_character()
                             listed = db.avatars()
                             self.assertEqual(list(listed), ["42"])
@@ -208,7 +233,8 @@ class TutorialRecovery(unittest.TestCase):
         with patch.object(os, "replace", side_effect=OSError("interrupted")):
             with self.assertRaises(OSError):
                 self.session.next_step()
-        with patch.object(self.gate.quests, "script", return_value={"NodeData": {3: {}}}):
+        script = {"StartNodeID": 3, "TaskData": {}, "NodeData": {3: {"Type": "TaskTargetPos", "Param": {}, "Output": {}}}}
+        with patch.object(self.gate.quests, "script", return_value=script):
             self.session.cs_Task__SetTopTask(1, 41)
         saved = json.loads(self.path.read_bytes())["avatars"]["42"]
         self.assertEqual((saved["login_step"], saved.get("prologue_step")), (10, 1))
@@ -219,7 +245,7 @@ class TutorialRecovery(unittest.TestCase):
         self.assertIs(quests.active(), self.db.data["avatars"]["42"]["quests"])
         quests.active()["41"]["node"] = 4
         self.session.next_step()
-        self.assertEqual(quests.props()["Task_finishedTaskRecord"], {40: 1})
+        self.assertEqual(quests.props()["Task_finishedTaskRecord"], {40: {"taskID": 40}})
         self.assertEqual(json.loads(self.path.read_bytes())["avatars"]["42"]["quests"], {"41": {"node": 4, "done": []}})
 
     def test_completed_or_replaced_role_ignores_late_callbacks(self):
@@ -254,9 +280,9 @@ class TutorialRecovery(unittest.TestCase):
                  {"go": "incomplete", "at": [2, 0, 0]}]
         path = self.path.with_suffix(".fresh.json")
         db = self.gate.GateDb(str(path))
-        with patch.object(self.gate, "DB", db), patch.object(self.gate, "PROLOGUE", True), \
-                patch.object(self.gate.prologue, "STORY", steps):
-            db.offer_character()
+        with patch.object(self.gate, "DB", db), story(self.gate, steps):
+            with self.ready():
+                db.offer_character()
             (key, role), = db.avatars().items()
             self.assertEqual(role["login_step"], 10)
             self.assertNotIn("prologue_step", role)
@@ -282,8 +308,8 @@ class TutorialRecovery(unittest.TestCase):
             self.assertEqual(path.read_bytes(), on_disk)
 
     def test_trigger_reloads_a_checkpoint_shifted_by_a_story_update(self):
-        steps = [STEPS[0], STEPS[1], {"quest": "between"}, {"quest": "later", "back": [2, 0, 0]}]
-        with patch.object(self.gate.prologue, "STORY", steps):
+        steps = [STEPS[0], STEPS[1], {"quest": "between"}, {"quest": "later", "back": [[2, 0, 0], 0.0]}]
+        with story(self.gate, steps):
             for saved, expected in ((2, 1), (9, 3)):
                 with self.subTest(saved=saved):
                     self.avatar["prologue_step"] = saved
@@ -321,12 +347,13 @@ class TutorialRecovery(unittest.TestCase):
         self.db.save()
         restored = player(self.gate, self.avatar)
         restored.enter = Mock(return_value=["active"])
-        restored.mark_enemy, restored.remove_entity = Mock(), Mock()
-        with patch.object(self.gate.prologue, "STORY", [STEPS[0], wave]):
+        restored.show_fight, restored.remove_entity = Mock(), Mock()
+        restored.enemies.find = Mock(return_value=SimpleNamespace(prefab_id="first"))  # no boss: there is no table that says so
+        with story(self.gate, [STEPS[0], wave]):
             restored.cs_Space__OnTeleportDoneSec(1)
             restored.later.call_args.args[2]()
             restored.enter.assert_called_once_with(["first"])
-            restored.mark_enemy.assert_called_once_with()
+            restored.show_fight.assert_called_once_with(True)
             self.assertEqual((restored.step, restored.fight, restored.to_come), (1, ["active"], ["waiting"]))
             self.assertIsNot(restored.to_come, wave["help"])
             restored.helpers = ["left", "right"]
@@ -358,39 +385,40 @@ class TutorialRecovery(unittest.TestCase):
     def test_duplicate_movie_trigger_leaves_the_next_step_active(self):
         session = self.session
         session.set_attr = Mock()
-        with patch.object(self.gate.prologue, "STORY", [{"movie": "first"}, {"movie": "second"}]):
+        with story(self.gate, [{"movie": "first"}, {"movie": "second"}]):
             session.next_step(0)
             session.cs_Movie__PlayMontageOver(1, "first")
             self.assertEqual(session.step, 1)
             self.assertEqual(session.set_attr.call_args.args[-1], "second")
             session.set_attr.reset_mock()
             session.cs_Movie__PlayMontageOver(1, "first")
-            session.set_attr.assert_not_called()
+            self.assertEqual(films(session), [])
             self.assertEqual(session.step, 1)
             session.cs_Movie__PlayMontageOver(1, "second")
             session.cs_Movie__PlayMontageOver(1, "second")
-            session.set_attr.assert_called_once()
+            self.assertEqual(films(session), [])
             session.entity_call.assert_called_once()
             self.assertEqual(self.avatar["login_step"], 29)
 
     def test_incomplete_objective_ignores_an_empty_movie_trigger(self):
         session = self.session
         session.set_attr = Mock()
-        with patch.object(self.gate.prologue, "STORY", [{"go": "target", "at": [1, 0, 0]}, STEPS[1]]):
+        with story(self.gate, [{"go": "target", "at": [1, 0, 0]}, STEPS[1]]):
             session.next_step(0)
             node = session.node
-            before = self.path.read_bytes()
+            before, told = self.path.read_bytes(), session.entity_call.call_count
             session.cs_Task__TryFinishEtsTaskNode(1, "different")
             session.cs_Movie__PlayMontageOver(1, None)
             self.assertEqual((session.step, session.node), (0, node))
             self.assertEqual(self.path.read_bytes(), before)
-            session.set_attr.assert_not_called()
+            self.assertEqual(films(session), [])
+            self.assertEqual(session.entity_call.call_count, told)
             session.cs_Task__TryFinishEtsTaskNode(1, node)
             session.cs_Task__TryFinishEtsTaskNode(1, node)
             self.assertEqual((session.step, self.avatar["prologue_step"]), (1, 1))
 
     def test_trigger_from_another_character_cannot_save_progress(self):
-        with patch.object(self.gate.prologue, "STORY", [{"go": "target", "at": [1, 0, 0]}, STEPS[1]]):
+        with story(self.gate, [{"go": "target", "at": [1, 0, 0]}, STEPS[1]]):
             self.session.next_step(0)
             self.db.add_avatar(dict(roleid="43", login_step=10))
             other = self.db.data["avatars"]["43"]
@@ -406,7 +434,7 @@ class TutorialRecovery(unittest.TestCase):
             with self.subTest(kind=kind):
                 target = {"go": "target", "at": [1, 0, 0]} if kind == "go" else {"movie": "second"}
                 steps = [STEPS[0], dict(STEPS[1], **target)]
-                with patch.object(self.gate.prologue, "STORY", steps):
+                with story(self.gate, steps):
                     self.avatar.update(login_step=10, prologue_step=1)
                     self.db.save()
                     before = self.path.read_bytes()
@@ -420,7 +448,7 @@ class TutorialRecovery(unittest.TestCase):
                         restored.cs_Movie__PlayMontageOver(1, "second")
                     self.assertEqual(self.path.read_bytes(), before)
                     restored.entity_call.assert_not_called()
-                    restored.set_attr.assert_not_called()
+                    self.assertEqual(films(restored), [])
                     begin()
                     if kind == "go":
                         self.assertIsNotNone(restored.node)
@@ -434,7 +462,7 @@ class TutorialRecovery(unittest.TestCase):
     def test_interrupted_checkpoint_keeps_its_trigger_retryable(self):
         session = self.session
         session.set_attr = Mock()
-        with patch.object(self.gate.prologue, "STORY", [{"movie": "first"}, STEPS[1]]):
+        with story(self.gate, [{"movie": "first"}, STEPS[1]]):
             session.next_step(0)
             session.set_attr.reset_mock()
             before = self.path.read_bytes()
@@ -443,9 +471,9 @@ class TutorialRecovery(unittest.TestCase):
                     session.cs_Movie__PlayMontageOver(1, "first")
             self.assertEqual(self.path.read_bytes(), before)
             self.assertEqual(session.step, 0)
-            session.set_attr.assert_not_called()
+            self.assertEqual(films(session), [])
             session.cs_Movie__PlayMontageOver(1, "first")
-            session.set_attr.assert_called_once()
+            self.assertEqual((session.step, films(session)), (1, []))
             self.assertEqual(json.loads(self.path.read_bytes())["avatars"]["42"]["prologue_step"], 1)
 
     def test_position_update_waits_for_delayed_restore_and_active_owner(self):
@@ -455,13 +483,13 @@ class TutorialRecovery(unittest.TestCase):
 
         # Real STORY[17] ("Leave the library.") spawns 3.90m from its "go" target (range 4).
         # A position update during resume's weapon-draw wait must not skip the checkpoint restore.
-        with patch.object(self.gate.prologue, "STORY", self.real_story):
+        with story(self.gate, self.real_story):
             self.avatar.update(login_step=10, prologue_step=18)
             self.db.save()
             restored = player(self.gate, self.avatar)
             del restored.later
             restored.arrived = True
-            restored.move_zev, restored.give_weapon = Mock(), Mock()
+            restored.zev, restored.give_weapon = Mock(), Mock()  # the Ghost needs the tables of the game
             restored.ammo = {"kinetic": ["uid", "aw01c01", 1, 0]}
             restored.show_ammo = Mock()
             loop = Mock()
@@ -469,7 +497,7 @@ class TutorialRecovery(unittest.TestCase):
                 restored.cs_Space__OnTeleportDoneSec(1)
             begin = loop.call_later.call_args.args[1]
             before = self.path.read_bytes()
-            restored.on_game_update_pos_info(pos_frame(1, self.real_story[17]["back"][0]))
+            restored.on_game_update_pos_info(pos_frame(b"player", self.real_story[17]["back"][0]))
             self.assertEqual(restored.step, 17)
             self.assertEqual(self.path.read_bytes(), before)
             restored.show_ammo.assert_not_called()
@@ -478,11 +506,12 @@ class TutorialRecovery(unittest.TestCase):
             self.assertEqual(restored.step, 17)
             self.assertEqual(json.loads(self.path.read_bytes())["avatars"]["42"]["prologue_step"], 17)
             self.assertEqual(restored.ammo["kinetic"][3], 370)
-            restored.on_game_update_pos_info(pos_frame(1, self.real_story[17]["back"][0]))
+            with patch.object(self.gate.prologue.asyncio, "get_running_loop", return_value=loop):  # the next step sets timers
+                restored.on_game_update_pos_info(pos_frame(b"player", self.real_story[17]["back"][0]))
             self.assertEqual(restored.step, 18)
 
         # A switched active role in LOGIN_STEP_M1 must not advance another role's "go" step.
-        with patch.object(self.gate.prologue, "STORY", [{"go": "target", "at": [1.0, 0.0, 0.0]}, STEPS[1]]):
+        with story(self.gate, [{"go": "target", "at": [1.0, 0.0, 0.0]}, STEPS[1]]):
             self.avatar.update(login_step=10, prologue_step=0)
             self.db.add_avatar(dict(roleid="43", login_step=10))
             other = self.db.data["avatars"]["43"]
@@ -491,16 +520,16 @@ class TutorialRecovery(unittest.TestCase):
             session.next_step(0)
             before = self.path.read_bytes()
             session.avatar = other
-            session.on_game_update_pos_info(pos_frame(1, [1.0, 0.0, 0.0]))
+            session.on_game_update_pos_info(pos_frame(b"player", [1.0, 0.0, 0.0]))
             self.assertEqual(session.step, 0)
             self.assertNotIn("prologue_step", other)
             self.assertEqual(self.path.read_bytes(), before)
 
     def test_normalized_remaps_and_stale_same_destination_timers(self):
-        story = [{"quest": f"step-{i}"} for i in range(6)]
+        course = [{"quest": f"step-{i}"} for i in range(6)]
         for i in (1, 4):
-            story[i]["back"] = [i, 0, 0]
-        with patch.object(self.gate.prologue, "STORY", story):
+            course[i]["back"] = [[i, 0, 0], 0.0]
+        with story(self.gate, course):
             for raw, target in ((2, 1), (3, 1), (5, 4), (9, 4), (1, 1), (4, 4)):
                 with self.subTest(remap=(raw, target)):
                     self.avatar.update(login_step=10, prologue_step=raw)
@@ -542,7 +571,7 @@ class TutorialRecovery(unittest.TestCase):
                     self.assertEqual((restored.helpers, restored.to_come), (["held"], ["waiting"]))
 
     def test_resume_weapon_draws_respect_stale_checkpoint_and_role_switch(self):
-        with patch.object(self.gate.prologue, "STORY", self.real_story):
+        with story(self.gate, self.real_story):
             for mode in ("season_change", "role_switch", "finished", "active"):
                 with self.subTest(mode=mode):
                     self.avatar.update(login_step=10, prologue_step=23, showedSeasonID=0)
@@ -581,7 +610,7 @@ class TutorialRecovery(unittest.TestCase):
                         restored.entity_call.assert_not_called()
 
     def test_checkpoint_and_next_step_reject_negative_or_malformed_indices(self):
-        with patch.object(self.gate.prologue, "STORY", self.real_story):
+        with story(self.gate, self.real_story):
             for bad in (-2, -1, True, False, "5", 3.5, None):
                 with self.subTest(bad=bad):
                     self.assertEqual(self.gate.prologue.checkpoint(bad), 0)
@@ -634,7 +663,7 @@ if __name__ == "__main__" and len(sys.argv) == 2 and sys.argv[1] in ("resume", "
         raise SystemExit("restart requires the isolated test folder")
     sys.path.insert(0, os.getcwd())
     import gate
-    gate.prologue.STORY = STEPS
+    story(gate, STEPS).__enter__()
     saved = gate.DB.data["avatars"]["42"]
     if sys.argv[1] == "resume":
         assert (saved["login_step"], saved["prologue_step"]) == (10, 1)

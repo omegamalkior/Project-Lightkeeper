@@ -1,6 +1,6 @@
 // Android input (M4): AInputQueue / AInputEvent / AMotionEvent / AKeyEvent over events produced by the
 // Win32 window (window.c). The mouse acts as one finger on a touchscreen (left button = touching),
-// the wheel is a mouse scroll event, and the keyboard produces Android key codes.
+// or as a real mouse with --mouse (docs/mouse.md); the wheel is a mouse scroll event, and the keyboard produces Android key codes.
 // The engine attaches the queue to its ALooper; readiness is an eventfd (semaphore mode) that holds
 // one count per pending event.
 #include "common.h"
@@ -12,6 +12,8 @@
 #include <string.h>
 
 #define MAX_PTRS 4
+#define MOUSE 0x2002            // AINPUT_SOURCE_MOUSE
+#define MOUSE_RELATIVE 0x20004  // AINPUT_SOURCE_MOUSE_RELATIVE
 typedef struct in_event {
     struct in_event *next;
     int32_t type;  // AINPUT_EVENT_TYPE_KEY 1, _MOTION 2
@@ -108,6 +110,18 @@ static bool enqueue_locked(in_event *e, int delta, int *active_axes) {
     }
     e->time_ns = now_ns();
     in_event *last = g_queue.tail;
+    // A mouse can report 8000 times a second: movement joins the last event while the engine has not read it, so
+    // that it cannot fill the queue and push out a button release.
+    if (last && e->type == 2 && last->type == 2 && e->source == last->source && e->action == last->action &&
+        e->button_state == last->button_state &&
+        (e->source == MOUSE_RELATIVE || (e->source == MOUSE && (e->action == 2 || e->action == 7)))) {
+        bool add = e->source == MOUSE_RELATIVE;
+        last->x[0] = add ? last->x[0] + e->x[0] : e->x[0];
+        last->y[0] = add ? last->y[0] + e->y[0] : e->y[0];
+        last->time_ns = e->time_ns;
+        free(e); // the tail already owns its wakeup
+        return true;
+    }
     bool stick = e->stick_update && g_queue.pending >= QUEUE_LIMIT / 2 &&
                  last && last->stick_update && last->device == e->device;
     // A touch move contains all contacts. Replace only a contiguous move
@@ -257,11 +271,54 @@ bool input_touch_key(unsigned vk, bool down) {  // false: not one of these keys
     return false;
 }
 
+// --mouse: a real mouse instead of a finger. action: 2 move (button held), 7 hover, 11 button press,
+// 12 button release; buttons: 1 left, 2 right, 4 middle, all held after the event. The engine ignores
+// the plain down and up of a mouse.
+// Like a key or a finger, an admitted press reserves the room for its release, and a release whose press
+// the engine never got is not sent.
+static int mouse_admitted;  // under g_queue.lock: buttons whose press is in the queue or with the engine
+static int button_count(int buttons) { return (buttons & 1) + (buttons >> 1 & 1) + (buttons >> 2 & 1); }
+
+void input_mouse(int action, float x, float y, int buttons) {
+    in_event *e = calloc(1, sizeof *e);
+    if (!e) return;
+    e->type = 2;
+    e->source = MOUSE;
+    e->device = 2;
+    e->action = action;
+    e->npointers = 1;
+    e->button_state = buttons;
+    e->x[0] = x;
+    e->y[0] = y;
+    AcquireSRWLockExclusive(&g_queue.lock);
+    int pressed = action == 11 ? buttons & 7 & ~mouse_admitted : 0;
+    int released = action == 12 ? mouse_admitted & ~buttons : 0;
+    if (action == 12 && !released) free(e);
+    else if (enqueue_locked(e, button_count(pressed) - button_count(released), NULL))
+        mouse_admitted = (mouse_admitted | pressed) & ~released;
+    ReleaseSRWLockExclusive(&g_queue.lock);
+}
+
+// Movement while the game has captured the pointer (Platform.lockCursor).
+void input_mouse_relative(float dx, float dy, int buttons) {
+    in_event *e = calloc(1, sizeof *e);
+    if (!e) return;
+    e->type = 2;
+    e->source = MOUSE_RELATIVE;
+    e->device = 2;
+    e->action = 2;
+    e->npointers = 1;
+    e->button_state = buttons;
+    e->x[0] = dx;
+    e->y[0] = dy;
+    enqueue(e, 0, NULL);
+}
+
 void input_scroll(float x, float y, float vscroll) {
     in_event *e = calloc(1, sizeof *e);
     if (!e) return;
     e->type = 2;
-    e->source = 0x2002;  // AINPUT_SOURCE_MOUSE
+    e->source = MOUSE;
     e->device = 2;
     e->action = 8;  // AMOTION_EVENT_ACTION_SCROLL
     e->npointers = 1;
@@ -434,6 +491,8 @@ static void pad_events(int id, pad_state *p, XINPUT_GAMEPAD g, bool reset) {
 // Scripted slot zero uses the same connection delay and state differencing as hardware.
 static struct { double at; size_t button; ULONGLONG until; } steps[32];
 static size_t nsteps;
+static double walk_from, walk_to;  // --walk
+#define SCRIPTED (nsteps || walk_to > 0)
 static volatile LONG script_ms = -1;
 
 bool input_pad_add(const char *spec) {
@@ -450,8 +509,15 @@ bool input_pad_add(const char *spec) {
     return false;
 }
 
+// --walk FROM,TO: the left stick forward and the right one a little to the side, so the character runs in a wide circle.
+bool input_walk_add(const char *spec) {
+    char extra;
+    return sscanf(spec, "%lf,%lf%c", &walk_from, &walk_to, &extra) == 2 && walk_from >= 0 && walk_to > walk_from;
+}
+
 static void scripted_pad(XINPUT_GAMEPAD *g, ULONGLONG now) {
     double elapsed = script_ms / 1000.0;
+    if (elapsed >= walk_from && elapsed < walk_to) { g->sThumbLY = 32767; g->sThumbRX = 20000; }
     for (size_t i = 0; i < nsteps; i++) {
         if (elapsed < steps[i].at) continue;
         size_t b = steps[i].button;
@@ -470,7 +536,7 @@ static SRWLOCK motor_lock = SRWLOCK_INIT;
 static struct { WORD speed; ULONGLONG until; } motors[4][2];
 
 void input_gamepad_rumble(int pad, int left, int right, int left_ms, int right_ms) {
-    if ((unsigned)pad >= 4 || (!pad && nsteps)) return;
+    if ((unsigned)pad >= 4 || (!pad && SCRIPTED)) return;
     ULONGLONG now = GetTickCount64();
     AcquireSRWLockExclusive(&motor_lock);
     for (int i = 0; i < 2; i++) {
@@ -504,7 +570,7 @@ static DWORD WINAPI poll_pads(void *arg) {
         bool focus = g_queue_live && window_hwnd() && GetForegroundWindow() == window_hwnd();
         for (int id = 0; id < 4; id++) {
             pad_state *p = &pads[id];
-            bool fake = !id && nsteps;
+            bool fake = !id && SCRIPTED;
             if (now < p->next_poll) continue;
             XINPUT_STATE s = {0};
             if (!fake && (!get || get(id, &s) != ERROR_SUCCESS)) {
@@ -545,7 +611,7 @@ void input_script_add(const char *spec) {
     else LOGE("--tap: expected SECONDS,X,Y, got %s", spec);
 }
 void input_script_tick(double elapsed) {
-    if (nsteps) InterlockedExchange(&script_ms, (LONG)(elapsed * 1000));
+    if (SCRIPTED) InterlockedExchange(&script_ms, (LONG)(elapsed * 1000));
     for (int i = 0; i < g_ntaps; i++)
         if (!g_taps[i].done && elapsed >= g_taps[i].t) {
             g_taps[i].done = true;
@@ -637,6 +703,8 @@ static SYSV float sh_AMotionEvent_getAxisValue(const in_event *e, int32_t axis, 
     case 0: return i < MAX_PTRS ? e->x[i] : 0;  // AXIS_X
     case 1: return i < MAX_PTRS ? e->y[i] : 0;  // AXIS_Y
     case 2: return 1.0f;  // AXIS_PRESSURE
+    case 27: return e->source == MOUSE_RELATIVE && !i ? e->x[0] : 0;  // AXIS_RELATIVE_X
+    case 28: return e->source == MOUSE_RELATIVE && !i ? e->y[0] : 0;  // AXIS_RELATIVE_Y
     case 9: return e->vscroll;  // AXIS_VSCROLL
     case 10: return e->hscroll;  // AXIS_HSCROLL
     }

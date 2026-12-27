@@ -55,6 +55,10 @@ int errno_from_win32(unsigned long e) { return e == ERROR_ACCESS_DENIED ? L_EACC
 HANDLE fd_to_handle(int fd) { return fd == 7 ? file : INVALID_HANDLE_VALUE; }
 HANDLE fd_to_handle_for_write(int fd) { return fd_to_handle(fd); }
 void log_msg(int level, const char *tag, const char *fmt, ...) {}
+// --perf is off: sh_mmap must not time anything.
+bool g_perf;
+int64_t perf_now(void) { ExitProcess(2); }
+void perf_end_(enum perf_kind k, int64_t start, int64_t bytes) { ExitProcess(2); }
 void shim_abort(const char *why) { ExitProcess(2); }
 struct elf_lib *elf_find_by_addr(uintptr_t p) { ExitProcess(2); }
 void elf_patch_fs_range(uint8_t *a, uint8_t *b, size_t *c, size_t *d) { ExitProcess(2); }

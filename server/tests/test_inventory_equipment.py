@@ -1,162 +1,118 @@
 """Offline regression checks for live inventory equip, dismantle, and seen boundaries. -G"""
 from copy import deepcopy
-import importlib.util
 import itertools
-import json
 import os
-from pathlib import Path
-import sys
-import tempfile
-from types import SimpleNamespace
 import unittest
-from unittest.mock import Mock, patch
+from unittest.mock import patch
 
-SERVER = Path(__file__).resolve().parents[1]
-sys.path.insert(0, str(SERVER))
+from _session_fixture import log_in, use_server
 
 from progress import Conflict
 from progress.game import CharacterStore
 
+TABLES = {
+    # Slot1Weapon: gate.loadout gives each character one starting weapon, "<roleid><role>w1"
+    "RoleData": {"h41": {"isFormal": True, "charid": 101, "Slot1Weapon": "w1"},
+                 "h42": {"isFormal": True, "charid": 102, "Slot1Weapon": "w1"}},
+    "ReliquaryData": {},
+    "SpaceData": {"1": {}},
+    "ItemData": {
+        "12": {"itemType": 2, "rewardID": "dismantle_w"},
+        "13": {"itemType": 3, "possessItemLimit": 99},
+        "20": {"itemType": 4, "rewardID": "dismantle_a"},
+        "21": {"itemType": 461, "clsParam": {"exp": 10}},
+        "30": {"itemType": 5, "rewardID": "dismantle_m"},
+    },
+    "ItemTypeData": {
+        "2": {"itemClass": "weapon"},
+        "3": {"itemClass": "material"},
+        "4": {"itemClass": "artifact"},
+        "5": {"itemClass": "module"},
+        "461": {"itemClass": "material"},
+    },
+    "ItemClassData": {
+        "weapon": {"bagType": 30},
+        "material": {"bagType": 40},
+        "artifact": {"bagType": 70},
+        "module": {"bagType": 100},
+    },
+    "WeaponData": {
+        "w1": {"itemID": 12, "energyType": 1},
+        "w2": {"itemID": 12, "energyType": 1},
+        "w3": {"itemID": 12, "energyType": 2},
+    },
+    "ArtifactModuleLaunchData": {"a1": {"id": 101, "itemID": 20, "quality": 6}},
+    "ArtifactLevelExpLaunchData": {"6": {"1": {"power": 20}}},
+    "ArtifactAttrLaunchData": {"7": {"power": 1}},
+    "WeaponModuleData": {"m1": {"id": 201, "itemID": 30}},
+    "RewardDetail": {
+        "dismantle_w": {"a": {"dropID": "13", "dropWeight": 2}},
+        "dismantle_a": {"a": {"dropID": "13", "dropWeight": 3}},
+        "dismantle_m": {"a": {"dropID": "13", "dropWeight": 1}},
+    },
+    "RewardControlData": {},
+    "RoleTeamLevelData": {"1": {"exp": 100}},
+}
 
-def load_modules(db):
-    tables = {
-        "RoleData": {"h41": {"isFormal": True, "charid": 101}, "h42": {"isFormal": True, "charid": 102}},
-        "ReliquaryData": {},
-        "SpaceData": {"1": {}},
-        "ItemData": {
-            "12": {"itemType": 2, "rewardID": "dismantle_w"},
-            "13": {"itemType": 3, "possessItemLimit": 99},
-            "20": {"itemType": 4, "rewardID": "dismantle_a"},
-            "21": {"itemType": 461, "clsParam": {"exp": 10}},
-            "30": {"itemType": 5, "rewardID": "dismantle_m"},
-        },
-        "ItemTypeData": {
-            "2": {"itemClass": "weapon"},
-            "3": {"itemClass": "material"},
-            "4": {"itemClass": "artifact"},
-            "5": {"itemClass": "module"},
-            "461": {"itemClass": "material"},
-        },
-        "ItemClassData": {
-            "weapon": {"bagType": 30},
-            "material": {"bagType": 40},
-            "artifact": {"bagType": 70},
-            "module": {"bagType": 100},
-        },
-        "WeaponData": {
-            "w1": {"itemID": 12, "energyType": 1},
-            "w2": {"itemID": 12, "energyType": 1},
-            "w3": {"itemID": 12, "energyType": 2},
-        },
-        "ArtifactModuleLaunchData": {"a1": {"id": 101, "itemID": 20, "quality": 6}},
-        "ArtifactLevelExpLaunchData": {"6": {"1": {"power": 20}}},
-        "ArtifactAttrLaunchData": {"7": {"power": 1}},
-        "WeaponModuleData": {"m1": {"id": 201, "itemID": 30}},
-        "RewardDetail": {
-            "dismantle_w": {"a": {"dropID": "13", "dropWeight": 2}},
-            "dismantle_a": {"a": {"dropID": "13", "dropWeight": 3}},
-            "dismantle_m": {"a": {"dropID": "13", "dropWeight": 1}},
-        },
-        "RewardControlData": {},
-        "RoleTeamLevelData": {"1": {"exp": 100}},
-    }
-    ids = itertools.count(1)
-    gate_stub = SimpleNamespace(
-        DB=db,
-        DEFAULT_PREFAB=1,
-        game_table=lambda key: tables.get(key, {}),
-        object_id=lambda: next(ids).to_bytes(4, "big"),
-        weapon_record=lambda uid, weapon, now: {"uid": uid, "weaponID": weapon, "isNew": 0},
-        weapon_slot=lambda weapon: "energy" if tables["WeaponData"].get(weapon, {}).get("energyType", 1) == 2 else "kinetic",
-        loadout=lambda roleid, rel: {
-            "Backpack_weaponData": {f"{roleid}h{rel}w1": {"uid": f"{roleid}h{rel}w1", "weaponID": "w1", "isNew": 0}},
-            "Role_roleData": {f"h{rel}": {"equips": {"kinetic": f"{roleid}h{rel}w1"}}},
-        },
-    )
-    combat_stub = SimpleNamespace(table=gate_stub.game_table)
 
-    def load(name, deps):
-        spec = importlib.util.spec_from_file_location(f"inv_eq_{name}", SERVER / (name + ".py"))
-        mod = importlib.util.module_from_spec(spec)
-        with patch.dict(sys.modules, deps):
-            spec.loader.exec_module(mod)
-        return mod
+def artifact(new):
+    """A saved artifact with the fields of rewards.new_artifact (an unrefined one of quality 6)."""
+    return {"id": 101, "exp": 0, "level": 1, "enExp": 0, "enLevel": 0, "isNew": new, "lockFlag": False,
+            "randAttr": {"7": 10}, "fixAttr": {}, "gotTime": 0, "suitID": 0}
 
-    rewards_mod = load("rewards", {"gate": gate_stub, "combat": combat_stub})
-    chars_mod = load("characters", {"gate": gate_stub, "combat": combat_stub,
-                                    "abilities": SimpleNamespace(), "rewards": rewards_mod})
-    return gate_stub, chars_mod, rewards_mod
+
+def mod():
+    """A saved weapon mod with the fields of rewards.new_mod (in no weapon)."""
+    return {"id": 201, "skillNum": 1, "skillValues": [], "refining": 1, "attr": {"1": 1}, "traitLevel": 0,
+            "traitPerk": "", "getTime": 0, "usingWeapon": []}
 
 
 class InventoryEquipmentTest(unittest.TestCase):
     def setUp(self):
-        self.root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
-        self.path = self.root / "characters.json"
-        self.db = CharacterStore(self.path)
+        self.gate = gate = use_server(self, tables=deepcopy(TABLES))
+        self.path = self.db_path
+        ids = itertools.count(1)
+        self.enterContext(patch.object(gate, "object_id", side_effect=lambda: next(ids).to_bytes(4, "big")))
+        self.db = gate.DB = gate.GateDb(str(self.path))
         self.db.add_avatar({
             "roleid": "11",
             "name": "one",
+            "role": "h41",
             "weapons": {
-                "extra": {"uid": "extra", "weaponID": "w2", "isNew": 1},
+                "extra": dict(gate.weapon_record("extra", "w2", 0), isNew=1),
             },
-            "artifacts": {
-                "art1": {"id": 101, "level": 1, "randAttr": {"7": 10}, "isNew": True},
-            },
-            "mods": {
-                "mod1": {"id": 201, "attr": {"1": 1}},
-            },
+            "artifacts": {"art1": artifact(True)},
+            "mods": {"mod1": mod()},
             "latestItems": ["11h41w1", "extra", "art1", "mod1"],
         })
-        self.gate, self.chars_mod, self.rewards_mod = load_modules(self.db)
         self.open_session()
 
     def open_session(self, db=None):
         if db is not None:
-            self.db = db
-            self.gate.DB = db
-        self.notices = []
+            self.db = self.gate.DB = db
         self.quest_events = []
-        avatar = self.db.avatars()["11"]
-        session = SimpleNamespace(
-            avatar_id=b"me",
-            avatar=avatar,
-            weapons={},
-            equipped={},
-            ammo={},
-            slot="kinetic",
-            spaceno=1,
-            arrived=True,
-            abilities=SimpleNamespace(first=lambda *_: {}, leave=Mock(), become=Mock()),
-            combat=SimpleNamespace(props=lambda: {}, recover=Mock()),
-            quests=SimpleNamespace(event=lambda name, **kw: self.quest_events.append((name, kw))),
-            set_attr=lambda *args: self.notices.append(("set_attr", args)),
-            set_props=lambda *args: self.notices.append(("set_props", args)),
-            entity_call=lambda *args, **kw: self.notices.append(("entity_call", args)),
-            log=lambda *args: self.notices.append(("log", args)),
-        )
+        session = log_in(self.gate, "11", spaceno=1, arrived=True, slot="kinetic")
+        self.me = session.avatar_id
+        real_event = session.quests.event
 
-        def take(slot, uid):
-            session.equipped[slot] = (uid, session.weapons[uid]["weaponID"])
-            session.ammo[slot] = [uid, session.weapons[uid]["weaponID"], 30, 180]
-            self.notices.append(("take", slot, uid))
+        def event(name, **more):
+            self.quest_events.append((name, more))
+            return real_event(name, **more)
 
-        session.take = take
-        session.characters = self.chars_mod.Characters(session)
-        session.rewards = self.rewards_mod.Rewards(session)
-        props = session.characters.props("11", "h41")
-        props.update(session.rewards.props(props))
-        session.weapons = props["Backpack_weaponData"]
-        session.characters.ready(props)
+        session.quests.event = event
         session.ammo = {slot: [uid, wid, 10, 50] for slot, (uid, wid) in session.equipped.items()}
         self.session = session
         self.chars = session.characters
         self.rewards = session.rewards
-        self.notices.clear()
-        self.quest_events.clear()
-        return props
+        return session.login_props
+
+    @property
+    def notices(self):
+        """What the client was told (the server's own log lines are not part of it)."""
+        return [entry for entry in self.session.sent if entry[0] != "log"]
 
     def reopen(self):
-        return self.open_session(CharacterStore(self.path))
+        return self.open_session(self.gate.GateDb(str(self.path)))
 
     def test_equip_failed_save_rolls_back_cache_and_sends_nothing(self):
         before_bytes = self.path.read_bytes()
@@ -220,13 +176,14 @@ class InventoryEquipmentTest(unittest.TestCase):
         self.assertNotIn("kinetic", self.session.equipped)
         self.assertNotIn("kinetic", self.session.ammo)
         self.assertEqual(self.session.slot, "")
-        self.assertIn(("set_props", (b"me", {"Weapon_usingSlot": ""})), self.notices)
+        self.assertIn(("set_props", self.me, {"Weapon_usingSlot": ""}), self.notices)
 
         # After reload, h41's cleared slot stays empty instead of resurrecting a duplicate starter.
         reopened = self.reopen()
         self.assertEqual(reopened["Role_roleData"]["h42"]["equips"], {"kinetic": "11h42w1"})
         self.assertEqual(reopened["Role_roleData"]["h41"]["equips"], {})
-        self.assertEqual(reopened["Equip_weaponUid"], {})
+        # No weapon in his hands: only the bare hands that every login adds
+        self.assertEqual(reopened["Equip_weaponUid"], {self.gate.NO_WEAPON: self.gate.BARE_HANDS})
 
     def test_break_down_deduplicates_skips_worn_and_rolls_back_on_save_failure(self):
         before_bytes = self.path.read_bytes()
@@ -269,7 +226,7 @@ class InventoryEquipmentTest(unittest.TestCase):
     def test_break_down_starter_weapon_persists_gone_and_rolls_back_on_error(self):
         # Unequip h41's starter so it can be dismantled.
         self.rewards.put_on("extra", "h41")
-        self.notices.clear()
+        self.session.sent.clear()
         before_bytes = self.path.read_bytes()
         with patch.object(os, "replace", side_effect=OSError("disk error")):
             with self.assertRaises(OSError):
@@ -305,7 +262,7 @@ class InventoryEquipmentTest(unittest.TestCase):
 
         # Second call is a no-op.
         after_bytes = self.path.read_bytes()
-        self.notices.clear()
+        self.session.sent.clear()
         self.rewards.seen("extra")
         self.rewards.seen("art1")
         self.assertEqual(self.path.read_bytes(), after_bytes)
@@ -324,9 +281,9 @@ class InventoryEquipmentTest(unittest.TestCase):
         # Add several artifacts and mods and count live game_table reads across a batch dismantle.
         avatar = self.session.avatar
         for i in range(2, 6):
-            avatar["artifacts"][f"art{i}"] = {"id": 101, "level": 1, "randAttr": {"7": 10}, "isNew": False}
+            avatar["artifacts"][f"art{i}"] = artifact(False)
             self.rewards.bags["bagArtifact"][f"art{i}"] = 1
-            avatar["mods"][f"mod{i}"] = {"id": 201, "attr": {"1": 1}}
+            avatar["mods"][f"mod{i}"] = mod()
             self.rewards.bags["bagModule"][f"mod{i}"] = 1
         self.db.save()
 
@@ -337,11 +294,8 @@ class InventoryEquipmentTest(unittest.TestCase):
             counts[name] = counts.get(name, 0) + 1
             return orig_table(name)
 
-        self.gate.game_table = counted_table
-        try:
+        with patch.object(self.gate, "game_table", side_effect=counted_table):
             self.rewards.break_down([*(f"art{i}" for i in range(1, 6)), *(f"mod{i}" for i in range(1, 6))])
-        finally:
-            self.gate.game_table = orig_table
         self.assertEqual(counts.get("ArtifactModuleLaunchData"), 1)
         self.assertEqual(counts.get("ArtifactLevelExpLaunchData"), 1)
         self.assertEqual(counts.get("WeaponModuleData"), 1)

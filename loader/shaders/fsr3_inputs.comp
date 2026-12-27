@@ -1,0 +1,30 @@
+#version 450
+#extension GL_EXT_samplerless_texture_functions : require
+// What FSR 3.1 needs and the engine does not have in one piece: vectors of the camera and of moving objects together, and depth with
+// near = 1. The constants are the ones that the engine gives its temporal scaler. See docs/fsr3.md.
+layout(local_size_x = 8, local_size_y = 8) in;
+layout(set = 0, binding = 0, std140) uniform Scaler {
+    vec4 CameraPos, cRTSize;
+    vec4 lastViewProjTex[4];  // rows
+    vec4 vWBasisX, vWBasisY, vWBasisZ;  // from the camera to the far plane: Z is the top left corner, X and Y the sides
+} c;
+layout(set = 0, binding = 1) uniform texture2D distances;  // along the view, the far plane is 1
+layout(set = 0, binding = 2) uniform texture2D objects;    // was minus is, in texture coordinates; 9 or more: not a moving object
+layout(set = 0, binding = 3, r32f) uniform writeonly image2D depth;
+layout(set = 0, binding = 4, rg16f) uniform writeonly image2D vectors;
+layout(push_constant) uniform P { float near, far; uint have_objects; } p;
+void main() {
+    ivec2 at = ivec2(gl_GlobalInvocationID.xy), size = imageSize(depth);
+    if (any(greaterThanEqual(at, size))) return;
+    vec2 uv = (vec2(at) + 0.5) / vec2(size);
+    float z = texelFetch(distances, at, 0).x;
+    vec4 point = vec4((c.vWBasisZ.xyz + uv.x * c.vWBasisX.xyz + uv.y * c.vWBasisY.xyz) * z + c.CameraPos.xyz, 1);
+    vec3 was = vec3(dot(c.lastViewProjTex[0], point), dot(c.lastViewProjTex[1], point), dot(c.lastViewProjTex[3], point));
+    vec2 v = was.z > 1e-4 ? vec2(was.x, -was.y) / was.z * 0.5 + 0.5 - uv : vec2(0);
+    if (p.have_objects != 0) {
+        vec2 o = texelFetch(objects, at, 0).xy;
+        if (max(abs(o.x), abs(o.y)) < 9) v = o;
+    }
+    imageStore(vectors, at, vec4(clamp(v, -8, 8), 0, 0));
+    imageStore(depth, at, vec4(clamp((p.near / max(z * p.far, p.near) * p.far - p.near) / (p.far - p.near), 0, 1)));
+}

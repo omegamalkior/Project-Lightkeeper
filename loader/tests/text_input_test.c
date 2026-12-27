@@ -14,6 +14,8 @@ static int gameplay_keys, gameplay_held;
 void log_msg(int level, const char *tag, const char *fmt, ...) {}
 void input_touch(int action, float x, float y) {}
 void input_scroll(float x, float y, float v) {}
+void input_mouse(int action, float x, float y, int buttons) {}
+void input_mouse_relative(float dx, float dy, int buttons) {}
 void input_key(int code, bool down, int repeat) { gameplay_keys++; if (!repeat) gameplay_held += down ? 1 : -1; }
 static bool touch_keys;
 static int touch_held;
@@ -24,7 +26,8 @@ bool input_touch_key(unsigned vk, bool down) {
     held = down;
     return true;
 }
-volatile LONG g_vk_capture_now;
+volatile LONG g_vk_capture_now, g_frame_generation_pause;
+void render_upscale_change(void) {}
 int input_keycode_from_vk(unsigned vk) { return vk; }
 void *elf_sym(struct elf_lib *lib, const char *name) { return NULL; }
 void jni_register(const char *cls, const char *name, const char *sig, jni_handler h) {}

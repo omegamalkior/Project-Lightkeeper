@@ -1,5 +1,7 @@
 // File descriptors, files, directories and stat on top of Win32, using Linux flag and struct layouts.
 #include "common.h"
+#include "perf.h"
+#include "prefetch.h"
 #include <windows.h>
 #include <bcrypt.h>
 #include <stdio.h>
@@ -28,6 +30,7 @@ typedef struct {
     char *mem; size_t memlen, mempos;  // FD_MEM (synthetic files)
     char path[512];                    // Android path, for diagnostics and *at() calls
     bool cow;                          // opened for writing but still reading the read-only dump copy
+    int track;                         // FD_FILE: number of a big package (prefetch.c), 0 = none
     volatile int64_t counter;          // FD_EVENT
     struct ep_item *ep; int nep;       // FD_EPOLL interest list; h is an event that ends its wait
     SRWLOCK look;                      // held by the epoll_wait that goes through the list
@@ -82,6 +85,7 @@ static bool cow_materialize(fdent *e) {
     CloseHandle(e->h);
     e->h = h;
     e->cow = false;
+    e->track = 0;  // now the copy in the writable layer
     close_at(e);
     SetFilePointerEx(h, pos, NULL, FILE_BEGIN);
     LOGI("copy-on-write: %s copied to the writable layer", e->path);
@@ -154,7 +158,7 @@ static void fill_stat(l_stat *st, DWORD attrs, uint64_t size, FILETIME at, FILET
     st->st_ctime_nsec = filetime_to_unix_ns(ct, &st->st_ctime_);
 }
 
-static int stat_path(const char *path, l_stat *st) {
+static int stat_path_(const char *path, l_stat *st) {
     size_t slen;
     char *syn = vfs_synthetic(path, &slen);
     if (syn) {
@@ -179,8 +183,15 @@ static int stat_path(const char *path, l_stat *st) {
     return 0;
 }
 
+static int stat_path(const char *path, l_stat *st) {
+    int64_t t = perf_start();
+    int r = stat_path_(path, st);
+    perf_end(PERF_STAT, t, 0);
+    return r;
+}
+
 // ---- open/close/read/write ----
-static int do_open(const char *path, int flags, int mode) {
+static int do_open_(const char *path, int flags, int mode) {
     // Device nodes
     int dev = !strcmp(path, "/dev/urandom") || !strcmp(path, "/dev/random") ? FD_RANDOM :
               !strcmp(path, "/dev/null") || !strcmp(path, "/dev/zero") ? FD_NULL : 0;
@@ -247,8 +258,16 @@ static int do_open(const char *path, int flags, int mode) {
     g_fds[fd].h = h;
     g_fds[fd].flags = flags;
     g_fds[fd].cow = cow;
+    if (!dir && (acc == 0 || cow)) g_fds[fd].track = prefetch_track(w, h);
     snprintf(g_fds[fd].path, sizeof g_fds[fd].path, "%s", path);
     LOGD("open(%s, %#x) -> fd %d%s", path, flags, fd, cow ? " (copy-on-write)" : "");
+    return fd;
+}
+
+static int do_open(const char *path, int flags, int mode) {
+    int64_t t = perf_start();
+    int fd = do_open_(path, flags, mode);
+    perf_end(PERF_OPEN, t, 0);
     return fd;
 }
 
@@ -317,7 +336,18 @@ int64_t shim_fd_read(int fd, void *buf, size_t n) {
     }
     if (e->type == FD_FILE && (e->flags & 3) == L_O_WRONLY) { SET_ERRNO(L_EBADF); return -1; }
     DWORD got = 0;
-    if (!ReadFile(e->h, buf, (DWORD)(n > 0x7fffffff ? 0x7fffffff : n), &got, NULL)) {
+    int64_t t = perf_start();
+    if (e->track) {
+        LARGE_INTEGER zero = { 0 }, pos;
+        if (SetFilePointerEx(e->h, zero, &pos, FILE_CURRENT)) prefetch_before(e->track, pos.QuadPart, n);
+    }
+    BOOL ok = ReadFile(e->h, buf, (DWORD)(n > 0x7fffffff ? 0x7fffffff : n), &got, NULL);
+    perf_end(PERF_READ, t, got);
+    if (ok && got && e->track) {
+        LARGE_INTEGER zero = { 0 }, pos;
+        if (SetFilePointerEx(e->h, zero, &pos, FILE_CURRENT)) prefetch_used(e->track, pos.QuadPart - got, got);
+    }
+    if (!ok) {
         DWORD err = GetLastError();
         if (err == ERROR_BROKEN_PIPE) return 0;
         SET_ERRNO(err == ERROR_INVALID_FUNCTION ? L_EISDIR : errno_from_win32(err));
@@ -418,6 +448,8 @@ static HANDLE handle_at(fdent *e) {
 static int64_t io_at(fdent *e, void *buf, size_t n, int64_t off, bool write) {
     static SRWLOCK pos_lock = SRWLOCK_INIT;
     if (off < 0) { SET_ERRNO(L_EINVAL); return -1; }
+    int64_t t = perf_start();
+    if (!write) prefetch_before(e->track, off, n);
     HANDLE h = handle_at(e);
     OVERLAPPED ov = { .Offset = (DWORD)off, .OffsetHigh = (DWORD)(off >> 32), .hEvent = CreateEventW(NULL, TRUE, FALSE, NULL) };
     DWORD len = (DWORD)(n > 0x7fffffff ? 0x7fffffff : n), done = 0;
@@ -428,6 +460,8 @@ static int64_t io_at(fdent *e, void *buf, size_t n, int64_t off, bool write) {
     DWORD err = ok ? 0 : GetLastError();
     if (h == e->h) { SetFilePointerEx(h, pos, NULL, FILE_BEGIN); ReleaseSRWLockExclusive(&pos_lock); }
     CloseHandle(ov.hEvent);
+    if (!write) perf_end(PERF_READ, t, done);
+    if (!write && ok) prefetch_used(e->track, off, done);
     if (!ok && err != ERROR_HANDLE_EOF) { SET_ERRNO(errno_from_win32(err)); return -1; }
     return done;
 }

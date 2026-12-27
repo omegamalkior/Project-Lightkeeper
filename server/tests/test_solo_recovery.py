@@ -11,7 +11,6 @@ from unittest.mock import Mock, patch
 
 
 SERVER = Path(__file__).resolve().parents[1]
-MODULES = ("gate", "prologue", "mpack", "abilities", "characters", "combat", "enemies", "quests", "rewards", "shops")
 
 
 class SoloRecoveryTests(unittest.TestCase):
@@ -21,9 +20,10 @@ class SoloRecoveryTests(unittest.TestCase):
         cls.code = root / "server"
         cls.code.mkdir()
         cls.enterClassContext(patch.dict(sys.modules))
-        for name in MODULES:
-            shutil.copyfile(SERVER / f"{name}.py", cls.code / f"{name}.py")
-            sys.modules.pop(name, None)
+        # Every module of the server: upstream adds parts often, and gate imports all of them.
+        for source in SERVER.glob("*.py"):
+            shutil.copyfile(source, cls.code / source.name)
+            sys.modules.pop(source.stem, None)
         if (SERVER / "progress").is_dir():
             pkg = cls.code / "progress"
             pkg.mkdir()
@@ -36,9 +36,9 @@ class SoloRecoveryTests(unittest.TestCase):
         env = {k: v for k, v in os.environ.items() if not k.startswith("DRGATE_")}
         env["DRGATE_DB"] = str(root / "solo_empty.json")
         cls.enterClassContext(patch.dict(os.environ, env, clear=True))
+        import gate  # first: the parts import each other through it
         import combat
         import enemies
-        import gate
         import prologue
 
         cls.combat = combat
@@ -46,32 +46,17 @@ class SoloRecoveryTests(unittest.TestCase):
         cls.gate = gate
         cls.prologue = prologue
 
-    def make_scene(self, party_case="missing", clock=None):
-        scene = SimpleNamespace(
-            arrived=True,
-            avatar_id=b"solo_player",
-            avatar={"teamLevel": 1},
-            position=(0.0, 0.0, 0.0),
-            yaw=0.25,
-            spaceno=100201,
-            dungeon=None,
-            back=None,
-            moves=[],
-            states=[],
-            reports=[],
-            changes=[],
-            exits=0,
-            monsters={},
-            places={},
-            guids={b"solo_player": 1},
-            in_space={},
-            call=Mock(),
-        )
+    def make_scene(self, party_case="missing"):
+        """A real session without a connection: what it would tell the client is kept here."""
+        scene = self.gate.GateSession(SimpleNamespace(transport=None), ("127.0.0.1", 0), bytes(6))
+        scene.avatar, scene.avatar_id = {"teamLevel": 1}, b"solo_player"
+        scene.arrived, scene.position, scene.yaw = True, (0.0, 0.0, 0.0), 0.25
+        scene.spaceno, scene.dungeon, scene.back = 100201, None, None
+        scene.guids = {b"solo_player": 1}
+        scene.moves, scene.states, scene.reports, scene.changes = [], [], [], []
+        scene.log, scene.later = Mock(), Mock()
         if party_case != "missing":
             scene.party = {"null": None, "empty_list": [], "empty_map": {}}[party_case]
-
-        def leave():
-            scene.exits += 1
 
         def teleport(pos, yaw):
             scene.moves.append((list(pos), float(yaw)))
@@ -89,14 +74,10 @@ class SoloRecoveryTests(unittest.TestCase):
             elif name == "Revive.SyncDeadInfo" and kw.get("eid") == scene.avatar_id:
                 scene.reports.append(dict(args[0]))
 
-        scene.abilities = SimpleNamespace(leave=leave, guard=1.0)
         scene.teleport = teleport
         scene.set_props = set_props
         scene.entity_call = entity_call
-        scene.way_back = lambda script="", key="": self.gate.GateSession.way_back(scene, script, key)
-        scene.enemies = self.enemies.Enemies(scene)
         scene.enemies.safe = (4.0, 5.0, 6.0)
-        scene.combat = self.combat.Combat(scene)
         scene.combat.full = {"hp": 100.0, "shield": 40.0}
         scene.combat.life = scene.combat.full.copy()
         scene.combat.recovery = {"hp": 10.0, "shield": 4.0}
@@ -171,7 +152,7 @@ class SoloRecoveryTests(unittest.TestCase):
             scene.enemies.safe = None
             scene.position = (5.0, 6.0, 7.0)
             scene.yaw = 0.5
-            killer = SimpleNamespace(eid=b"e1", gun=SimpleNamespace(damage=500.0, skill="s1"), prefab_id="p1")
+            killer = SimpleNamespace(eid=b"e1", prefab_id="p1", pos=(5.0, 6.0, 9.0)), 500.0, "s1"
             scene.combat.bullets[1] = killer
             scene.combat.hit(1)
             self.assertTrue(scene.combat.dead)
@@ -186,7 +167,7 @@ class SoloRecoveryTests(unittest.TestCase):
             scene2.back = None
             scene2.enemies.safe = None
             scene2.position = None
-            scene2.combat.bullets[2] = killer
+            scene2.combat.bullets[2] = None, 500.0, None  # the ground: an enemy is only where the player has a place too
             scene2.combat.hit(2)
             self.assertTrue(scene2.combat.dead)
             self.assertEqual(scene2.combat.back, ([8.0, 9.0, 10.0], 0.0))
@@ -216,7 +197,7 @@ class SoloRecoveryTests(unittest.TestCase):
             self.assertEqual(c.life["shield"], 10.0)
 
     def test_way_back_rejects_malformed_tables_and_skips_unused_landmine_read(self):
-        scene = SimpleNamespace(spaceno=100201)
+        scene = SimpleNamespace(spaceno=100201, back=None)  # no checkpoint of a mission: the tables say where
         way_back = self.gate.GateSession.way_back
 
         # Empty script/key must not read OfflineLandMineData.
@@ -249,13 +230,14 @@ class SoloRecoveryTests(unittest.TestCase):
                 patch.object(self.gate, "SPAWN", [8.0, 9.0, 10.0]):
             self.assertEqual(way_back(scene), ([1.0, 3.0, 5.0], 0.5))
             self.assertEqual(way_back(scene, "x", "a"), ([2.0, 1.0, 1.0], math.pi / 2))
+            tables["SpaceData"]["100201"]["fallRebornPos"] = [1.0, 2.0, 3.0, 4.0, 5.0]  # the game has rows with a fifth number
+            self.assertEqual(way_back(scene), ([1.0, 2.0, 3.0], 4.0))
 
         # Malformed fallRebornPos rows fall back safely to SPAWN instead of crashing or returning 2D coords.
         bad_reborns = [
             [],
             None,
             [1.0, 2.0, 3.0],
-            [1.0, 2.0, 3.0, 4.0, 5.0],
             [1.0, float("nan"), 3.0, 0.0],
             [1.0, float("inf"), 3.0, 0.0],
             [True, 2.0, 3.0, 0.0],

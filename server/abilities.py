@@ -13,7 +13,9 @@ import functools
 import time
 
 import combat
+import mutated
 import prologue
+import surprises
 
 KEY_ID, KEY_PARENT, KEY_SPELL = 1, 3, 11  # USkillLiteContextKey.LogicContextKeyCode
 SUPER_ENERGY, SUPER_SHOOT = 10, 60  # UConst.FireTypeEnum.TRANSFORM_POWER and SUPER_POWER_SHOOT: what the buttons of the Super
@@ -59,10 +61,11 @@ SUPER_GUARD = 0.5  # what hits the player in a Super costs him only that much; o
 
 
 @functools.lru_cache(None)
-def number(name):
-    """A number of a skill: "@308_a1_01" is one in SkillLiteParamData (that of skill level 1)."""
+def number(name, level=1):
+    """A number of a skill: "@308_a1_01" is one in SkillLiteParamData. What hurts and what heals grows with the level."""
     if isinstance(name, str) and name.startswith("@"):
-        return combat.table("SkillLiteParamData").get(name[1:], {}).get("PVEVal", 0.0)
+        data = combat.table("SkillLiteParamData").get(name[1:], {})
+        return data.get(f"PVEVal_{level}", data.get("PVEVal", 0.0))
     return name or 0.0
 
 
@@ -111,6 +114,7 @@ class Abilities:
         self.fires = {}  # enemy -> until when he burns, when it hurts next, and how much
         self.blows = {}  # enemy -> how many in a row he has got, and when the last one
         self.form, self.until, self.leaving = None, 0.0, False  # the Super he is in, and when it ends
+        self.charged = {}  # button -> (its energy, when that was so)
 
     def set(self, *path, value):
         self.session.set_attr(self.session.avatar_id, list(path), value)
@@ -118,16 +122,17 @@ class Abilities:
     def first(self, role, weapon):
         """The skills for the login."""
         self.own = of(role)
-        self.known = prologue.skills([*shots(weapon), *self.own], buttons=self.own)
+        self.known = self.session.talents.quicken(prologue.skills([*shots(weapon), *self.own], buttons=self.own))
         return self.known
 
     def become(self, role, weapon):
         self.own = of(role)
+        self.charged.clear()
         self.hold(weapon)
 
     def hold(self, weapon):
         """The player has this weapon in his hands: its skills and those of the character are the ones he has now."""
-        new = prologue.skills([*shots(weapon), *self.own], buttons=self.own)
+        new = self.session.talents.quicken(prologue.skills([*shots(weapon), *self.own], buttons=self.own))
         maps = [(name, new.get(name, {}), self.known.get(name, {})) for name in ("SkillLite_skillData", "Slot_slotData")]
         for name, now, before in maps:
             for key in before:
@@ -135,14 +140,21 @@ class Abilities:
                     self.set(name, key, value=None)
         for name, now, before in maps:
             for key in now:
-                if key not in before or now[key]["skillID"] != before[key]["skillID"]:
+                if key not in before or any(now[key].get(part) != before[key].get(part) for part in ("skillID", "rateData")):
                     self.set(name, key, value=now[key])
         self.known = new
+
+    def number(self, name):
+        """The same, at the level of the ability that it belongs to (relics.py)."""
+        skill = isinstance(name, str) and combat.table("SkillLiteParamData").get(name[1:], {}).get("skillID")
+        return number(name, self.session.relics.level(skill) if skill else 1)
 
     def spell(self, data):
         """An effect of the player begins."""
         if KEY_SPELL in data and KEY_ID in data:
-            number = data[KEY_ID]
+            number, skill = data[KEY_ID], info(self.skills.get(data.get(KEY_PARENT)))
+            if skill.get("FireType") == 0:  # the ray of a trace rifle has one, too, but it is a shot
+                return
             self.spells[number], self.skills[number] = data[KEY_SPELL], self.skills.get(data.get(KEY_PARENT))
             for known in self.spells, self.skills:
                 known.pop(number - 1000, None)  # long gone
@@ -151,28 +163,39 @@ class Abilities:
         """An enemy was hit. How much of the weapon's damage that costs him: all of it if it was a shot, nothing if it was an
         effect of an ability, because those have their own numbers."""
         spell, skill, now = self.spells.get(effect), info(self.skills.get(effect)), time.monotonic()
+        self.session.perks.heavy = skill.get("clsName") == "SkillSword" and skill["FireType"] == HEAVY
+        if skill.get("mutatedShieldTag"):
+            self.session.mutated.strike(enemy, self.skills[effect])
+            return 0.0
+        if self.skills.get(effect) in surprises.BLOWS:
+            self.session.damage(enemy, hit, surprises.BLOW * surprises.BLOWS[self.skills[effect]], how=self.skills[effect])
+            return 0.0
         if spell is None:
             return 1.0
         if skill.get("clsName") == "SkillSword":
             return self.blow if skill["FireType"] == HEAVY else 1.0
-        cost = number(HURTS.get(spell)) or prologue.FIST_DAMAGE
+        cost = self.number(HURTS.get(spell)) or prologue.FIST_DAMAGE
         if spell in GROWS:
-            more, most, seconds = map(number, GROWS[spell])
+            more, most, seconds = map(self.number, GROWS[spell])
             row, last = self.blows.get(enemy, (0, 0.0))
             row = row + 1 if now - last < seconds else 0
             self.blows[enemy] = row, now
             cost *= 1 + min(row * more, most)
+        stronger = self.session.combat.skilled(self.place(self.skills.get(effect)))
+        stronger *= self.session.traits.skill(enemy, self.skills.get(effect), spell)
         if spell in HURTS:
-            self.session.damage(enemy, hit, cost)
+            self.session.damage(enemy, hit, cost * stronger, how=self.skills.get(effect))
+        self.session.traits.landed(enemy, self.skills.get(effect), cost * (spell in HURTS))
         if spell in AGAIN and self.session.monsters.get(enemy, 0) <= 0:
             self.charge(info(AGAIN[spell]), info(AGAIN[spell])["maxEnergy"])
         if spell in BURNS:
-            self.burn(enemy, *map(number, BURNS[spell]))
+            cost, seconds = map(self.number, BURNS[spell])
+            self.burn(enemy, cost * stronger, self.session.talents.burning(spell, seconds), self.skills.get(effect))
         return 0.0
 
-    def burn(self, enemy, cost, seconds):
+    def burn(self, enemy, cost, seconds, skill):
         now = time.time()
-        self.fires[enemy] = [time.monotonic() + seconds, time.monotonic() + 1, cost]
+        self.fires[enemy] = [time.monotonic() + seconds, time.monotonic() + 1, cost, skill]
         self.session.set_attr(enemy, ["BuffLite_syncBuffData", FIRE], {
             "cid": FIRE, "buffID": FIRE, "buffLevel": 1, "stackNum": 1, "casterID": self.session.avatar_id.decode()})
         self.session.set_attr(enemy, ["BuffLite_detailBuffData", FIRE], {
@@ -181,20 +204,61 @@ class Abilities:
 
     def charge(self, conf, energy):
         """The energy of a skill. From here on the client counts by itself (see prologue.skills)."""
+        self.charged[conf["FireType"]] = float(energy), time.monotonic()
         self.set("Slot_slotData", conf["FireType"], "curEnergy", value=float(energy))
         self.set("Slot_slotData", conf["FireType"], "refreshTime", value=time.time())
         self.session.entity_call("Slot.UpdateSlot", [conf["FireType"]], True, eid=self.session.avatar_id)
 
+    def refund(self, skill, share):
+        """An ability gets a share of its energy back. What it has by now is what the client has counted since its last use."""
+        conf = info(skill)
+        slot = self.known.get("Slot_slotData", {}).get(conf.get("FireType"))
+        if share and slot and conf["FireType"] in self.charged:  # without a use it is full
+            energy, since = self.charged[conf["FireType"]]
+            energy += slot["rateData"]["base"]["rate"] * (time.monotonic() - since) + share * slot["maxEnergy"]
+            self.charge(conf, min(slot["maxEnergy"], energy))
+
+    def prolong(self, share):
+        """The Super that he is in gets a share of its energy back."""
+        if share and self.form and not self.leaving:
+            now, lasts, full = time.monotonic(), self.form["keepEnergy"], float(self.form["maxEnergy"])
+            self.until = min(now + lasts, self.until + share * lasts)
+            self.set("Slot_slotData", SUPER_ENERGY, "curEnergy", value=max(0.0, full * (self.until - now) / lasts))
+            self.set("Slot_slotData", SUPER_ENERGY, "refreshTime", value=time.time())
+            self.session.entity_call("Slot.UpdateSlot", [SUPER_ENERGY], True, eid=self.session.avatar_id)
+
+    def place(self, skill):
+        """Which of the character's skills this is (ReliquaryData): activeSkill_3 is his way to hit, superAbility the Super."""
+        character = combat.table("ReliquaryData").get(self.session.characters.role[1:], {})
+        for name in ("activeSkill_3", "activeSkill_1", "activeSkill_2", "superAbility"):
+            skills = character.get(name) or []
+            if skill in map(int, skills if isinstance(skills, list) else [skills]):
+                return name
+        return "superAbility" if self.form and skill in self.form["ReplaceSkills"] else None
+
     def cast(self, skill, effect):
         """The player uses a skill."""
         conf = info(skill)
+        if not self.form and self.place(skill) == "superAbility":
+            self.session.bounties.super = 0
+            if self.session.trove.data:
+                self.session.research.happened("SkillUse", fireType=3)
         self.skills[effect] = skill
         self.skills.pop(effect - 1000, None)
+        if not self.form:  # the attacks in a Super are not another one
+            self.session.nine.gifts.cast(self.place(skill))
+            self.session.enchant.cast(self.place(skill))
+            self.session.feats.cast(self.place(skill))
+        if not self.form or self.place(skill) in ("activeSkill_1", "activeSkill_2"):
+            self.session.traits.cast(skill, self.place(skill))
         if conf.get("useEnergy"):
             self.charge(conf, conf["maxEnergy"] - conf["useEnergy"])
         if conf.get("clsName") == "SkillSword" and conf["FireType"] == HEAVY:
             self.swing()
-        self.session.combat.heal(number(HEALS.get(skill)))
+        self.session.combat.heal(self.number(HEALS.get(skill)))
+        self.session.mutated.cast(skill)
+        if mutated.tag(skill):
+            self.session.emanare.cast()
         if form(skill) and not self.form:
             self.enter(form(skill))
 
@@ -205,6 +269,7 @@ class Abilities:
         full = now - self.swung > number(parry["cd"])
         arm, _ = combat.weapon(self.session.ammo[self.session.slot][1])
         self.swung, self.blow = now, arm.get("maxChargedDamageRatioPVE" if full else "maxNonChargedDamageRatioPVE", 1.0)
+        self.session.perks.swing(full)
         self.charge(parry, 0.0)
 
     @property
@@ -228,13 +293,13 @@ class Abilities:
 
     def tick(self, now):
         """Ten times a second."""
-        for enemy, (until, again, cost) in list(self.fires.items()):
+        for enemy, (until, again, cost, skill) in list(self.fires.items()):
             if self.session.monsters.get(enemy, 0) <= 0:  # the client puts out the fires of the dead
                 del self.fires[enemy]
             elif now >= again:
                 self.fires[enemy][1] += 1
                 x, y, z = self.session.places[enemy]
-                self.session.damage(enemy, {prologue.KEY_HIT_POS: [x, y + 1.0, z]}, cost)
+                self.session.damage(enemy, {prologue.KEY_HIT_POS: [x, y + 1.0, z]}, cost, how=skill)
                 if again >= until and self.fires.pop(enemy):
                     self.session.set_attr(enemy, ["BuffLite_syncBuffData", FIRE], None)
                     self.session.set_attr(enemy, ["BuffLite_detailBuffData", FIRE], None)

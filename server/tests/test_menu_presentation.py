@@ -1,25 +1,14 @@
 """Check the properties a character card and health bars receive, without a client.
 
-With synthetic player data and stub dependencies, the checkout builds the role
-list, picks the active equipment and publishes changes to the health fields.
+With synthetic player data on a real session without a transport (see
+_session_fixture.py), the checkout builds the role list, picks the active
+equipment and publishes changes to the health fields.
 These checks make no assertions about rendered pixels or input handling.
 """
-import importlib.util
-import sys
 import unittest
-from pathlib import Path
-from types import SimpleNamespace
 from unittest.mock import patch
 
-SERVER = Path(__file__).resolve().parents[1]
-
-
-def load_module(name, **dependencies):
-    spec = importlib.util.spec_from_file_location(name, SERVER / (name + ".py"))
-    module = importlib.util.module_from_spec(spec)
-    with patch.dict(sys.modules, dependencies):
-        spec.loader.exec_module(module)
-    return module
+from _session_fixture import make_session, use_server
 
 
 def equipment(owner, number):
@@ -42,16 +31,18 @@ class PresentationTests(unittest.TestCase):
             "RoleTeamLevelData": {"3": {"baseHp": 80, "baseShield": 120},
                                   "4": {"baseHp": 95, "baseShield": 145}},
         }
-        gate = SimpleNamespace(game_table=lambda name: self.tables.get(name, {}),
-                               loadout=equipment, DEFAULT_PREFAB=999)
-        self.combat = load_module("combat", gate=gate)
-        self.characters = load_module("characters", gate=gate, combat=self.combat,
-                                      abilities=SimpleNamespace(), rewards=SimpleNamespace())
-        self.player = SimpleNamespace(avatar={"teamLevel": 3, "role": "h11"},
-                                      abilities=SimpleNamespace(first=lambda *_: {}))
+        self.gate = use_server(self, tables=self.tables)
+        import characters
+        import combat
+
+        self.characters, self.combat = characters, combat
+        loadout = patch.object(self.gate, "loadout", equipment)
+        loadout.start()
+        self.addCleanup(loadout.stop)
+        self.player = make_session(self.gate, {"teamLevel": 3, "role": "h11"})
 
     def test_selection_and_missing_slot_on_reopen(self):
-        cards = self.characters.Characters(self.player)
+        cards = self.player.characters
         for n, appearance in [(11, 101), (12, 102), (11, 101)]:
             with self.subTest(selected=n):
                 role = f"h{n}"
@@ -67,16 +58,17 @@ class PresentationTests(unittest.TestCase):
                     expected["energy"] = "7-h11-b"
                 self.assertEqual(props["Equip_weaponUid"], expected)
                 self.assertEqual(props["Role_roleData"][role]["equips"], expected)
+                self.assertEqual(self.player.equipped, {slot: (uid, "item-" + uid) for slot, uid in expected.items()})
                 for uid in expected.values():
                     self.assertEqual(self.player.weapons[uid]["uid"], uid)
 
     def test_single_character_view_excludes_other_gear(self):
-        props = self.characters.Characters(self.player).props("7", "h12", alone=True)
+        props = self.player.characters.props("7", "h12", alone=True)
         self.assertEqual(set(props["Role_roleData"]), {"h12"})
         self.assertEqual(set(props["Backpack_weaponData"]), {"7-h12-a"})
 
     def test_unequipped_card_clears_previous_selection(self):
-        cards = self.characters.Characters(self.player)
+        cards = self.player.characters
         initial = cards.props("7", "h11")
         self.player.weapons = initial["Backpack_weaponData"]
         cards.ready(initial)
@@ -90,23 +82,22 @@ class PresentationTests(unittest.TestCase):
         self.assertIn("7-h11-a", self.player.weapons)
 
     def test_bar_values_and_partial_updates(self):
-        updates = []
-        self.player.avatar_id = object()
-        self.player.set_props = lambda who, change: updates.append((who, change.copy()))
-        bars = self.combat.Combat(self.player)
-        initial = bars.props("h11")
+        me = self.player.avatar_id
+        self.player.characters.role = "h11"
+        bars = self.player.combat
+        initial = bars.props()
         self.assertEqual((initial["hp"], initial["shield"]), (80, 120))
         self.assertEqual((initial["maxhp"], initial["maxshield"]), (80, 120))
         self.assertEqual(initial["finalValue"]["maxHP"], 80)
         self.assertEqual(initial["finalValue"]["maxShield"], 120)
+        self.player.sent.clear()
         bars.show(shield=0)
         bars.show(hp=35)
-        self.assertEqual(updates, [(self.player.avatar_id, {"shield": 0}),
-                                   (self.player.avatar_id, {"hp": 35})])
+        self.assertEqual(self.player.sent_of("set_props"), [(me, {"shield": 0}), (me, {"hp": 35})])
         self.assertEqual((bars.life["hp"], bars.life["shield"]), (35, 0))
         self.assertEqual((initial["hp"], initial["shield"]), (80, 120))
         self.player.avatar["teamLevel"] = 4
-        refreshed = bars.props("h11")
+        refreshed = bars.props()
         self.assertEqual((refreshed["maxhp"], refreshed["maxshield"]), (95, 145))
         self.assertEqual(refreshed["finalValue"]["maxHP"], 95)
         self.assertEqual(refreshed["finalValue"]["maxShield"], 145)
@@ -115,10 +106,10 @@ class PresentationTests(unittest.TestCase):
         self.tables["RoleData"]["h308"] = {"isFormal": True, "charid": 100,
                                            "hpAutoRecover": 50.0, "shieldAutoRecover": 125.0}
         self.tables["RoleData"]["h12"].update(hpAutoRecover=88.0, shieldAutoRecover=210.0)
-        self.player.characters = SimpleNamespace(role="h12")
+        self.player.characters.role = "h12"
         self.player.avatar["role"] = "h12"
-        bars = self.combat.Combat(self.player)
-        bars.props("h12")
+        bars = self.player.combat
+        bars.props()
         self.assertEqual(bars.recovery, {"hp": 88.0, "shield": 210.0})
         self.player.avatar["teamLevel"] = 4
         bars.dead = True
@@ -127,15 +118,17 @@ class PresentationTests(unittest.TestCase):
         self.assertEqual((refreshed["hp"], refreshed["shield"]), (0.0, 0.0))
         self.assertEqual((refreshed["maxhp"], refreshed["maxshield"]), (95.0, 145.0))
         self.assertEqual(refreshed["finalValue"], {"maxHP": 95.0, "maxShield": 145.0})
-        # Without characters, fall back to avatar role, then Wolf default.
-        del self.player.characters
+        # Back on his feet the bars are those of the new level, still at the pace of his character.
         bars.dead = False
         alive = bars.props()
         self.assertEqual(bars.recovery, {"hp": 88.0, "shield": 210.0})
         self.assertEqual((alive["hp"], alive["shield"]), (95.0, 145.0))
-        self.player.avatar.pop("role")
-        bars.props()
-        self.assertEqual(bars.recovery, {"hp": 50.0, "shield": 125.0})
+        # A session always has its characters, and who plays is theirs to say: before anyone is chosen that is Wolf,
+        # whatever role the save names.
+        fresh = make_session(self.gate, {"teamLevel": 4, "role": "h12"}, b"B")
+        self.assertEqual(fresh.characters.role, self.characters.WOLF)
+        fresh.combat.props()
+        self.assertEqual(fresh.combat.recovery, {"hp": 50.0, "shield": 125.0})
 
 
 if __name__ == "__main__":

@@ -7,7 +7,7 @@ import sys
 import tkinter as tk
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from social import perform, role
+from social_state import perform, role
 
 INK, CARD, LIGHT, DIM, MINT = "#101922", "#203140", "#f4f7fa", "#afc5d4", "#81e4ce"
 

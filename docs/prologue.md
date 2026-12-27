@@ -5,10 +5,10 @@ What a new account goes through before and after creating its character, reconst
 tables (`tools/tables.py`, output in `runtime/tables/`). Times are positions in that recording.
 Quest titles are given in English as the client shows them; objectives are paraphrased.
 
-This is the reference for what the emulator has to reproduce for a fresh account. By default
-`server/gate.py` skips the first mission: a new character goes straight into Haven, as Wolf (`h308`) with the two
-starting weapons. With `DRGATE_PROLOGUE=1` a new account plays it first (0:00 to 22:30 of the table, see
-"The first mission in the emulator").
+This is the reference for what the emulator has to reproduce for a fresh account. Every new account begins with the first
+mission (0:00 to 22:30 of the table, see "The first mission in the emulator"), then creates its character and goes to Haven, as
+Wolf (`h308`) with the two starting weapons. Only without the tables that the mission needs it begins with the role screen; the
+server's log says which are missing.
 
 ## Order of events
 
@@ -98,16 +98,16 @@ screen once the map is loaded.
 ## The first mission in the emulator
 
 `server/prologue.py` plays the mission from the first cutscene to the creation of the character. To try it without
-touching your characters, set `DRGATE_DB` to a new file:
+touching your characters, make a new save in the launcher (`launcher.md`), or set `DRGATE_DB` to a new file:
 
 ```powershell
-$env:DRGATE_PROLOGUE = "1"; $env:DRGATE_DB = "runtime\prologue_db.json"
+$env:DRGATE_DB = "runtime\prologue_db.json"
 python -I server\drserver.py --port 47000 --log runtime\server.log
 ```
 
 and in another terminal `.\loader\run.ps1 --server 47000 --touch-keys` (see `window.md` for the keys). It needs these
 tables in `runtime/tables`: `DungeonData`, `SpaceData`, `WeaponData`, `RoleData`, `SkillLite/SkillInfo`,
-`BasePrefab/MonsterPrefab` and `BasePrefab/NpcPrefab`, and for enemies that shoot those of "Fights" in `port.md`.
+`BasePrefab/MonsterPrefab` and `BasePrefab/NpcPrefab`, and for enemies that fight those of "Fights" in `port.md`.
 
 `STORY` is the mission as a list of steps: a `movie`, a place to `go` to or a `fight`. A step can also give a weapon
 (`gun`) or the sword's ability (`skill`), move Zev, bring the militia, and be a checkpoint (`back`). A
@@ -117,10 +117,10 @@ checkpoint is where the player returns to after a fall below `floor` or a death,
 
 What is not like the original:
 
-- **The enemies stand still.** They shoot, but the Wretches with their spears and the Walker do nothing yet.
-- The Walker has one health bar, not legs and a core, and 5,000 health instead of 16,825, because its weak spots do not count
-  yet. The damage of the fist (60) is ours.
-- No tutorial hints, no voices of the militia, no doors or other machinery of the level script.
+- The enemies come closer, shoot and strike, but how they move and when they do what is ours ("Fights" in `port.md`). The
+  Walker uses 7 skills ("The Walker").
+- How much a leg of the Walker takes is ours. So is the damage of the fist (60).
+- When somebody says something ("What one hears"), and when a door opens ("Doors and ships").
 
 ### Who fights where
 
@@ -136,8 +136,9 @@ Three sources agree on the enemies of this mission (`DungeonData` 602201):
   fights before it.
 
 How many are in each group is our choice, made so that the sums are those of the table: 34 Shanks, 4 Vandals, 4 elites and
-13 Wretches (two of the 15 are templates that lie outside the way). We have 16 Dregs. The ships are missing. When the
-stages of the Walker begin (at 90 % and 50 % of its health) is ours too.
+13 Wretches (two of the 15 are templates that lie outside the way). We have 16 Dregs. The
+stages of the Walker begin at the two marks of its health bar (66 % and 33 %; about 60 % and 30 % in the recording). When it is
+dead, those that are left have to die, too.
 
 Health and damage are those of the tables (`combat.health`, `Combat.strength`), and the recording has the same numbers:
 27.9 for a shot, 1.5 times that for a weak spot, 54.4 for a grenade that hits and 251.6 for its explosion, which are two hits
@@ -145,17 +146,182 @@ Health and damage are those of the tables (`combat.health`, `Combat.strength`), 
 `SunshineData/MonsterSkillData/MS_Shank_Pistol_01`: the client loads it with the first one, then `tools/pydump.py` and
 `tools/tables.py` get it ("Fights" in `port.md`).
 
+### The Walker
+
+`MonsterPrefab` does not say what `M1_Fallen_Walker_Multi_Parent_Base` can do: its `Skill` has no blows and no shots, only the live
+server's behaviour tree knew them. The names are in the index of the game's packages: `MS_Walker_Default_00` to `_15`. The
+client loads their data only when a Walker uses them, so they come with the second step of `tools/gamedata.py`
+(`DRGATE_LEVELS=1`). Without them the Walker does nothing. **Files made before 2026-12-26 lack them.**
+
+| Skill | What it is | Used |
+|---|---|---|
+| 08 | the big gun: a red beam that aims, and one shell after 3 s (bullet 910111) | yes, from 15 m on |
+| 13 | the machine gun under its body: 6 shots (910112) | yes |
+| 14, 15 | 4 and 8 missiles from the turret (910144) | yes, from 8 m on |
+| 07 | an electric pulse that reaches 18 m | yes |
+| 11, 12 | one pulse, two pulses, 12 m | yes |
+| 04 | a jump; whoever is within 8 m of the landing dies (9999) | no |
+| 00 to 03, 05, 06, 09, 10 | those of a boss of the first raid (see below), and side steps | no |
+
+The names of the bullets and effects tell whose a skill is. Those of the Walker of this mission say `M1`. 02, 03, 05 and 06 have
+the effects, animations and sounds of the raid (`GH1`, `raid1/BOSS`, `boss_spider_warden`): an overheating with a wave at the end,
+a blast, a field on the ground, a sweep of shots. In the recording there is a volley of missiles every 5 or 6 seconds, the red
+beam and shell, and the machine gun. The player never came nearer than 28 m, so the pulses are not seen.
+
+Which ones it uses, and from how far away (`RANGES` in `combat.py`), is ours. Its shots have no damage in their skill, so they
+cost what `BulletData` says (`maxHitDamage`), as those of a gun do.
+
+A skiff brings the Walker and lets it fall. The client does all of that (`BornState.SpecialLogicForSpiderTank`) if the state `Born` of
+`M1_Fallen_Walker_Multi_Parent_Base` has the type 7 and a fresh `enterTimeStamp`; the level script has the type, too, and 6 seconds.
+Its health is at the top of the screen, not above it: `SetMonsterHpUI` (`MonsterHpUIEnum`, 0 for a boss, [1] for one line, [entities]) to the player.
+
+`server/walker.py` has what only this enemy does:
+
+- **Two entities.** The client's class is `CompositeMonster`: the body has `children` (the ids), the big gun
+  (`M1_Fallen_Walker_Multi_Child_Canon`) has `parent`. Both stay hidden until both are there. The gun is no enemy of its own.
+- **Weak spots** (`MonsterWeakSpotData`). A state is 0 shut, 1 open or 2 destroyed, and changes with the attribute
+  `WeakSpot_weakSpotData[name]["state"]`. State 2 swaps the model of a leg for the broken one. The core (`FallenWalkerNeck`) is
+  shut at first; `hitRatio` 1.0 is added to the usual damage, so a hit there counts double.
+- **A leg breaks** after 8 % of the health of the Walker. The Walker breaks off what it does and is down for 11 s. Its core opens 2.3 s
+  after the leg, as in the recording; without any legs it stays open. The red core is the effect `e31005`. When it is up again it
+  begins with a blast of electricity (skill 07).
+- **How it is down.** The state Stun (209, and 210 for the end) lifts its body so that the neck shows. The animation is called
+  `vehicle_spider_tank_any_expose_weakspot_r_50`: in the recording the Walker turns to the left of the player meanwhile. The
+  client does not turn it here, so the server does (`twist`): in this state it ignores `yawAngle`, and hears `ServerDirctionModify`.
+  When a blow is broken off for it, the state has to come a second time 0.4 s later (`stay`), or it does not turn. The states Anim (44, `nonPlayerShowID` 190001 and 190002) show the same pose.
+- **It never walks.** In the recording it stays at the top of the stairs and turns to the player. It is also hard to do: the client
+  (`SpiderMoveProxy`) walks by its own animation, ignores a `path`, and with `exArgs["targetPos"]` ends up somewhere else.
+- **Others that are built like it** (`built_like`): every enemy with weak spots of the group `FallenWalkerLeg`, so the Prime Anomaly of Shifting
+  Gates (`Trove_Fallen_Walker_Default_Boss_Parent`) and `Common_Fallen_Walker_Default_MiniBoss`. The numbers are those of this one, that
+  is our guess. Two bricks of heavy ammunition fall next to it when a leg breaks. Nobody calls anything.
+
+### Doors and ships
+
+`doors` in `STORY` opens and shuts those of the level script. An `EffectDoor` (the light doors) is open with
+`Status_state` 1 and shut with 0, a `Door` (the shutter) with 32 and 16. All are there from the first step on.
+
+The Skiffs (`SpawnShip`) of the second stage of the Walker fly in and out by an animation: the properties `enterAnim`
+"ShipEnterSlow45" (4.0 s) and `leaveAnim` "ShipLeaveSlow45" (3.8 s). Their Vandals drop in between. The Tomb Ship over the city (a
+`MonsterShip`) moves by positions, at 13 m/s.
+
+### What one hears
+
+The lines of Zev and the militia are `DialogData` keys that begin with `camp_Prologue_M1_`. Nearly all are of the type Radio: a
+subtitle with a portrait, and the player goes on playing. A line begins when it appears in the property `Dialog_dialogData` as
+`{"id", "fromType": 0, "entityID": ""}`. The client says `Dialog.FinishDialog(id, skipped)` at the end, and the server takes it
+out. The two at the dead Lightbearer (55, 57) are of the type IECDialog, and a part of the films. 04 is the whole scene at the tree: it has
+its own cameras and actors and a choice (`talk` in `STORY`), and lasts up to 85 s. In the recordings there is no film before it:
+`iec_m1_ghost_yangtai` is not used. `says` in `STORY` says when; one waits for the other, and what has not been said when the next step begins is dropped. The order
+is that of the recording. What the recording does not have (when the player dies and comes back, some lines of the fights) is
+where its words fit.
+
+### What the client explains
+
+`Guide.TriggerGuide(guide, 0, False, {})` on the player shows a guide (`GuideInfo`). `guides` in `STORY` says which and when:
+
+| Guide | When |
+|---|---|
+| 152 look around, 153 move, 154 jump | on the way out of the library |
+| 155 shoot | the first Fallen |
+| 162 reload | the second fight |
+| 204, the double jump | the first gap |
+| 163 strike | the Wretches |
+| panel 60011 power weapons, tip 50001 their ammunition | after the grenade launcher |
+| tips 50002 the legs, 50017 the core | the Walker |
+| 164 the ability (165 and 166 have no text) | after the sword |
+
+A panel (`GuideScreenHalfUI`, `Guide.ScreenHalfGuideFromServer`) is a small window at the side, and a tip (`GuideTipMessage`,
+`Guide.AddSceneTips`) a box at a place in the world. Neither stops the game, and both go away by themselves. In the recording there is one
+more hint after the talk under the tree (233, "related terms").
+
+That talk begins where the way of Zev ends (`SpaceRadar` "机灵雷达 - 阳台对话"), when both are there. The other area of that name, 12.7 m before, is
+too early: the recording has the player on the paving in front of the drop by then.
+
+- The 200s fill the screen until the player closes them, and lead to a hint by themselves (`nextGuideID`: 201, 202, 158). The client
+  then says `Guide.Pause` and `Guide.Resume`: the live server stopped the enemies meanwhile, here they only do no damage.
+- The others are hints with the key to press, in a text for the touch screen, the keyboard or the controller. They stay until the
+  player does it, or until the server ends them after 20 s (`svrTimeOut`) with `Guide.OnGuideFinish(guide, False)`.
+- The client refuses a guide during a film's conversation, a teleport, while the player is dead and while the main screen is
+  not open, and does not say so. That is why they come a moment after their step begins.
+- What the player has followed is saved (`Guide.RecordGuidanceProgress`) and not shown again.
+
+There is a guide 210 for the sword that fills the screen, too. The game stands still at that moment (see "Films"), so the
+emulator shows only the hint.
+
+### Zev
+
+In the recordings the Ghost leads: he flies a few metres ahead and waits when the player falls behind. The level script has his ways
+(`MonsterAIPath` "机灵Path...") and the places where he comes back (`Npc` "泽薇_1" to "_4"). `zev.py` moves him with positions, like
+any enemy that flies: State 180 with `faceType` 5 on the way, State 5 with `faceType` 1 (he looks at `targetID`) when he waits. How
+far ahead he is, and how fast, is ours. With the `entityKey` of his place the client knows the effects by which he comes and goes
+(`materialIDOnCreate` sm70332, `materialIDOnDestroy` sm70331, `customShowEffect` me20733). He is gone during the fights, and in the
+last corridor not before the end of his way.
+
+A character that moves must not be in the state `Interact`: that one stops its `CharCtrl` (`ApplyMotion`), so Zev hung in the air and was
+only put right from time to time, which looked as if he popped up. He is in the `BattleState`, like the militia (`create_person(free=True)`).
+
+### Music
+
+`SceneAudioData` has no row for 602201 or 6022, so the client plays nothing by itself: the server says `Audio.PlayAudioByBank` to the
+player. The bank `music_m1.bnk` has `play_m1_music`, `stop_m1` and `play_m1_section01` to `play_m1_section16`. With a section the
+client starts the music itself (`AudioSwitchesData`, `play_m1`), and goes over to that piece. Which piece belongs where is in no
+table. `STORY` has it from a recording: each of the pieces 2 to 14 was played alone and then looked for in the sound of the recording.
+They come in the order of their numbers, 13 when the Walker is dead. 01 (94.0 s) is as long as the first film and 14 (146.9 s) as the
+last one: the films have their own sound. 15 is what the last film goes on with when it is skipped.
+
+### The militia
+
+`militia.py`. The level script has five soldiers (`Npc` "和稳港民兵_1" to "_5", n2224 to n2228). They are in the `BattleState`: there
+the client shows their rifles. They aim at the nearest enemy and shoot with the skill `NS_Common_01`, which the client loads only when it is
+used: `tools/gamedata.py` has it after a run with `DRGATE_LEVELS=1`. Without it they only aim. Their bullets cost nothing.
+Two of them (n2227, n2228) run back to the steps when the first enemies are there, as in the recording: the posture `RunF` with
+`faceType` 1, so that they keep facing the enemy. The client has no posture for kneeling (`PostureType`).
+
+### What the player picks up
+
+The rifle and the grenade launcher are each an `InteractEntity` of the level script with the choice 138 (`InteractData`). The client
+says `Interact.OnInteractEnd`, and the weapon is in his hands 1.2 s later. Whoever stands there for 20 s gets it anyway.
+
+The first Dreg after the grenade launcher always leaves a brick of heavy ammunition, others by the usual chances. It holds 2 to 10
+grenades, and he never has more than 27. When a leg of the Walker breaks, four bricks lie around it.
+
+### What happens in the background
+
+`scene` in `STORY` plays a `TimelineMovieData` entry of the type 3: a scene in the world that leaves the player alone. The names
+say what they are: `cj_m1_fallenpaguo...` are Fallen that crawl past. That it is `cj_m1_fallenpaguo_new` whose shadows are on the wall
+of the library is a guess from its length.
+
+### What one sees on the way
+
+`sights.py`, all of it from the level script:
+
+- **Jump marks** (`SceneEffect`): start, landing and line of the three double jumps (`JUMPS`), gone with the next step.
+- **Films far away** (`TimelineMovieData`): two deer and a building that falls. An entry in the player's `Movie_sceneMontageMap`
+  repeats the beginning; `movieTime` = `lastLoop` lets the rest of it come when the player is near.
+- **Birds** (`SceneEffect`): two flocks fly up when the player comes (e30338, e30570), and in three places birds sit in a row (e30626,
+  e30627), those with `playAfterReconnect`. The client takes the effect from the `entityKey`, whatever `sceneEffectIDStr` says.
+- **Related terms**: the button is there when `Task_etsKeyWords` has entries, `{"word": NarrativeKeywordData, "status": n}`, 1 for the place
+  where he is and 2 for where he goes. The hint 233 points at it.
+- **Zev's signs**: the pictures `icon_ghost_Exclamation.png`, `icon_ghost_Thumbup.png` and `icon_ghost_Heart.png`. `Ping.EnsureAddPingData` on
+  the player, with the type 50 and Zev as `targetId`, puts one in a bubble beside him. In the recording the bubble has a green frame (`bubbleType` 1
+  of `NpcTalkBubbleUI`): only an effect of a skill (`CreateTalkBubble`) can ask for that one, and we do not know which.
+
 ### The doors they come from
 
 The enemies of the theatre and the square do not appear at their posts. Each group of the level script has the place where they
 come out, seen from the post: `capsuleModelBornAngleYaw`, `capsuleModelBornAnglePitch` and `capsuleModelBornDistance`. In the
 theatre these places are the two doors above the stands (the script calls them "fog door, left" and "right"), in the square a
 shutter and the far side. `DOORS` in `prologue.py` has them by post. An enemy is created at its door and goes to its post with
-`moveMode` "Chase" (`Enemy.post`), at 7 m/s, which is ours. It shoots when it is there. Where the angle points at the open sky
+`moveMode` "Chase" (`Enemy.post`), as fast as it runs. It fights when it is there. Where the angle points at the open sky
 (the default, 50 m straight up) the enemy is at its post from the start.
 
 The dark fog at the back of these rooms belongs to the map. The script has more fog and an invisible wall in the doors
 (`SceneEffect` e19234, `HollowCoverSpherical`): created as entities they show nothing and stop nobody, so they are left out.
+
+Some come over an edge instead (`LEAPS`, State *Born*, see docs/strikes.md): `bornType` 3 jumps from `bornStepPos`, 4 walks in from
+`bornPos`. The client lets them start from where the entity is created, not from the start in the state. When the state ends, it takes the
+last position of the server again (`PositionRectify`): without a new one the enemy is back at its start, high up or behind a wall, until
+it walks. So the server says where it lands shortly before (`LANDS`). The first two Dregs come through the window. The next four have an angle that points up to the gallery, so they jump, too.
 
 Two traps:
 
@@ -166,16 +332,31 @@ Two traps:
 
 ### Objectives
 
-`Task.StartEtsTaskNode(node, kind, data, {})` shows an objective with its mark; `Task.EndEtsTaskNode(node, True)` ends it.
-The client says when the player has arrived with `Task.TryFinishEtsTaskNode(node)`; the server also looks at the position
-(`update_pos_info`, ten times a second while the player moves).
+`Task.StartEtsTaskNode(node, kind, data, {})` shows an objective with its mark; `Task.EndEtsTaskNode(node, True)` ends it. The
+same node must not start twice without an end: that is a script error. There are two kinds here:
+
+- 1: go there (`position`, `range`). The client says when the player has arrived with `Task.TryFinishEtsTaskNode(node)`; the
+  server also looks at the position (`update_pos_info`, ten times a second while the player moves).
+- 4: a fight. With `killType` 2 and the `prefabIDs` of its enemies, the client marks all of them that are alive.
+
+In `Task.StartEtsTaskNode` the big line on the screen is `nodeTitle` and the small one `nodeDesc`; `taskTitle` is not shown.
 
 ### Films
 
 The server sets the fields of the property `Movie_curMovie`; the client answers `Movie.PlayMontageOver(movie)`. The client
 listens to the fields, not to the whole property. In `iec_m1_wanjiabajian_new` the player draws the sword with two swipes (up,
 then along the blade). That scene leaves the player **frozen**, sword in hand (its cue `OnMontageFreeze`), until the server
-calls `Movie.FreezeTime(False)`. We do it at the first use of the ability, as in the recording.
+calls `Movie.FreezeTime(False)`. We do it at the first use of the ability, as in the recording. (In `iec_m2_mid01` the use
+of the ability is a part of the scene: docs/unsheathed.md.)
+
+A film can show characters of the level: those that its rows in `MontageData` name by `npcID`, which is an `entityKey`. The client
+(`MovieComponent.PlayMontage`) waits up to 10 s for each of them to be there with its model, and only then goes to black. The film
+of the sword names three Shanks. They are the enemies of the fight after it, so we create them one step earlier, at their place in
+the level script (`actors`), and they fight from where the film leaves them (`FILM_SHANKS`). The other films of this mission name nobody.
+
+The dead Lightbearer and the sword lie in the theatre from the start in the recording (`isStartEntity` in the level script). We put them
+there when the player is on the way to it (`things`). The sword gets its button when the Ghost has finished, leaves when the screen is
+black, and the body stays. In the recording it takes less than 0.7 s from the button to black.
 
 ### Changing maps (dictionaries) that are properties
 
@@ -204,6 +385,10 @@ element, not when the whole property is replaced.
   shot. After a reload (`Weapon.OnReloadEnd(slot)`) it is minus the full magazine. `bulletNum` does nothing: with only that,
   a weapon did not fire until it had been reloaded once.
 - Without the relic weapon (`relic308`) in the slot `superability`, casting the ability gives "create weapon error".
+- Bare hands are a weapon too, `aw00000`: a record in `Backpack_tempWeaponData`, its uid in the slot `emptyhand` of
+  `Equip_weaponUid`, and `Weapon_usingSlot` `emptyhand`. The client does not show the player before he has a weapon in his hands
+  (`WeaponComponent.IsEntityAndWeaponReady`), so without this one he cannot be seen until he finds the first, and in Haven not
+  until he has been somewhere else. Its magazine (`bulletNumMask`) must not be empty, or the client reloads for ever.
 
 ### Skills and the double jump
 

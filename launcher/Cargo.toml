@@ -1,0 +1,11 @@
+[package]
+name = "lightkeeper"
+version = "0.1.0"
+edition = "2021"
+license = "AGPL-3.0-only"
+description = "Starts the local server emulator and the game, and stops the server when the game ends"
+publish = false
+
+[profile.release]
+strip = true
+lto = true

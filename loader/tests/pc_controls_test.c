@@ -4,7 +4,8 @@
 #include <windowsx.h>
 
 int g_log_level;
-volatile LONG g_vk_capture_now;
+volatile LONG g_vk_capture_now, g_frame_generation_pause;
+void render_upscale_change(void) {}
 static int failures, tokens;
 #define CHECK(cond) do { if (!(cond)) { ++failures; \
     fprintf(stderr, "line %d: %s\n", __LINE__, #cond); } } while (0)

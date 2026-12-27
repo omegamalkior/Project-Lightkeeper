@@ -6,6 +6,7 @@
 #include "common.h"
 #include "elf.h"
 #include "language.h"
+#include "render_options.h"
 #include <windows.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -26,7 +27,8 @@ static void usage(void) {
             "         [--strict] [--trace-fs] [--show-events]\n"
             "         [--log-level 0-4] [--no-init] [--no-run] [--run-seconds N (0 = until closed)]\n"
             "         [--language en|ja|cn|hk|es_la] [--available-languages CODE,...] [--show-language]\n"
-            "         [--width W] [--height H] [--fullscreen] [--touch-keys] [--silent-audio] [lib.so ...]\n"
+            "         [--width W] [--height H] [--draw-size WxH] [--fullscreen] [--touch-keys | --mouse] [--silent-audio] [--perf] [--walk FROM,TO] [--no-prefetch]\n"
+            "         [--upscale MODE] [--upscale-next MODE (repeatable)] [--sharpen] [--render-option NAME=VALUE (repeatable)] [--frame-generation] [--dump-frame SEC] [lib.so ...]\n"
             "drloader --data-root <dir> --show-language [--language en|ja|cn|hk|es_la] [--available-languages CODE,...]\n"
             "drloader --test-audio [--silent-audio]\n"
             "  default libraries: libNgSocialNet.so libGame.so (dependencies first)\n");
@@ -48,7 +50,7 @@ int main(int argc, char **argv) {
     const char *libs[16];
     int nlibs = 0;
     bool run_init = true, run_app = true, test_audio = false;
-    int run_seconds = 30, width = 1280, height = 720;
+    int run_seconds = 30, width = 0, height = 0;  // 0: not given
     bool fullscreen = false;
     const char *break_sym = NULL, *probe_at = NULL;
     const char *trace_at[32]; int ntrace = 0;
@@ -66,11 +68,37 @@ int main(int argc, char **argv) {
         else if (!strcmp(argv[i], "--strict")) g_opt.strict = true;
         else if (!strcmp(argv[i], "--trace-fs")) g_opt.trace_fs = true;
         else if (!strcmp(argv[i], "--show-events")) window_set_event_root(g_opt.data_root);
+        else if (!strcmp(argv[i], "--mouse")) { extern bool g_window_mouse; g_window_mouse = true; }
+        else if (!strcmp(argv[i], "--no-prefetch")) { extern bool g_prefetch; g_prefetch = false; }
+        else if (!strcmp(argv[i], "--perf")) { extern bool g_perf; g_perf = true; }
+        else if (!strcmp(argv[i], "--upscale")) {
+            if (++i >= argc || !render_upscale_add(argv[i])) {
+                fprintf(stderr, "--upscale: unknown mode \"%s\"; the modes are %s\n", i < argc ? argv[i] : "", render_upscale_modes());
+                return 2;
+            }
+        }
+        else if (!strcmp(argv[i], "--upscale-next")) {
+            if (++i >= argc || !render_upscale_next(argv[i])) {
+                fprintf(stderr, "--upscale-next: expected a mode of --upscale or none, fsr3-* only right after fsr3-*, not \"%s\"\n", i < argc ? argv[i] : "");
+                return 2;
+            }
+        }
+        else if (!strcmp(argv[i], "--sharpen")) { extern bool g_fsr1_sharpen; g_fsr1_sharpen = true; }
+        else if (!strcmp(argv[i], "--render-option")) {
+            if (++i >= argc || !render_option_add(argv[i])) {
+                fprintf(stderr, "--render-option: expected NAME=VALUE (values of up to 22 characters), not \"%s\"\n", i < argc ? argv[i] : "");
+                return 2;
+            }
+        }
         else if (!strcmp(argv[i], "--no-init")) run_init = false;
         else if (!strcmp(argv[i], "--no-run")) run_app = false;
         else if (!strcmp(argv[i], "--capture-at") && has_value) {
             extern double g_vk_capture_at[8]; extern int g_vk_capture_at_n;
             if (g_vk_capture_at_n < 8) g_vk_capture_at[g_vk_capture_at_n++] = atof(argv[++i]); else i++;
+        }
+        else if (!strcmp(argv[i], "--dump-frame") && has_value) {
+            extern double g_frame_dump_at[4]; extern int g_frame_dump_n;
+            if (g_frame_dump_n < 4) g_frame_dump_at[g_frame_dump_n++] = atof(argv[++i]); else i++;
         }
         else if (!strcmp(argv[i], "--crash-dump-alloc")) { extern int g_crash_dump_alloc; g_crash_dump_alloc = 1; }
         else if (!strcmp(argv[i], "--capture-frame") && has_value) { extern int g_vk_capture_frame; g_vk_capture_frame = atoi(argv[++i]); }
@@ -86,6 +114,10 @@ int main(int argc, char **argv) {
                 return 2;
             }
         }
+        else if (!strcmp(argv[i], "--walk")) {
+            bool input_walk_add(const char *);
+            if (i + 1 >= argc || !input_walk_add(argv[++i])) { fprintf(stderr, "--walk: expected FROM,TO in seconds\n"); return 2; }
+        }
         else if (!strcmp(argv[i], "--tap") && has_value) { void input_script_add(const char *); input_script_add(argv[++i]); }
         else if (!strcmp(argv[i], "--run-seconds") && has_value) run_seconds = atoi(argv[++i]);
         else if (!strcmp(argv[i], "--break-sym") && has_value) break_sym = argv[++i];
@@ -93,6 +125,18 @@ int main(int argc, char **argv) {
         else if (!strcmp(argv[i], "--trace-at") && has_value) { if (ntrace < 32) trace_at[ntrace++] = argv[i + 1]; i++; }
         else if (!strcmp(argv[i], "--width") && has_value) width = atoi(argv[++i]);
         else if (!strcmp(argv[i], "--height") && has_value) height = atoi(argv[++i]);
+        else if (!strcmp(argv[i], "--draw-size")) {
+            bool window_draw_size(const char *spec);
+            if (++i >= argc || !window_draw_size(argv[i])) {
+                fprintf(stderr, "--draw-size: expected WIDTHxHEIGHT, from 320x180 to 7680x4320, not \"%s\"\n", i < argc ? argv[i] : "");
+                return 2;
+            }
+        }
+        else if (!strcmp(argv[i], "--frame-generation") || !strcmp(argv[i], "--frame-generation-always")) {
+            extern bool g_frame_generation, g_frame_generation_always;
+            g_frame_generation = true;
+            if (argv[i][18]) g_frame_generation_always = true;
+        }
         else if (!strcmp(argv[i], "--fullscreen")) fullscreen = true;
         else if (!strcmp(argv[i], "--touch-keys")) {
             extern bool g_touch_keys;
@@ -107,6 +151,11 @@ int main(int argc, char **argv) {
         int audio_selftest(void);
         log_init(NULL);
         return audio_selftest();
+    }
+    extern bool g_touch_keys, g_window_mouse;
+    if (g_touch_keys && g_window_mouse) {
+        fprintf(stderr, "--touch-keys (touch controls) and --mouse (PC controls) exclude each other\n");
+        return 2;
     }
     if ((!show_language && !g_opt.lib_dir[0]) || !g_opt.data_root[0]) { usage(); return 2; }
     if (!nlibs) { libs[nlibs++] = "libNgSocialNet.so"; libs[nlibs++] = "libGame.so"; }
@@ -128,6 +177,8 @@ int main(int argc, char **argv) {
     system_shim_init();
     env_init();
     vfs_init();
+    void prefetch_start(void);
+    if (run_app) prefetch_start();
     if (g_opt.apk_path[0] && !apk_open(g_opt.apk_path)) return 1;
 
     elf_lib *loaded[16];
@@ -188,6 +239,7 @@ int main(int argc, char **argv) {
         else {
             extern void gate_key_install(elf_lib *game);
             gate_key_install(game);  // --server only: the gate login key of the local emulator
+            render_options_install(game);  // --upscale, --render-option
             rc = android_run(game, run_seconds, width, height, fullscreen);
         }
     }

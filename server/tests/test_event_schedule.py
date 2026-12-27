@@ -9,6 +9,8 @@ import threading
 import unittest
 from unittest.mock import patch
 
+from _session_fixture import use_server
+
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from event_schedule import Event, EventBoard, Schedule, instant, read_calendar, utc
 
@@ -226,20 +228,16 @@ class BoardTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(b.busy, 0)
         self.assertIn("South", b.output.read_text(encoding="utf-8"))
 
-    @staticmethod
-    def load_server():
-        # Exercise display and route code without launching any services.
+    def load_server(self):
+        # Exercise display and route code without launching any services. drserver imports the whole server
+        # (gate, newcomers, social), and those only import cleanly with the real gate first: a fresh copy of
+        # it for this test, with nothing listening and its own empty database path.
         import importlib.util
-        import types
+        use_server(self)
         spec = importlib.util.spec_from_file_location("event_test_server",
                                                       Path(__file__).resolve().parents[1] / "drserver.py")
         server = importlib.util.module_from_spec(spec)
-        old_path = sys.path[:]
-        try:
-            with patch.dict(sys.modules, {"gate": types.ModuleType("gate")}):
-                spec.loader.exec_module(server)
-        finally:
-            sys.path[:] = old_path
+        spec.loader.exec_module(server)
         return server
 
     async def test_display_is_optional_and_restores_the_previous_logger(self):

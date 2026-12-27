@@ -171,10 +171,7 @@ class Shops:
         shop_row = vendor_types.get(str(shop), {}) if isinstance(vendor_types, dict) else {}
         source = shop_row.get("showType", "BuyInShop") if isinstance(shop_row, dict) else "BuyInShop"
 
-        updates = rewards._ClaimUpdates(session)
-        draft = rewards.Rewards(updates)
-        draft.bags = session.rewards.bags
-        draft._undo = []
+        updates, draft = session.rewards._draft()
         maps = [avatar] + [avatar[key] for key in ("items", "bought", "wardrobe", "rewardCounts", "pub_info")
                            if key in avatar and isinstance(avatar[key], dict)]
         undo = [(mapping, mapping.copy()) for mapping in maps]
@@ -200,7 +197,7 @@ class Shops:
             got = draft._collect((), {source: {(item_id, gear_level): grant}})
             shown = got.get(source, {})
             delivered = (sum(shown.get(rewards.BAG_OTHER, {}).values())
-                         + sum(len(v) for k, v in shown.items() if k != rewards.BAG_OTHER))
+                         + sum(len(v) for k, v in shown.items() if k not in (rewards.BAG_OTHER, rewards.LEVELS)))
             if delivered <= 0 if direct_use else delivered < grant:
                 rollback()
                 return reject()
@@ -218,4 +215,7 @@ class Shops:
         session.entity_call("ShopVendor.BuyResult", shop, goods, times, True, 0, eid=session.avatar_id)
         for send, args in updates.changes[split:]:
             send(*args)
+        for call, args in updates.later:
+            call(*args)
         session.rewards._announce(got)
+        session.quests.event("ShopBuy", shopId=shop)

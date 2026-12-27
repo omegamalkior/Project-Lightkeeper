@@ -1,17 +1,13 @@
 """Atomic world box collection, cooldown, and reward payout checks. Synthetic data only. -G"""
-import asyncio
 from copy import deepcopy
 import itertools
 import json
 import os
 from pathlib import Path
-import sys
-import tempfile
-from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
-SERVER = Path(__file__).resolve().parents[1]
+from _session_fixture import make_session, serve_tables, use_loop, use_server
 
 
 def synthetic_tables():
@@ -51,31 +47,19 @@ def synthetic_tables():
         },
         "ItemClassData": {"weapon": {"bagType": 30}, "material": {"bagType": 40}},
         "WeaponData": {"fixture": {"itemID": 12}},
-        "RoleTeamLevelData": {"1": {"exp": 10}, "2": {"exp": 50}},
+        # Level 3 only keeps level 2 from being the top one: XP above the top level goes to the season (its own save)
+        "RoleTeamLevelData": {"1": {"exp": 10}, "2": {"exp": 50}, "3": {"exp": 90}},
     }
 
 
 class BoxCollectionTests(unittest.TestCase):
     def setUp(self):
-        self.root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
-        self.path = self.root / "characters.json"
-        self.enterContext(patch.dict(os.environ))
-        for key in list(os.environ):
-            if key.startswith(("DRGATE_", "LIGHTKEEPER_")):
-                del os.environ[key]
-        os.environ["DRGATE_DB"] = str(self.path)
-        self.enterContext(patch.object(sys, "path", [str(SERVER), *sys.path]))
-        self.enterContext(patch.dict(sys.modules))
-        for name in ("gate", "abilities", "characters", "combat", "enemies", "prologue", "quests", "rewards"):
-            sys.modules.pop(name, None)
-
-        import gate
+        self.gate = gate = use_server(self)
+        self.path = self.db_path
         import rewards
 
-        self.gate = gate
         self.rewards_mod = rewards
-        self.tables = synthetic_tables()
-        self.enterContext(patch.object(gate, "game_table", side_effect=lambda name: self.tables.get(name, {})))
+        self.tables = serve_tables(self, gate, synthetic_tables())
         self.enterContext(patch.object(gate, "weapon_record", side_effect=lambda uid, weapon, now: {"weaponID": weapon}))
         ids = itertools.count(1)
         self.enterContext(patch.object(gate, "object_id", side_effect=lambda: next(ids).to_bytes(4, "big")))
@@ -111,25 +95,15 @@ class BoxCollectionTests(unittest.TestCase):
                 self.writes += 1
 
         self.enterContext(patch.object(os, "replace", side_effect=guarded_replace))
-        self.scheduled = []
-        self.loop = SimpleNamespace(call_later=lambda delay, fn, *args: self.scheduled.append((delay, fn, args)))
-        self.enterContext(patch.object(asyncio, "get_running_loop", return_value=self.loop))
+        self.scheduled = use_loop(self).scheduled
         self.open_session("A")
 
     def open_session(self, role_key="A"):
-        self.notices = []
         self.refreshed = []
         avatar = self.gate.DB.data["avatars"][role_key]
-        session = SimpleNamespace(
-            avatar=avatar,
-            avatar_id=role_key.encode(),
-            set_attr=lambda *args: self.notices.append(("set_attr", *args)),
-            set_props=lambda *args: self.notices.append(("set_props", *args)),
-            entity_call=lambda *args, **kwargs: self.notices.append(("entity_call", *args)),
-            log=lambda *args: self.notices.append(("log", *args)),
-            combat=SimpleNamespace(props=lambda: self.refreshed.append(self.writes) or {}),
-        )
-        session.rewards = self.rewards_mod.Rewards(session)
+        session = make_session(self.gate, avatar, role_key.encode())
+        self.notices = session.sent
+        session.combat.props = lambda: self.refreshed.append(self.writes) or {}
         roles = {"one": {"equips": {}}, "two": {"equips": {}}}
         props = session.rewards.props({
             "Role_roleData": roles,

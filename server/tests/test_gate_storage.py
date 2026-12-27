@@ -10,7 +10,9 @@ from unittest.mock import Mock, patch
 
 SERVER = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(SERVER))
+sys.path.insert(0, str(Path(__file__).resolve().parent))
 
+from _session_fixture import make_session, use_server
 from progress import Conflict, InvalidSave, store
 from progress.game import CharacterStore, GameProfile
 
@@ -22,23 +24,25 @@ class GateStorageTest(unittest.TestCase):
     def setUp(self):
         self.root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
         self.path = self.root / "characters.json"
-        self.enterContext(patch.dict(os.environ))
-        for key in list(os.environ):
-            if key.startswith(("DRGATE_", "LIGHTKEEPER_")):
-                del os.environ[key]
-        os.environ.update(DRGATE_DB=str(self.path), DRGATE_TEAM_XP_PER_LEVEL="100")
-        self.enterContext(patch.dict(sys.modules))
-        for name in ("gate", "abilities", "characters", "combat", "enemies", "prologue", "quests", "rewards", "shops"):
-            sys.modules.pop(name, None)
-        import gate
-        self.gate = gate
-        self.enterContext(patch.object(gate, "game_table", side_effect=AssertionError("unexpected table read")))
+        # No game data: every table is empty unless a test puts rows in self.tables
+        self.tables = {}
+        self.gate = gate = use_server(self, db_path=self.path, tables=self.tables)
+        os.environ["DRGATE_TEAM_XP_PER_LEVEL"] = "100"
         self.assertEqual(Path(gate.DB.path), self.path)
         self.enterContext(patch.object(gate, "new_roleid", return_value=int(FIRST)))
 
     def reopen(self):
         self.gate.DB = self.gate.GateDb(str(self.path))
         return self.gate.DB
+
+    def session(self, avatar):
+        """The real session of this saved character, with nothing to send to."""
+        return make_session(self.gate, avatar)
+
+    def team_levels(self, rows):
+        """The team level table is these rows from now on (the server reads it once)."""
+        self.tables["RoleTeamLevelData"] = {str(level): row for level, row in rows.items()}
+        self.gate.rewards.team_levels.cache_clear()
 
     def complete(self, receiver, **details):
         self.gate.GateSession.cs_ReqCreateAvatar(
@@ -47,7 +51,11 @@ class GateStorageTest(unittest.TestCase):
     def test_offer_and_completion_keep_current_steps_and_the_existing_character(self):
         gate = self.gate
         for prologue, expected in ((True, 10), (False, 29)):
-            with self.subTest(prologue=prologue), patch.object(gate, "PROLOGUE", prologue):
+            # The first mission is offered when its tables are there (gate.PROLOGUE_TABLES)
+            self.tables.clear()
+            if prologue:
+                self.tables.update(dict.fromkeys(gate.PROLOGUE_TABLES, {"1": {}}))
+            with self.subTest(prologue=prologue):
                 self.path = self.root / f"slot-{prologue}.json"
                 db = self.reopen()
                 db.offer_character()
@@ -134,7 +142,7 @@ class GateStorageTest(unittest.TestCase):
         prior = self.root / "prior.json"
         GameProfile.recover_to(self.path, prior)
         self.assertEqual(prior.read_bytes(), original)
-        receiver = SimpleNamespace(avatar=held, avatar_id=1, set_props=Mock())
+        receiver = self.session(held)
         for number in (8, 2, 8):
             self.gate.GateSession.cs_Guide__RecordGuidanceProgress(receiver, None, number)
         self.gate.GateSession.cs_Season__SetShowedSeason(receiver, None)
@@ -147,7 +155,7 @@ class GateStorageTest(unittest.TestCase):
         self.assertEqual(db.data["extra"], [7, False])
         self.assertEqual(db.profile.roles(), (FIRST, SECOND))
 
-    def test_attribute_keys_round_trip_but_ambiguous_or_unrelated_maps_fail_closed(self):
+    def test_attribute_keys_round_trip_as_text_and_ambiguous_keys_fail_closed(self):
         db = self.gate.DB
         db.add_avatar(dict(roleid=FIRST, name="old"))
         role = db.avatars()[FIRST]
@@ -158,13 +166,21 @@ class GateStorageTest(unittest.TestCase):
         self.assertEqual(role["artifacts"]["a"]["randAttr"], {"17": 4})
         self.assertEqual(role["mods"]["b"]["attr"], {"18": 5})
         before = self.path.read_bytes()
-        for invalid in ({"mods": {"b": {"attr": {18: 3, "18": 2}}}},
-                        {"mods": {"b": {"attr": {True: 3}}}}, {"unrelated": {7: 8}}):
-            role.update(invalid)
-            with self.assertRaises(InvalidSave):
-                db.save()
-            self.assertEqual(self.path.read_bytes(), before)
-            self.assertEqual(role["mods"]["b"]["attr"], {"18": 5})
+        for invalid in ({"mods": {"b": {"attr": {18: 3, "18": 2}}}}, {"mods": {"b": {"attr": {True: 3}}}},
+                        {"unrelated": {7: 8, "7": 9}}, {"unrelated": {True: 8}}, {"unrelated": {(7, 8): 9}}):
+            with self.subTest(invalid=invalid):
+                role.update(invalid)
+                with self.assertRaises(InvalidSave):
+                    db.save()
+                self.assertEqual(self.path.read_bytes(), before)
+                self.assertEqual(role["mods"]["b"]["attr"], {"18": 5})
+                self.assertNotIn("unrelated", role)
+        # A number as a key in any other map is saved as text, as json.dump wrote it for the handlers
+        # (gate._plain). The character in memory has the same key at once, so that a restart changes nothing.
+        role["unrelated"] = {7: 8}
+        self.assertTrue(db.save())
+        self.assertEqual(role["unrelated"], {"7": 8})
+        self.assertEqual(self.reopen().avatars()[FIRST]["unrelated"], {"7": 8})
 
     def test_equivalent_integer_attributes_cannot_poison_the_next_transaction(self):
         db = self.gate.DB
@@ -184,16 +200,12 @@ class GateStorageTest(unittest.TestCase):
         db = self.gate.DB
         db.add_avatar(dict(roleid=FIRST, name="one", teamLevel=2, teamExp=13,
                            pub_info={"teamLevel": 2}))
-        receiver = SimpleNamespace(avatar=db.avatars()[FIRST], avatar_id=1,
-                                   set_props=Mock(), combat=Mock())
+        receiver = self.session(db.avatars()[FIRST])
         self.assertTrue(db.award_team_xp(FIRST, "first", 90))
         self.assertEqual((receiver.avatar["teamLevel"], receiver.avatar["teamExp"]), (3, 3))
-        rewards = self.gate.rewards
-        levels = {i: {"exp": 100} for i in range(1, 6)}
-        with patch.object(rewards, "team_levels", return_value=levels), \
-                patch.object(rewards, "reward_level", return_value=1):
-            rewards.Rewards(receiver).team_xp(105)
-            db.save()
+        self.team_levels({i: {"exp": 100} for i in range(1, 6)})
+        receiver.rewards.team_xp(105)
+        db.save()
         db = self.reopen()
         self.assertFalse(db.award_team_xp(FIRST, "first", 999))
         saved = db.avatars()[FIRST]
@@ -203,26 +215,45 @@ class GateStorageTest(unittest.TestCase):
 
     def test_quest_completion_keeps_the_last_active_step_and_undoes_a_failed_write(self):
         gate = self.gate
+        self.tables["taskData_42"] = {"TaskData": {}, "StartNodeID": "sample", "NodeData": {
+            "sample": {"Type": "TaskClientNode", "Param": {"idx": 2}, "Output": {}}}}
         gate.DB.add_avatar(dict(roleid=FIRST, login_step=30,
                                 quests={"42": {"node": "sample", "count": 2, "done": [1]}}))
-        receiver = SimpleNamespace(avatar=gate.DB.avatars()[FIRST], avatar_id=1, set_attr=Mock(),
-                                   set_props=Mock(), log=Mock())
-        quests = receiver.quests = gate.quests.Quests(receiver)
-        with patch.object(gate.quests, "script", return_value={"TaskData": {}, "NodeData": {"sample": {}}}):
-            gate.GateSession.cs_Task__SetTopTask(receiver, None, 42)
-            saved = self.path.read_bytes()
-            with patch.object(os, "replace", side_effect=OSError("interrupted")), self.assertRaises(OSError):
-                quests.complete(42)
-            receiver.set_attr.assert_not_called()
-            self.assertEqual(self.path.read_bytes(), saved)
-            self.assertEqual(quests.active()["42"]["count"], 2)
-            self.assertEqual(receiver.avatar["topTask"], 42)
+        receiver = self.session(gate.DB.avatars()[FIRST])
+        quests = receiver.quests
+        gate.GateSession.cs_Task__SetTopTask(receiver, None, 42)
+        saved = self.path.read_bytes()
+        self.assertEqual(json.loads(saved)["avatars"][FIRST]["topTask"], 42)
+        told = list(receiver.sent)
+        with patch.object(os, "replace", side_effect=OSError("interrupted")), self.assertRaises(OSError):
             quests.complete(42)
+        self.assertEqual(receiver.sent, told)  # the client hears nothing of a completion that is not saved
+        self.assertEqual(self.path.read_bytes(), saved)
+        self.assertEqual(quests.active()["42"], {"node": "sample", "count": 2, "done": [1]})
+        self.assertEqual(receiver.avatar["topTask"], 42)
+        self.assertNotIn("questsDone", receiver.avatar)
+
+        # Every state that reaches the file has the quest either at its step or done, never neither
+        states, replace = [], os.replace
+
+        def watched(source, target):
+            replace(source, target)
+            if Path(target) == self.path:
+                states.append(self.path.read_bytes())
+
+        with patch.object(os, "replace", side_effect=watched):
+            quests.complete(42)
+        self.assertEqual(receiver.calls("Task.TaskSuccess"), [(42,)])
+        first = json.loads(states[0])["avatars"][FIRST]
+        self.assertEqual((first["questsDone"], first["quests"]), ({"42": 1}, {}))
+        self.assertNotIn("topTask", first)
+        # then the player follows no quest (Quests.track(0)), which is a save of its own
+        self.assertEqual([json.loads(state)["avatars"][FIRST] for state in states[1:]], [dict(first, topTask=0)])
+        self.assertEqual(Path(str(self.path) + ".previous").read_bytes(), states[0])
         db = self.reopen()
         self.assertEqual(db.avatars()[FIRST]["questsDone"], {"42": 1})
         self.assertFalse(db.avatars()[FIRST]["quests"])
-        self.assertNotIn("topTask", db.avatars()[FIRST])
-        self.assertEqual(Path(str(self.path) + ".previous").read_bytes(), saved)
+        self.assertFalse(db.avatars()[FIRST].get("topTask"))
 
     def test_invalid_existing_totals_are_never_repriced_on_first_shared_credit(self):
         for value in (True, -1, 105):
@@ -263,31 +294,35 @@ class GateStorageTest(unittest.TestCase):
         self.assertEqual(self.reopen().avatars()[FIRST]["teamExp"], 5)
 
     def test_native_reward_survives_a_different_level_cost_or_missing_next_row(self):
-        rewards = self.gate.rewards
         for key, levels in (("priced", {1: {"exp": 200}, 2: {}}), ("last", {1: {}}), ("unknown", {})):
             with self.subTest(key=key):
                 self.path = self.root / f"{key}.json"
+                self.team_levels({})
                 db = self.reopen()
                 db.add_avatar(dict(roleid=FIRST))
                 self.assertTrue(db.award_team_xp(FIRST, "earlier", 90))
                 old = self.path.read_bytes()
-                receiver = SimpleNamespace(avatar=db.avatars()[FIRST], avatar_id=1,
-                                           set_props=Mock(), combat=Mock())
-                with patch.object(rewards, "team_levels", return_value=levels):
-                    rewards.Rewards(receiver).team_xp(20)
-                    db.save()
+                receiver = self.session(db.avatars()[FIRST])
+                self.team_levels(levels)
+                receiver.rewards.team_xp(20)
+                db.save()
                 self.assertEqual(Path(str(self.path) + ".previous").read_bytes(), old)
                 db = self.reopen()
                 self.assertFalse(db.award_team_xp(FIRST, "earlier", 90))
                 team = db.data["team_progress"][FIRST]
                 self.assertEqual(team["receipts"], {"earlier": 90})
-                self.assertEqual((db.avatars()[FIRST]["teamLevel"], db.avatars()[FIRST]["teamExp"], team["xp"]),
-                                 (1, 110, 110))
+                saved = db.avatars()[FIRST]
+                # Where there is no next level the XP is the season's (rewards.team_xp): all of it
+                # is somewhere, and the save and its journal agree
+                kept = (110, 0) if key == "priced" else (0, 110)
+                self.assertEqual((saved["teamLevel"], saved["teamExp"], team["xp"], saved["season"]["exp"]),
+                                 (1, kept[0], kept[0], kept[1]))
                 self.assertEqual(team["xp_per_level"], 200 if key == "priced" else None)
                 self.assertTrue(db.award_team_xp(FIRST, "next", 90))
                 restored = self.reopen().avatars()[FIRST]
-                expected = (2, 0) if key == "priced" else (1, 200)
+                expected = (2, 0) if key == "priced" else (1, 90)
                 self.assertEqual((restored["teamLevel"], restored["teamExp"]), expected)
+                self.assertEqual(restored["season"]["exp"], kept[1])
 
     def test_older_writer_cannot_silently_attach_an_untracked_character(self):
         db = self.gate.DB

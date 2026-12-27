@@ -61,6 +61,8 @@ dump/internal/com.netease.g108na/...      /data/data/com.netease.g108na (app sto
 `dump/internal` holds your login tokens. It is never needed for a pull request and must never be
 shared.
 
+`lightkeeper.exe` can do it: at its first start it asks for the APK and the data folder (`docs/launcher.md`).
+
 If the game is installed in **MuMu Player** (Windows), this does it for you, without root or adb:
 
 ```powershell
@@ -238,6 +240,15 @@ Then open a pull request against `KIexster/Project-Lightkeeper` `main` with:
 - the related issue.
 
 Keep commits small, with clear messages in English. Rebase on `upstream/main` if it moved.
+
+### License of your work
+
+The project is licensed under the [AGPL-3.0](LICENSE) with the additional permission in [`NOTICE.md`](NOTICE.md). By
+opening a pull request you agree that your contribution is licensed under those same terms, and you confirm that you
+have the right to license it that way. You keep the copyright of what you write.
+
+If you include code from another project, say so in the pull request, keep its copyright notice, and check that its
+license is compatible with the AGPL-3.0.
 
 ## 10. Getting help
 

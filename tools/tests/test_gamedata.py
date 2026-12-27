@@ -34,8 +34,11 @@ class GamedataTests(unittest.TestCase):
         self.assertEqual(len(all_names), len(set(all_names)), "Duplicate entries in TABLES")
         for live_name in mod.LIVE:
             self.assertIn(live_name, all_names)
-        for required in ("SpaceData", "VendorType", "VendorItem", "TargetListenData", "taskData_10001", "UPropertyPath"):
+        for required in ("SpaceData", "VendorType", "VendorItem", "TargetListenData", "UPropertyPath"):
             self.assertIn(required, all_names)
+        # The quest scripts are no longer one named table: livetable.py reads all of them.
+        self.assertEqual(mod.QUESTS, "Universal.UData.TaskFlowData.*")
+        self.assertNotIn("taskData_10001", all_names)
 
     def test_find_pid_uses_create_no_window_and_filters_rows(self):
         mod = load_gamedata()

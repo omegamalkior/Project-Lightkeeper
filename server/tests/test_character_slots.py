@@ -1,12 +1,11 @@
 """Offline slot changes with synthetic characters and weapon records. -A"""
 from copy import deepcopy
 from pathlib import Path
-import runpy
 import sys
 import tempfile
 from types import SimpleNamespace
 import unittest
-from unittest.mock import Mock, patch
+from unittest.mock import Mock
 
 SERVER = Path(__file__).resolve().parents[1]
 if str(SERVER) not in sys.path:
@@ -15,23 +14,20 @@ if str(SERVER) not in sys.path:
 from progress import Conflict
 from progress.game import CharacterStore, GameProfile
 
+from _session_fixture import make_session, serve_tables, use_loop, use_server
+
 
 class CharacterSlotTest(unittest.TestCase):
     def setUp(self):
+        self.gate = gate = use_server(self)
         spaces = {"1": {}, "2": {"NonCombatArea": True}}
-        tables = {"RoleData": {}, "ReliquaryData": {"41": {"weaponID": "special"}}, "SpaceData": spaces}
-        gate = SimpleNamespace(DB=SimpleNamespace(save=Mock()), DEFAULT_PREFAB=1,
-                               loadout=lambda uid, role: {"Backpack_weaponData": {},
-                                   "Role_roleData": {f"h{role}": {"equips": {}}}},
-                               weapon_record=lambda uid, weapon, now: {"weaponID": weapon})
-        with patch.dict(sys.modules, gate=gate, combat=SimpleNamespace(table=tables.__getitem__),
-                        abilities=SimpleNamespace(),
-                        rewards=SimpleNamespace(item_of=lambda saved, record: record["weaponID"])):
-            module = runpy.run_path(str(Path(__file__).resolve().parents[1] / "characters.py"))
-        self.gate = gate
-        self.db = gate.DB
+        serve_tables(self, gate, {"ReliquaryData": {"41": {"weaponID": "special"}}, "SpaceData": spaces,
+                                  "WeaponData": {uid: {"itemID": uid} for uid in "ABC"}})
+        use_loop(self)
+        # A store without transactions: the characters save through its save() then, and undo what a failed one left
+        self.db = gate.DB = SimpleNamespace(save=Mock())
         self.save = gate.DB.save
-        self.weapons = {uid: {"weaponID": uid.upper()} for uid in ("a", "b", "c")}
+        self.weapons = {uid: gate.weapon_record(uid, uid.upper(), 0) for uid in ("a", "b", "c")}
         self.view = {"Weapon_usingSlot": "energy", "Backpack_weaponData": self.weapons, "Role_roleData": {
             "h41": {"equips": {"kinetic": "a", "energy": "b"}},
             "h42": {"equips": {"kinetic": "c"}},
@@ -41,21 +37,22 @@ class CharacterSlotTest(unittest.TestCase):
         def update(me, path, value):
             target = self.view
             for key in path[:-1]:
-                target = target[key]
+                target = target.setdefault(key, {})
             if value is None:
                 target.pop(path[-1], None)
             else:
                 target[path[-1]] = value
 
+        # A real session of the server: every part that a change of character or weapon tells is there. What it would send
+        # goes into the view, as the client would keep it; its own handling of ammunition is a model of three lines
         self.drawn = []
-        self.actor = s = SimpleNamespace(
-            avatar_id=1, avatar={"roleid": "11", "role": "h41"}, weapons=self.weapons,
-            ammo={"energy": "b"}, slot="energy", spaceno=1, arrived=True,
-            abilities=SimpleNamespace(first=lambda *args: {}, leave=Mock(), become=Mock(), hold=Mock()),
-            combat=SimpleNamespace(recover=Mock()), quests=SimpleNamespace(event=Mock()),
-            set_attr=update, entity_call=Mock(),
-            set_props=lambda me, fields: self.view.update(fields),
-            arm=lambda: s.ammo.update(s.equipped), draw=lambda slot: self.drawn.append(s.ammo[slot]))
+        self.actor = s = make_session(gate, {"roleid": "11", "role": "h41"}, weapons=self.weapons,
+                                      ammo={"energy": "b"}, slot="energy", spaceno=1, arrived=True)
+        s.set_attr, s.set_props, s.entity_call = update, lambda me, fields: self.view.update(fields), Mock()
+        s.arm, s.draw = lambda: s.ammo.update(s.equipped), lambda slot: self.drawn.append(s.ammo[slot])
+        for part, names in ((s.abilities, ("leave", "become", "hold")), (s.quests, ("event",))):
+            for name in names:
+                setattr(part, name, Mock(wraps=getattr(part, name)))
 
         def take_weapon(slot, uid):
             s.equipped[slot] = uid, s.weapons[uid]["weaponID"]
@@ -65,9 +62,18 @@ class CharacterSlotTest(unittest.TestCase):
                     s.draw(slot)
 
         s.take = take_weapon
-        self.chars = module["Characters"](s)
+        self.chars = s.characters
         self.chars.role = "h41"
-        self.chars.ready(self.view)
+        self.chars.ready(self.view)  # the login (avatar_login): the characters first, then what the other parts know of them
+        self.view.update(**s.relics.props(self.view), **s.artifacts.login(), **s.wardrobe.props(self.view))
+
+    def log_in(self, store):
+        """The server's own store, with the player's character in it as a login leaves it: the parts have their records of
+        him, and all of it is saved."""
+        self.gate.DB = store
+        self.actor.avatar = store.avatars()["11"]
+        self.actor.relics.measure(tell=False)
+        store.save()
 
     def test_shorter_loadout_then_back(self):
         original = dict(self.view["Equip_weaponUid"])
@@ -128,7 +134,9 @@ class CharacterSlotTest(unittest.TestCase):
         self.chars.take("h42")
         self.assertEqual(self.view["Role_roleData"]["h41"]["equips"], {"kinetic": "a", "energy": "b"})
         self.assertEqual(self.view["Role_roleData"]["h42"]["equips"], {"kinetic": "c"})
-        self.assertEqual(self.actor.avatar, {"roleid": "11", "role": "h42"})
+        # only the choice is saved, no weapon moves to another card (the other parts keep records of their own in the avatar)
+        self.assertEqual((self.actor.avatar["roleid"], self.actor.avatar["role"]), ("11", "h42"))
+        self.assertNotIn("equips", self.actor.avatar)
 
     def test_current_and_unknown_characters_do_nothing(self):
         old = dict(self.view["Equip_weaponUid"])
@@ -214,13 +222,16 @@ class CharacterSlotTest(unittest.TestCase):
         self.assertEqual(self.view["Weapon_usingSlot"], "")
         self.assertEqual(self.drawn, [("b", "B")])
         self.assertEqual(self.actor.avatar["equips"], {"h43": {"kinetic": "a"}, "h41": {"kinetic": ""}})
-        self.save.assert_called_once()
+        # once for the weapons, before anybody is told, and once more for the highest Power that the character has had
+        # (Relics.measure)
+        self.assertEqual(self.save.call_count, 2)
         self.actor.quests.event.assert_called_once_with("ChangeEquip", itemID="A")
 
     def test_equip_transfer_last_weapon_leaves_active_unarmed_and_rearms_only_in_combat(self):
         self.chars.take("h42")
         self.drawn.clear()
         self.save.reset_mock()
+        self.actor.abilities.hold.reset_mock()  # the new character has taken his weapon into his hands
         self.actor.slot = self.view["Weapon_usingSlot"] = "kinetic"
         self.chars.equip("h43", "kinetic", "c")
         self.assertEqual(self.chars.equips["h42"], {})
@@ -284,10 +295,9 @@ class CharacterSlotTest(unittest.TestCase):
     def test_equip_persists_with_character_store_rejects_conflict_and_recovers_previous(self):
         with tempfile.TemporaryDirectory() as folder:
             disk = Path(folder) / "gate_db.json"
-            store = CharacterStore(disk)
+            store = self.gate.GateDb(str(disk))
             store.add_avatar({"roleid": "11", "role": "h41"})
-            self.gate.DB = store
-            self.actor.avatar = store.avatars()["11"]
+            self.log_in(store)
             self.actor.ammo = {"kinetic": ("a", "A"), "energy": ("b", "B")}
             self.actor.slot = self.view["Weapon_usingSlot"] = "kinetic"
             before = disk.read_bytes()
@@ -342,12 +352,11 @@ class CharacterSlotTest(unittest.TestCase):
     def test_switch_and_equip_succeed_when_profile_already_matches_disk(self):
         with tempfile.TemporaryDirectory() as folder:
             disk = Path(folder) / "gate_db.json"
-            store = CharacterStore(disk)
+            store = self.gate.GateDb(str(disk))
             store.add_avatar({"roleid": "11", "role": "h41",
                               "equips": {"h43": {"kinetic": "a"}, "h41": {"kinetic": ""}}})
             store.profile.transact("11", lambda d: (d.system("play").__setitem__("character", 41), True)[1])
-            self.gate.DB = store
-            self.actor.avatar = store.avatars()["11"]
+            self.log_in(store)
             # Simulates DRGATE_RELIQUARY=42 login when disk already holds role=h41, character=41.
             self.chars.role = "h42"
             self.chars.wear()

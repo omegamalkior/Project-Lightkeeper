@@ -1,18 +1,13 @@
 """Offline regression tests for PR #58 rewards integration (pay, use, unpacked, place, gear). Synthetic data only. -G"""
 from copy import deepcopy
-import importlib.util
 import itertools
-import json
-from pathlib import Path
-import sys
-from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
-SERVER = Path(__file__).resolve().parents[1]
+from _session_fixture import DiskStore, make_session, use_server
 
 
-def load_rewards(store, extra_tables=None):
+def synthetic_tables():
     tables = {
         "ItemData": {
             "11": {"itemType": 1},
@@ -49,7 +44,8 @@ def load_rewards(store, extra_tables=None):
         },
         "WeaponData": {"fixture": {"itemID": 12}},
         "WeaponLevelAttr": {"3": {"5": {}, "10": {}}},
-        "RoleTeamLevelData": {"1": {"exp": 10}, "2": {"exp": 50}},
+        # Level 3 only keeps level 2 from being the top one: XP above the top level goes to the season (its own save)
+        "RoleTeamLevelData": {"1": {"exp": 10}, "2": {"exp": 50}, "3": {"exp": 90}},
         "RewardControlData": {},
         "RewardDetail": {
             "choice_box": {
@@ -68,63 +64,38 @@ def load_rewards(store, extra_tables=None):
             "good_bundle": {"1": {"dropID": "13", "dropWeight": 3}},
         },
     }
-    if extra_tables:
-        tables.update(extra_tables)
-    ids = itertools.count(1)
-    gate = SimpleNamespace(
-        DB=store,
-        game_table=lambda k: tables.get(k, {}),
-        object_id=lambda: next(ids).to_bytes(4, "big"),
-        weapon_record=lambda uid, weapon, now: {"weaponID": weapon},
-    )
-    spec = importlib.util.spec_from_file_location("pr58_rewards_fixture", SERVER / "rewards.py")
-    module = importlib.util.module_from_spec(spec)
-    with patch.dict(sys.modules, gate=gate, combat=SimpleNamespace(table=gate.game_table)):
-        spec.loader.exec_module(module)
-    return module, tables
+    return tables
 
 
-class Store:
-    def __init__(self):
-        self.roles = {
-            "A": {
-                "teamExp": 8,
-                "items": {"13": 5, "16": 100, "20": 2, "21": 1},
-                "pub_info": {"teamLevel": 1},
-                "weapons": {"equipped": {"weaponID": "original"}},
-                "equips": {"one": {"slot": "equipped"}},
-            },
-            "B": {"teamExp": 3},
-        }
-        self.writes = 0
-        self.saved = json.dumps(self.roles)
-        self.interrupt = False
-
-    def save(self):
-        draft = json.dumps(self.roles)
-        if self.interrupt:
-            raise OSError("before replace")
-        self.saved = draft
-        self.writes += 1
+ROLES = {
+    "A": {
+        "roleid": "A",
+        "teamExp": 8,
+        "items": {"13": 5, "16": 100, "20": 2, "21": 1},
+        "pub_info": {"teamLevel": 1},
+        "weapons": {"equipped": {"weaponID": "original"}},
+        "equips": {"one": {"slot": "equipped"}},
+    },
+    "B": {"roleid": "B", "teamExp": 3},
+}
 
 
 class PR58RewardsTests(unittest.TestCase):
     def setUp(self):
-        self.store = Store()
-        self.module, self.tables = load_rewards(self.store)
-        self.notices = []
+        self.tables = synthetic_tables()
+        self.gate = gate = use_server(self, tables=self.tables)
+        import rewards
+
+        self.module = rewards
+        self.enterContext(patch.object(gate, "weapon_record", side_effect=lambda uid, weapon, now: {"weaponID": weapon}))
+        ids = itertools.count(1)
+        self.enterContext(patch.object(gate, "object_id", side_effect=lambda: next(ids).to_bytes(4, "big")))
+        self.store = DiskStore(self, gate, deepcopy(ROLES))
         self.refreshed = []
-        self.session = SimpleNamespace(
-            avatar=self.store.roles["A"],
-            avatar_id=b"A",
-            spaceno=100201,
-            set_attr=lambda *args: self.notices.append(("set_attr", *args)),
-            set_props=lambda *args: self.notices.append(("set_props", *args)),
-            entity_call=lambda *args, **kwargs: self.notices.append(("entity_call", *args)),
-            log=lambda *args: self.notices.append(("log", *args)),
-            combat=SimpleNamespace(props=lambda: self.refreshed.append(self.store.writes) or {"hp": 100.0}),
-        )
-        self.rewards = self.module.Rewards(self.session)
+        self.session = make_session(gate, self.store.roles["A"], spaceno=100201)
+        self.notices = self.session.sent
+        self.session.combat.props = lambda: self.refreshed.append(self.store.writes) or {"hp": 100.0}
+        self.rewards = self.session.rewards
         roles = {"one": {"equips": {}}}
         props = self.rewards.props({"Role_roleData": roles, "Backpack_weaponData": {}})
         self.session.weapons = props["Backpack_weaponData"]
@@ -152,10 +123,7 @@ class PR58RewardsTests(unittest.TestCase):
         self.assertEqual(self.notices, [])
 
         # Zero payment on an avatar without an items dict does not create one.
-        b_sess = SimpleNamespace(avatar=self.store.roles["B"], avatar_id=b"B",
-                                 set_attr=lambda *a: None, set_props=lambda *a: None,
-                                 entity_call=lambda *a, **k: None, log=lambda *a: None)
-        b_rew = self.module.Rewards(b_sess)
+        b_rew = make_session(self.gate, self.store.roles["B"], b"B").rewards
         self.assertTrue(b_rew.pay(16, 0))
         self.assertNotIn("items", self.store.roles["B"])
 
@@ -196,13 +164,13 @@ class PR58RewardsTests(unittest.TestCase):
         self.store.interrupt = False
         self.store.roles["B"]["teamExp"] += 1
         self.store.save()
-        self.assertEqual(json.loads(self.store.saved)["A"], before["A"])
+        self.assertEqual(self.store.disk()["A"], before["A"])
 
         # Retry succeeds in one save, deducts item 20 once, grants level-up XP once, orders notices cleanly.
         self.rewards.use(20, 1, {"index": {"3": 1}})
         self.assertEqual(self.store.writes, 2)
         self.assertEqual(self.refreshed, [2])
-        a = json.loads(self.store.saved)["A"]
+        a = self.store.disk()["A"]
         self.assertEqual(a["items"]["20"], 1)
         self.assertEqual((a["teamLevel"], a["teamExp"]), (2, 2))
         calls = [n[1] for n in self.notices if n[0] == "entity_call"]

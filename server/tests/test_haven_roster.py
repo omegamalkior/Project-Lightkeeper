@@ -1,9 +1,7 @@
 """Local lifecycle tests with synthetic views. No client or service is started."""
-import os
 from pathlib import Path
 import struct
 import sys
-import tempfile
 import time
 from types import SimpleNamespace
 import unittest
@@ -13,48 +11,64 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from haven_roster import Haven
 from progress.world import Checkpoints
 
+from _session_fixture import make_session, serve_tables, use_loop, use_server
+
+WATCHED = (("enemies", "leave", "leave"), ("rewards", "new_day", "rewards"), (None, "join_scripts", "scripts"),
+           ("quests", "prepare", "prepare"), (None, "show_people", "people"), ("enemies", "arrive", "enemies"),
+           ("combat", "arrive", "combat"), ("quests", "arrive", "quests"))
+
 
 class View:
-    """Supply only the state read by the current map-entry and arrival methods."""
+    """One player of the roster: a real session of the server (no transport) that enters maps and arrives, and what the
+    roster keeps on its player. The roster expects itself at ``player.haven``; a session has a part of that name already
+    (haven.Haven, the furniture of the place), so the roster's player is this object, which stands in front of the session:
+    ``space_id`` and ``filled`` are the session's own, and so is everything that is not set here."""
 
-    def __init__(self, gate_mod, roster, name, role, *, props=None, position=(5, 6, 7), enter=True):
-        self._gate = gate_mod
+    space_id = property(lambda self: self.session.space_id, lambda self, value: setattr(self.session, "space_id", value))
+    filled = property(lambda self: self.session.filled, lambda self, value: setattr(self.session, "filled", value))
+
+    def __init__(self, gate_mod, roster, name, role, *, props=None, position=(5, 6, 7), enter=True, avatar=None):
+        self.session = session = make_session(gate_mod, avatar, name.encode())
+        session.entity_call = self.entity_call
         self.haven, self.haven_member = roster, None
-        self.avatar_id = name
+        self.avatar_id, self.guids = name, {name: role}  # as the roster knows him
         self._haven_avatar = name, (dict(props) if props is not None
                                     else {"uid": role, "name": name, "unknown": "local"})
-        self.guids = {name: role}
         self.visible, self.events = {}, []
         self.after_hide = None
-        self.scripts, self.people = [], set()
-        self.filled = None
-        self.enemies = SimpleNamespace(leave=lambda: self.events.append("leave"),
-                                       arrive=lambda: self.events.append("enemies"))
-        self.rewards = SimpleNamespace(ground={}, new_day=lambda: self.events.append("rewards"))
-        self.combat = SimpleNamespace(arrive=lambda: self.events.append("combat"))
-        self.quests = SimpleNamespace(prepare=lambda: self.events.append("prepare"),
-                                      arrive=lambda: self.events.append("quests"))
+        for part, method, event in WATCHED:
+            self.watch(getattr(session, part) if part else session, method, event)
         if enter:
             self.enter(point=position)
 
+    def __getattr__(self, name):
+        if name == "session":
+            raise AttributeError(name)
+        return getattr(self.session, name)
+
+    def watch(self, part, method, event):
+        """Note each call of a step of the arrival, and let it happen."""
+        real = getattr(part, method)
+
+        def step(*args, **kwargs):
+            self.events.append(event)
+            if event == "people":  # what stands in the place now was put there for this place
+                self.session.in_space["marker"] = self.session.spaceno
+            return real(*args, **kwargs)
+        setattr(part, method, step)
+
     def enter(self, place=100101, point=(5, 6, 7)):
-        self._gate.GateSession.enter_space(self, place, point, 0.)
+        self.session.enter_space(place, point, 0.)
 
     def entity_call(self, name, *args, **kwargs):
+        self.session.sent.append(("entity_call", name, *args))
         if self.haven and name == "OnTeleportIn":
             self.haven.teleport(self, args)
 
     def arrive(self):
-        self._gate.GateSession.cs_Space__OnTeleportDone(self, self.avatar_id)
+        self.session.cs_Space__OnTeleportDone(self.session.avatar_id)
         if self.haven:
             self.haven.ready(self, self.avatar_id)
-
-    def join_scripts(self):
-        self.events.append("scripts")
-
-    def show_people(self):
-        self.in_space["marker"] = self.spaceno
-        self.events.append("people")
 
     def show_peer(self, member, space):
         if member.eid in self.visible or member.eid == self.avatar_id or space != self.space_id:
@@ -80,17 +94,10 @@ def tracker(profile):
 
 class TestRoster(unittest.TestCase):
     def setUp(self):
-        self.root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
-        self.enterContext(patch.dict(os.environ))
-        for key in list(os.environ):
-            if key.startswith(("DRGATE_", "LIGHTKEEPER_")):
-                del os.environ[key]
-        os.environ["DRGATE_DB"] = str(self.root / "unused.json")
-        self.enterContext(patch.dict(sys.modules))
-        for name in ("gate", "abilities", "characters", "combat", "enemies", "prologue", "quests", "rewards"):
-            sys.modules.pop(name, None)
-        import gate
-        self.gate = gate
+        self.gate = use_server(self)
+        self.root = self.db_path.parent
+        self.tables = serve_tables(self, self.gate, {})
+        use_loop(self)
         self.world = Haven("shared", lambda: 100)
         self.a, self.b = View(self.gate, self.world, "A", 1), View(self.gate, self.world, "B", 2)
         self.a.arrive()
@@ -106,7 +113,7 @@ class TestRoster(unittest.TestCase):
                 actor = View(self.gate, roster, "visitor", 3)
                 for step, count in enumerate((1, 1, 1, 2, 3, 4)):
                     if step == 2:
-                        self.gate.prologue.Prologue.teleport(actor, (9, 8, 7))
+                        actor.teleport((9, 8, 7))
                     elif step >= 3:
                         actor.enter(321 if step == 4 else 100101)
                     actor.arrive()
@@ -178,7 +185,7 @@ class TestRoster(unittest.TestCase):
     def test_reposition_preserves_visibility_and_ignores_old_movement(self):
         hides = []
         self.a.after_hide = lambda: hides.append("B")
-        self.gate.prologue.Prologue.teleport(self.b, (8, 10, 11))
+        self.b.teleport((8, 10, 11))
         self.assertEqual(self.a.visible, {"B": (5, 6, 7)})
         self.assertEqual(self.b.visible, {"A": (5, 6, 7)})
         self.assertFalse(self.world.observe(self.b.haven_member, (70, 2, 1), 50))
@@ -328,27 +335,15 @@ class TestRoster(unittest.TestCase):
             avatar = db.avatars()[key]
             saved = db.profile.read(key).system("world").get("positions", {}).get("100101")
             start = list(saved) if saved else [5, 6, 7]
-            actor = View(gate, world, name, role_num, enter=False)
-            actor.avatar = avatar
-            actor.ammo, actor.slot, actor.equipped = {}, "", {}
-            actor.abilities = SimpleNamespace(first=lambda *args: {}, leave=Mock(), become=Mock())
-            actor.combat = SimpleNamespace(arrive=lambda: actor.events.append("combat"), recover=Mock())
-            actor.quests = SimpleNamespace(prepare=lambda: actor.events.append("prepare"),
-                                           arrive=lambda: actor.events.append("quests"),
-                                           event=Mock())
-            actor.set_props = Mock()
-            actor.set_attr = Mock()
-            actor.arm = Mock()
-            actor.draw = Mock()
-            actor.log = Mock()
-            actor.take = Mock()
-            actor.enter_space = lambda sp, pos, yaw=0.0, ex=None: gate.GateSession.enter_space(actor, sp, pos, yaw, ex)
-            chars = gate.characters.Characters(actor)
+            actor = View(gate, world, name, role_num, enter=False, avatar=avatar)
+            session = actor.session
+            session.arm = Mock()
+            chars = session.characters  # as the login does it (avatar_login)
             props = chars.props(role_num, avatar.get("role", gate.characters.WOLF))
-            actor.weapons = props["Backpack_weaponData"]
+            session.weapons = props["Backpack_weaponData"]
             chars.ready(props)
+            props.update(**session.relics.props(props), **session.artifacts.login(), **session.wardrobe.props(props))
             props.update(uid=role_num, name=avatar["name"], localOnly="omit")
-            actor.characters = chars
             actor._haven_avatar = (name, props)
             actor._checkpoints = Checkpoints(db.profile, key, 100101, start)
             actor.enter(point=start)
@@ -360,8 +355,8 @@ class TestRoster(unittest.TestCase):
                     self.assertTrue(world.observe(actor.haven_member, point, serial + step))
                     actor._checkpoints.observe(point)
 
-        with (patch.object(gate.combat, "table", side_effect=lambda name: tables.get(name, {})),
-              patch.object(gate, "game_table", side_effect=lambda name: tables.get(name, {}))):
+        self.tables.update(tables)
+        with patch.object(gate.combat, "table", side_effect=lambda name: tables.get(name, {})):
             for leave_first in (True, False):
                 with self.subTest(leave_first=leave_first):
                     path = self.root / f"combined-{leave_first}.json"
@@ -387,7 +382,7 @@ class TestRoster(unittest.TestCase):
                     self.assertEqual(a.visible, {"B": (5, 6, 7)})
 
                     # Invalid fast-travel pin (#35) leaves Haven membership untouched.
-                    gate.GateSession.cs_Map__InteractPin(b, b.avatar_id, "bad_pin")
+                    b.session.cs_Map__InteractPin(b.session.avatar_id, "bad_pin")
                     self.assertEqual(a.visible, {"B": (5, 6, 7)})
 
                     # Rejected selection save keeps current selection and Haven visibility intact.

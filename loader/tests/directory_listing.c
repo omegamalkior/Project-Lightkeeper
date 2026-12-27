@@ -14,6 +14,14 @@ static int last_error, failures;
 int *shim_errno_ptr(void) { return &last_error; }
 void log_msg(int level, const char *tag, const char *fmt, ...) {}
 
+// --perf is off and no file is followed by the read-ahead (prefetch.c).
+bool g_perf;
+int64_t perf_now(void) { abort(); }
+void perf_end_(enum perf_kind k, int64_t start, int64_t bytes) { abort(); }
+int prefetch_track(const wchar_t *path, HANDLE h) { return 0; }
+void prefetch_before(int file, int64_t offset, int64_t bytes) { if (file) abort(); }
+void prefetch_used(int file, int64_t offset, int64_t bytes) { if (file) abort(); }
+
 // Dependencies of unrelated filesystem entry points must never be called.
 int elf_count(void) { abort(); }
 struct elf_lib *elf_get(int i) { abort(); }

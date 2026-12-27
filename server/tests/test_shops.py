@@ -4,9 +4,10 @@ import os
 from pathlib import Path
 import sys
 import tempfile
-from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
+
+from _gate_fixture import forget_server_modules, wire_free_session
 
 
 def make_tables():
@@ -75,9 +76,7 @@ class ShopsTests(unittest.TestCase):
         self.enterContext(patch.dict(os.environ, DRGATE_DB=str(self.save)))
         self.enterContext(patch.object(sys, "path", [str(Path(__file__).resolve().parents[1]), *sys.path]))
         self.enterContext(patch.dict(sys.modules))
-        for name in ("gate", "abilities", "characters", "combat", "enemies", "prologue", "quests", "rewards", "shops",
-                     "fishing", "fishing_inventory"):
-            sys.modules.pop(name, None)
+        forget_server_modules()
         import gate
         import rewards
         import shops
@@ -101,22 +100,13 @@ class ShopsTests(unittest.TestCase):
             fn.cache_clear()
 
     def make_session(self):
-        notices = []
+        # A real session: the purchase runs through upstream's parts (season rank, triumphs, quests) as in the game.
         avatar = self.gate.DB.avatars()["1000000001"]
-        session = SimpleNamespace(
-            avatar=avatar,
-            avatar_id=b"1000000001",
-            weapons={},
-            set_attr=lambda *a: notices.append(("set_attr", a)),
-            set_props=lambda *a: notices.append(("set_props", a)),
-            entity_call=lambda *a, **k: notices.append(("entity_call", a)),
-            log=lambda *a: notices.append(("log", a)),
-            combat=SimpleNamespace(props=lambda: {}),
-        )
-        session.rewards = self.rewards.Rewards(session)
+        session = wire_free_session(self.gate, avatar, b"1000000001")
+        notices = session.sent
+        session.log = lambda *a: notices.append(("log", a))
         props = session.rewards.props({"Role_roleData": {}, "Backpack_weaponData": {}})
         session.weapons = props["Backpack_weaponData"]
-        session.shops = self.shops.Shops(session)
         return session, notices
 
     def test_successful_wallet_and_material_purchases_persist_and_order_notices(self):
@@ -308,14 +298,41 @@ class ShopsTests(unittest.TestCase):
             session.shops.buy(200, 20001, 1)
         self.assertEqual(self.gate.GateDb(self.save).avatars()["1000000001"]["bought"]["20001"][0], 1)
 
-    def test_fishing_split_ledger_guard_blocks_double_makeshift_after_shop_buy(self):
+    def test_fishing_bait_has_one_ledger_the_shop_sells_and_the_pond_uses(self):
+        """The fork's own FishingShop (a second purchase ledger that had to be guarded against the shop's) went with
+        upstream's fishing.py. What it protected still has to hold: bait is sold once, counted once, and the pond
+        takes it from the stack the shop filled."""
         import fishing
-        import fishing_inventory as inv
-        session, _ = self.make_session()
+        self.assertFalse(hasattr(fishing, "FishingShop"))
+        session, notices = self.make_session()
         session.shops.buy(110, 11020, 2)
-        reopened = self.gate.GateDb(self.save)
-        with self.assertRaisesRegex(ValueError, "Conflicting shop purchase ledger"):
-            fishing.FishingShop().buy_makeshift(inv.RewardStacks(reopened), "1000000001", "r1", 1, 1)
+        saved = self.gate.GateDb(self.save).avatars()["1000000001"]
+        self.assertEqual(saved["items"]["5810001"], 10)
+        self.assertEqual(saved["items"]["2500017"], 10)
+        self.assertEqual(saved["bought"], {"11020": [2, self.shops.period(self.shops.WEEK)]})
+        self.assertNotIn("bait", saved.get("fishing", {}))  # no second count of what he bought
+
+        # The weekly limit of the offer is the only limit, and it holds.
+        before = self.save.read_bytes()
+        notices.clear()
+        session.shops.buy(110, 11020, 1)
+        self.assertEqual(self.save.read_bytes(), before)
+        self.assertEqual(notices, [("entity_call", ("ShopVendor.BuyResult", 110, 11020, 1, False, 0))])
+
+        # upstream's pond uses the bought stack, one bait for a catch, and lets go of the bait when it runs out
+        pond = session.fishing
+        pond.saved["bait"] = 5810001
+        pond.use_bait(True)
+        self.assertEqual(session.avatar["items"]["5810001"], 9)
+        self.assertEqual(session.rewards.bags[self.rewards.BAGS[40]][5810001], 9)
+        self.assertEqual(pond.saved["bait"], 5810001)
+        for _ in range(9):
+            pond.use_bait(True)
+        self.assertNotIn("5810001", session.avatar["items"])
+        self.assertEqual(pond.saved["bait"], 0)
+        pond.saved["bait"] = 5810001
+        pond.use_bait(True)  # nothing left: no negative stack
+        self.assertNotIn("5810001", session.avatar["items"])
 
     def test_bought_skips_malformed_saved_entries_and_handles_rollover(self):
         session, _ = self.make_session()

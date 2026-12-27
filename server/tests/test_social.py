@@ -8,7 +8,7 @@ from pathlib import Path
 
 SERVER = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(SERVER))
-import social
+import social_state as social
 
 
 class SocialTests(unittest.TestCase):
@@ -80,7 +80,7 @@ class SocialTests(unittest.TestCase):
 
     def cli(self, *args):
         output = subprocess.check_output(
-            [sys.executable, "-I", "-B", str(SERVER / "social.py"), "--db", str(self.db), *args],
+            [sys.executable, "-I", "-B", str(SERVER / "social_state.py"), "--db", str(self.db), *args],
             creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
         return json.loads(output)
 

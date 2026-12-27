@@ -7,6 +7,60 @@ from unittest.mock import patch
 import verify
 
 
+class TestListTests(unittest.TestCase):
+    """A made-up workflow and made-up files, then the real ones."""
+    workflow = """
+          $tests = @('one_test','two_test')
+          python -I -B loader/tests/three.py build/drloader.exe
+          python -E -s -B -m unittest tools.test_four
+          python -I -B -m unittest discover -s tools -p test_five.py
+          cmake --build build --target six_test
+    """
+    files = ["loader/tests/gpu_test.cpp", "loader/tests/one_test.c", "loader/tests/six_test.c", "loader/tests/three.py",
+             "loader/tests/two_test.c", "tools/sub/test_five.py", "tools/test_four.py"]
+    not_run = {"loader/tests/gpu_test.cpp": "needs a card"}
+
+    def check(self, files=None, workflow=None, not_run=None):
+        with contextlib.redirect_stdout(io.StringIO()):
+            verify.check_tests(self.files if files is None else files, workflow or self.workflow,
+                               self.not_run if not_run is None else not_run)
+
+    def test_every_way_to_name_a_test(self):
+        self.check()
+
+    def test_new_file_must_be_wired_or_have_a_reason(self):
+        for new in ("loader/tests/seven_test.c", "loader/tests/seven_test.cpp", "tools/test_seven.py"):
+            with self.subTest(new=new):
+                with self.assertRaises(ValueError):
+                    self.check(sorted(self.files + [new]))
+                self.check(sorted(self.files + [new]), not_run={**self.not_run, new: "a reason"})
+
+    def test_part_of_another_name_does_not_count(self):
+        # one_test is in the workflow, e_test and test_fo are only parts of names there.
+        for new in ("loader/tests/e_test.c", "tools/test_fo.py"):
+            with self.subTest(new=new), self.assertRaises(ValueError):
+                self.check(sorted(self.files + [new]))
+
+    def test_reason_for_a_file_that_is_gone_or_run(self):
+        for path in ("loader/tests/removed_test.c", "loader/tests/one_test.c"):
+            with self.subTest(path=path), self.assertRaises(ValueError):
+                self.check(not_run={**self.not_run, path: "a reason"})
+
+    def test_workflow_names_a_test_that_is_gone(self):
+        for path in ("loader/tests/two_test.c", "loader/tests/three.py"):
+            with self.subTest(path=path), self.assertRaises(ValueError):
+                self.check([name for name in self.files if name != path])
+        for workflow in (self.workflow.replace("'two_test'", "'one_test'"), self.workflow.replace("$tests", "$other")):
+            with self.subTest(workflow=workflow), self.assertRaises(ValueError):
+                self.check(workflow=workflow)
+
+    def test_this_repository(self):
+        files = verify.test_files(verify.ROOT)
+        self.assertIn("loader/tests/libc_test.c", files)
+        self.assertNotIn("tools/ci/test_verify.py", files)
+        self.check(files, verify.WORKFLOW.read_text(encoding="utf-8"), verify.NOT_RUN)
+
+
 class RevisionTests(unittest.TestCase):
     """Only fixture refs are used here."""
     ref = "refs/heads/main"

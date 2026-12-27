@@ -1,23 +1,16 @@
 """Offline regression checks for PR #58 inventory bags, Item.UseItem, wardrobe/duel, and gear(). -G"""
 from copy import deepcopy
-import importlib.util
 import itertools
 import os
-from pathlib import Path
-import sys
-import tempfile
-from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
-SERVER = Path(__file__).resolve().parents[1]
-if str(SERVER) not in sys.path:
-    sys.path.insert(0, str(SERVER))
+from _session_fixture import make_session, use_server
 
 from progress.game import CharacterStore
 
 
-def load_rewards(db, *, weapon_levels=None):
+def synthetic_tables():
     tables = {
         "ItemData": {
             "100": {"itemType": 10},  # glimmer wallet
@@ -51,7 +44,7 @@ def load_rewards(db, *, weapon_levels=None):
             "unsupported": {"bagType": 999},
         },
         "WeaponData": {"w_shop": {"itemID": 300, "energyType": 1}},
-        "WeaponLevelAttr": {"3": weapon_levels if weapon_levels is not None else {"1": {}, "10": {}, "20": {}}},
+        "WeaponLevelAttr": {"3": {"1": {}, "10": {}, "20": {}}},
         "RoleTeamLevelData": {"1": {"exp": 100}, "15": {"exp": 500}},
         "RewardDetail": {
             "choice_box": {
@@ -69,25 +62,23 @@ def load_rewards(db, *, weapon_levels=None):
         },
         "RewardControlData": {},
     }
-    ids = itertools.count(1)
-    gate_stub = SimpleNamespace(
-        DB=db,
-        game_table=lambda key: tables.get(key, {}),
-        object_id=lambda: next(ids).to_bytes(4, "big"),
-        weapon_record=lambda uid, weapon, now: {"uid": uid, "weaponID": weapon, "level": 1, "isNew": 0},
-    )
-    spec = importlib.util.spec_from_file_location("pr58_rewards", SERVER / "rewards.py")
-    mod = importlib.util.module_from_spec(spec)
-    with patch.dict(sys.modules, gate=gate_stub, combat=SimpleNamespace(table=gate_stub.game_table)):
-        spec.loader.exec_module(mod)
-    return mod
+    return tables
 
 
 class InventoryPR58Test(unittest.TestCase):
     def setUp(self):
-        self.root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
-        self.path = self.root / "characters.json"
-        self.db = CharacterStore(self.path)
+        self.tables = synthetic_tables()
+        self.gate = gate = use_server(self, tables=self.tables)
+        import rewards
+
+        self.mod = rewards
+        self.path = self.db_path
+        ids = itertools.count(1)
+        self.enterContext(patch.object(gate, "object_id", side_effect=lambda: next(ids).to_bytes(4, "big")))
+        self.enterContext(patch.object(
+            gate, "weapon_record",
+            side_effect=lambda uid, weapon, now: {"uid": uid, "weaponID": weapon, "level": 1, "isNew": 0}))
+        self.db = gate.DB = gate.GateDb(str(self.path))
         self.db.add_avatar({
             "roleid": "11",
             "name": "Hero",
@@ -95,37 +86,23 @@ class InventoryPR58Test(unittest.TestCase):
             "items": {"100": 50, "200": 2, "201": 1},
             "wardrobe": {"400": 1700000000, "99999": 1700000001},  # includes unknown ID 99999
         })
-        self.mod = load_rewards(self.db)
         self.open_session()
 
-    def open_session(self, db=None, mod=None):
-        if db is not None:
-            self.db = db
-        if mod is not None:
-            self.mod = mod
-        self.notices = []
-        self.logs = []
-        avatar = self.db.avatars()["11"]
-        session = SimpleNamespace(
-            avatar_id=b"me",
-            avatar=avatar,
-            weapons={},
-            spaceno=100201,
-            set_attr=lambda *args: self.notices.append(("set_attr", args)),
-            set_props=lambda *args: self.notices.append(("set_props", args)),
-            entity_call=lambda *args, **kw: self.notices.append(("entity_call", args)),
-            log=lambda msg: self.logs.append(msg),
-            combat=SimpleNamespace(props=lambda: {}),
-        )
-        rw = self.mod.Rewards(session)
+    def open_session(self):
+        session = make_session(self.gate, self.db.avatars()["11"], b"me", spaceno=100201)
+        rw = session.rewards
         props = rw.props({"Backpack_weaponData": {}, "Role_roleData": {}})
         session.weapons = props["Backpack_weaponData"]
         self.session = session
         self.rewards = rw
         self.props = props
-        self.notices.clear()
-        self.logs.clear()
+        session.sent.clear()
         return props
+
+    @property
+    def notices(self):
+        """What the client was told (the server's own log lines are not part of it)."""
+        return [entry for entry in self.session.sent if entry[0] != "log"]
 
     def test_props_loads_sticker_bag_and_skips_unknown_wardrobe_id(self):
         self.assertIn("Backpack_bagSticker", self.props)
@@ -166,7 +143,7 @@ class InventoryPR58Test(unittest.TestCase):
 
         # Retry succeeds atomically and survives reopen!
         self.rewards.use(200, 1, {"index": {"1": 1}})
-        self.assertTrue(any(k == "entity_call" and a[0] == "Item.OnUseItem" for k, a in self.notices))
+        self.assertTrue(self.session.calls("Item.OnUseItem"))
         reopened = CharacterStore(self.path).avatars()["11"]
         self.assertEqual(reopened["items"]["200"], 1)
         self.assertEqual(reopened["items"]["110"], 2)
@@ -186,13 +163,13 @@ class InventoryPR58Test(unittest.TestCase):
         self.assertEqual(levels, [10, 10, 20])
 
         # Higher-only table uses lowest valid table level; empty table falls back to 1; new_weapon(None) -> 1.
-        mod_high = load_rewards(self.db, weapon_levels={"50": {}})
-        self.open_session(mod=mod_high)
+        self.tables["WeaponLevelAttr"]["3"] = {"50": {}}
+        self.open_session()
         self.assertEqual(self.rewards.gear(), 50)
-        mod_empty = load_rewards(self.db, weapon_levels={})
-        self.open_session(mod=mod_empty)
+        self.tables["WeaponLevelAttr"]["3"] = {}
+        self.open_session()
         self.assertEqual(self.rewards.gear(), 1)
-        self.assertEqual(mod_empty.new_weapon(300, None)["level"], 1)
+        self.assertEqual(self.mod.new_weapon(300, None)["level"], 1)
 
     def test_pay_rejects_negative_and_unknown_bag_and_wardrobe_rolls_back(self):
         self.assertFalse(self.rewards.pay(100, -5))
@@ -206,7 +183,7 @@ class InventoryPR58Test(unittest.TestCase):
         self.assertNotIn("403", self.session.avatar["wardrobe"])
 
         # Failed save during wardrobe/duel grant rolls back avatar["wardrobe"] cleanly!
-        self.notices.clear()
+        self.session.sent.clear()
         before = self.path.read_bytes()
         with patch.object(os, "replace", side_effect=OSError("disk full")):
             with self.assertRaises(OSError):

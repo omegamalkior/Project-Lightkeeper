@@ -1,4 +1,4 @@
-"""Build an isolated Windows loader with no waveOut imports and test its real CLI. -AA"""
+"""Build an isolated Windows loader that cannot reach a sound device and test its real CLI. -AA"""
 
 import argparse
 import os
@@ -11,6 +11,29 @@ import tempfile
 
 # Compile the production player and self-test. An attempt to open a device
 # exits with a unique status, even on machines that have no audio hardware.
+#
+# Game audio: src/audio_out.c (WASAPI) is taken out of the test build and this
+# file is linked in its place, so the real backend is not in the binary at all.
+# It includes the real header: a changed interface stops the build.
+BACKEND = r"""
+#include "@HEADER@"
+#include <stdio.h>
+#include <stdlib.h>
+audio_out *audio_out_open(const WAVEFORMATEX *format, HANDLE ready) {
+    fputs("mock audio_out_open\n", stderr);
+    exit(86);
+}
+void audio_out_close(audio_out *a) { if (a) exit(87); }
+int audio_out_room(audio_out *a, uint32_t *queued) { exit(87); }
+bool audio_out_write(audio_out *a, const void *data, uint32_t frames) { exit(87); }
+bool audio_out_start(audio_out *a) { exit(87); }
+bool audio_out_pause(audio_out *a) { exit(87); }
+bool audio_out_flush(audio_out *a) { exit(87); }
+"""
+# A message that only the real backend has. It must exist in its source and not in the test binary.
+REAL_BACKEND = b"audio: WASAPI output"
+
+# Movie audio: src/video_player.c still plays through waveOut. Each call is replaced.
 GUARD = r"""
 #include <windows.h>
 #include <mmsystem.h>
@@ -49,20 +72,40 @@ def execute(args, cwd, timeout=180):
                           creationflags=subprocess.CREATE_NO_WINDOW)
 
 
-def check_backend(exe, clang, scratch, marker):
+def check_backend(exe, clang, scratch, marker, absent=None):
     imports = execute([clang.with_name("llvm-readobj.exe"), "--coff-imports", exe], scratch)
     if imports.returncode or "Import {" not in imports.stdout or "waveout" in imports.stdout.lower():
         raise RuntimeError("Cannot confirm that the test binary excludes waveOut imports")
-    if marker not in exe.read_bytes():
+    data = exe.read_bytes()
+    if marker not in data:
         raise RuntimeError("The audio device guard was not linked")
+    if absent and absent in data:
+        raise RuntimeError("The real sound backend is in the test binary")
 
 
 def build(loader, scratch, clang):
     guard = scratch / "no_device.h"
     guard.write_text(GUARD, encoding="ascii")
+    real = loader / "src/audio_out.c"
+    if REAL_BACKEND not in real.read_bytes():
+        raise RuntimeError("src/audio_out.c no longer has the message this test looks for")
+    backend = scratch / "no_device.c"
+    backend.write_text(BACKEND.replace("@HEADER@", (loader / "src/audio_out.h").as_posix()), encoding="utf-8")
     hook = scratch / "test.cmake"
-    hook.write_text('set_property(SOURCE src/audio_sl.c src/video_player.c APPEND PROPERTY COMPILE_OPTIONS '
-                    '"-include" "${CMAKE_CURRENT_LIST_DIR}/no_device.h")\n', encoding="ascii")
+    hook.write_text(
+        'set_property(SOURCE src/video_player.c APPEND PROPERTY COMPILE_OPTIONS '
+        '"-include" "${CMAKE_CURRENT_LIST_DIR}/no_device.h")\n'
+        # After CMakeLists.txt has listed the sources: swap the backend, or stop if it is not there to swap.
+        'function(audio_startup_swap_backend)\n'
+        '  get_target_property(sources drloader SOURCES)\n'
+        '  if(NOT "src/audio_out.c" IN_LIST sources)\n'
+        '    message(FATAL_ERROR "src/audio_out.c is not a source of drloader")\n'
+        '  endif()\n'
+        '  list(REMOVE_ITEM sources src/audio_out.c)\n'
+        f'  list(APPEND sources "{backend.as_posix()}")\n'
+        '  set_property(TARGET drloader PROPERTY SOURCES "${sources}")\n'
+        'endfunction()\n'
+        'cmake_language(DEFER CALL audio_startup_swap_backend)\n', encoding="utf-8")
     for args in (["cmake", "-S", loader, "-B", scratch, "-G", "Ninja",
                   f"-DCMAKE_C_COMPILER={clang}", f"-DCMAKE_ASM_COMPILER={clang}",
                   f"-DCMAKE_PROJECT_INCLUDE={hook.as_posix()}"],
@@ -71,7 +114,7 @@ def build(loader, scratch, clang):
         if step.returncode:
             raise RuntimeError(step.stdout)
     exe = scratch / "drloader.exe"
-    check_backend(exe, clang, scratch, b"mock waveOutOpen")
+    check_backend(exe, clang, scratch, b"mock audio_out_open", REAL_BACKEND)
     return exe
 
 
@@ -108,7 +151,7 @@ def test(exe, cwd):
     for args, expected in cases:
         run = execute([exe, *args], cwd, 15)
         output = run.stdout
-        ok = run.returncode == expected and ("mock waveOutOpen" in output) == (expected == 86)
+        ok = run.returncode == expected and ("mock audio_out_open" in output) == (expected == 86)
         if expected == 0:
             ok = ok and "(silent)" in output and "silently processing" in output and bool(re.search(
                 r"(?m)^\s*\d+\.\d+ I .*audio test: OK,", output))

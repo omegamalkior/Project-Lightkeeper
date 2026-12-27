@@ -133,4 +133,4 @@ def main():
         print(f'{len(short)} more are too large for this dump, make a new one: {" ".join(sorted(short))}', file=sys.stderr)
 
 
-main()
+if __name__ == '__main__': main()  # livetable.py reads the same format out of the running game

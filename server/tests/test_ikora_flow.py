@@ -1,12 +1,13 @@
 """Synthetic fixtures only. No server, game, player profile or save files. -AA"""
 from copy import deepcopy
 import json
+import os
 from pathlib import Path
-import runpy
 import sys
-from types import SimpleNamespace as Row
 import unittest
-from unittest.mock import Mock, patch
+from unittest.mock import patch
+
+from _session_fixture import make_session, serve_tables, use_loop, use_server
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from ikora_flow import (active_step, arrival_target, chapter_review, join_bundle,
@@ -536,38 +537,50 @@ class RewardTests(unittest.TestCase):
 
 
 class QuestsIntegrationTests(unittest.TestCase):
-    """Verify read-only resolvers against server/quests.py records across JSON reloads. -G"""
+    """Verify read-only resolvers against server/quests.py records across JSON reloads. -G
+
+    The real quest engine on a real session (no transport) and the real character store in a temporary folder."""
 
     def setUp(self):
         self.flow = quest()
         self.catalog = {"a": {"id": "chat"}, "b": {"id": "second"}}
         self.scripts = {"chat": script("a", "chat", True), "second": script("b", "second", False)}
-        self.writes = []
+        self.gate = use_server(self)
+        self.tables = serve_tables(self, self.gate, {
+            f"taskData_{TASK}": self.flow,
+            "DialogData": {"Data": self.catalog},  # the client knows a conversation by its name
+            "Ets2Data/NpcEtsExportData": {"room_chair": {"prefabID": "n1", "etsName": "room", "entityKey": "chair",
+                                                         "position": [0.0, 0.0, 0.0]}},
+            # the Handbook has chapters, so the TaskNewbie step waits for chapter 8 instead of passing by itself
+            "HandBookChapterData": {str(level): {} for level in range(1, 9)},
+        })
+        self.loop = use_loop(self)
+        saved = {"roleid": "A", "quests": {}, "questsDone": {str(PREVIOUS): 1}, "topTask": TASK}
+        self.db_path.write_text(json.dumps({"avatars": {"A": saved}}), encoding="utf-8")
         self.fail_save = False
-        self.graphs = {f"taskData_{TASK}": self.flow}
+        real_replace = os.replace
 
-        def save():
-            if self.fail_save:
+        def guarded_replace(src, dst):
+            if self.fail_save and Path(dst).resolve() == self.db_path:
                 raise OSError("synthetic write failure")
-            self.writes.append(deepcopy(self.session.avatar))
+            real_replace(src, dst)
 
-        gate = Row(DB=Row(save=save), game_table=self.graphs.get)
-        with patch.dict(sys.modules, {"gate": gate, "combat": Row(table=lambda _: {})}):
-            self.qmod = runpy.run_path(str(Path(__file__).resolve().parents[1] / "quests.py"))
-        self.open_session({"quests": {}, "questsDone": {str(PREVIOUS): 1}, "topTask": TASK})
+        self.enterContext(patch.object(os, "replace", side_effect=guarded_replace))
+        self.open_session()
 
-    def open_session(self, saved):
-        def save_quest_award(*_rewards):
-            self.qmod["gate"].DB.save()
-            return lambda end_step: end_step()
+    def open_session(self):
+        """A new session on what is on disk: the player stands in Haven, next to the character of the first step."""
+        import quests
+        self.gate.DB = self.gate.GateDb(str(self.db_path))
+        self.session = make_session(self.gate, self.gate.DB.avatars()["A"])
+        self.session.filled = self.session.space_id  # he has arrived: the client gets the steps
+        self.session.settled, self.session.position = True, (0.0, 0.0, 0.0)
+        self.q = self.session.quests
+        self.q.people = {b"npc": "room_chair"}
+        quests.script.cache_clear()
 
-        self.session = Row(
-            avatar=deepcopy(saved), avatar_id=b"player", dungeon=False, spaceno=100101,
-            log=Mock(), entity_call=Mock(), set_attr=Mock(), set_props=Mock(),
-            rewards=Row(save_quest_award=save_quest_award),
-        )
-        self.q = self.session.quests = self.qmod["Quests"](self.session)
-        self.q.people = {b"npc": "chair"}
+    def on_disk(self):
+        return json.loads(self.db_path.read_text(encoding="utf-8"))["avatars"]["A"]
 
     def test_quests_record_and_json_reload_end_to_end(self):
         self.assertTrue(self.q.take(TASK))
@@ -578,14 +591,15 @@ class QuestsIntegrationTests(unittest.TestCase):
                          ("talk", "chair", "chat", (9, 4)))
 
         # Advance through Quests.talk / Quests.talked, then reload session & tables via JSON.
-        self.q.talk("a", b"npc")
-        self.q.talked("a")
-        self.open_session(json.loads(json.dumps(self.writes[-1])))
+        self.q.talk("chat", b"npc")
+        self.assertEqual(self.q.talks, {"chat"})
+        self.q.talked("chat")
+        self.assertEqual(self.on_disk()["quests"][str(TASK)], {"node": "join", "done": [2]})
         flow = json.loads(json.dumps(self.flow))
         catalog = json.loads(json.dumps(self.catalog))
         scripts = json.loads(json.dumps(self.scripts))
-        self.graphs[f"taskData_{TASK}"] = flow
-        self.qmod["script"].cache_clear()
+        self.tables[f"taskData_{TASK}"] = flow
+        self.open_session()
 
         record = {TASK: self.q.record(TASK)}
         self.assertEqual(active_step(flow, record).index, 7)
@@ -600,15 +614,19 @@ class QuestsIntegrationTests(unittest.TestCase):
         self.assertEqual((bundle.step.node, bundle.role.control, bundle.base_level), ("join", 51, 12))
 
         # Save failure on Quests.finish must roll back cleanly so active_step stays on "join".
+        before = self.db_path.read_bytes()
         self.fail_save = True
         with self.assertRaises(OSError):
             self.q.finish(TASK, "join")
         self.fail_save = False
+        self.assertEqual(self.db_path.read_bytes(), before)
         self.assertEqual(active_step(flow, {TASK: self.q.record(TASK)}).index, 7)
+        self.assertEqual(self.session.calls("Task.EndTaskNodeFromServer"), [])  # the client was told nothing
 
         # Retry advances to "prepare" (index 3 < 7); reload and verify preparation().
         self.q.finish(TASK, "join")
-        self.open_session(json.loads(json.dumps(self.writes[-1])))
+        self.assertEqual(self.session.calls("Task.EndTaskNodeFromServer"), [(TASK, "join", 0)])
+        self.open_session()
         record = {TASK: self.q.record(TASK)}
         self.assertEqual(active_step(flow, record).index, 3)
         prep = preparation(record, flow, {7: {"id": 7, "mustTargets": [11, 12]}}, {11}, set())
@@ -620,7 +638,11 @@ class QuestsIntegrationTests(unittest.TestCase):
         self.q.finish(TASK, "prepare")
         self.assertNotIn(str(TASK), self.q.active())
         self.assertEqual(self.session.avatar["questsDone"][str(TASK)], 1)
-        self.assertNotIn("topTask", self.session.avatar)
+        self.assertFalse(self.session.avatar.get("topTask"))  # upstream follows "no quest" (0) when no other one is left
+        done = self.on_disk()
+        self.assertNotIn(str(TASK), done["quests"])
+        self.assertEqual(done["questsDone"][str(TASK)], 1)
+        self.assertFalse(done.get("topTask"))
 
 
 if __name__ == "__main__":

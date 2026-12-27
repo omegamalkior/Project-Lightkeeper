@@ -1,12 +1,13 @@
 """Direct reward rollback, dead level-up rollback, and malformed XP table guards. -G"""
-import importlib.util
 import json
+import os
 from pathlib import Path
 import sys
 import tempfile
-from types import SimpleNamespace
 import unittest
 from unittest.mock import Mock, patch
+
+from _gate_fixture import forget_server_modules, wire_free_session
 
 SERVER = Path(__file__).resolve().parents[1]
 with patch.object(sys, "path", [str(SERVER), *sys.path]):
@@ -14,25 +15,21 @@ with patch.object(sys, "path", [str(SERVER), *sys.path]):
     from progress.game import CharacterStore
 
 
-def _load(name):
-    spec = importlib.util.spec_from_file_location("xp_stab_" + name, SERVER / f"{name}.py")
-    module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
-    return module
-
-
 class _Store:
-    def __init__(self, roles):
-        self.roles = roles
-        self.saved = json.dumps(roles, sort_keys=True)
+    """The real store of a fresh gate module, with a count of its writes and a switch that makes them fail."""
+    def __init__(self, db):
+        self.db = db
+        self.roles = db.avatars()
         self.writes = 0
         self.interrupt = False
+        self._write = db.write
+        db.write = self.write
 
-    def save(self):
+    def write(self):
         if self.interrupt:
             raise OSError("synthetic save failure")
-        self.saved = json.dumps(self.roles, sort_keys=True)
         self.writes += 1
+        return self._write()
 
 
 class TeamXpStabilityTest(unittest.TestCase):
@@ -58,40 +55,28 @@ class TeamXpStabilityTest(unittest.TestCase):
             },
             "RewardControlData": {"5": {"direct_xp": {"limit": 1, "refreshType": 0}}},
         }
-        store = _Store({
-            "A": {"roleid": "A", "teamLevel": 1, "teamExp": 0, "pub_info": {"teamLevel": 1}, "items": {"13": 1}},
-            "B": {"roleid": "B", "teamLevel": 1, "teamExp": 4, "pub_info": {"teamLevel": 1}},
-        })
-        gate = SimpleNamespace(
-            DB=store,
-            game_table=lambda key: tables.get(key, {}),
-            GateSession=object,
-        )
-        with patch.dict(sys.modules, {"gate": gate, "combat": SimpleNamespace(table=lambda k: tables.get(k, {}))}):
-            combat_mod = _load("combat")
-        with patch.dict(sys.modules, {"gate": gate, "combat": combat_mod}):
-            rewards_mod = _load("rewards")
-        actor = SimpleNamespace(
-            arrived=True,
-            dungeon=False,
-            spaceno=1,
-            avatar=store.roles["A"],
-            avatar_id=b"A",
-            weapons={},
-            abilities=SimpleNamespace(guard=1.0, leave=Mock()),
-            entity_call=Mock(),
-            teleport=Mock(),
-            set_props=Mock(),
-            set_attr=Mock(),
-            log=Mock(),
-            back=None,
-            enemies=SimpleNamespace(safe=(7, 8, 9)),
-            yaw=0.0,
-        )
-        fight = actor.combat = combat_mod.Combat(actor)
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.enterContext(patch.dict(os.environ, DRGATE_DB=str(root / "gate_db.json")))
+        self.enterContext(patch.object(sys, "path", [str(SERVER), *sys.path]))
+        self.enterContext(patch.dict(sys.modules))
+        forget_server_modules()
+        import gate  # first: the other server modules import one another through it
+        import combat as combat_mod
+        import rewards as rewards_mod
+        self.enterContext(patch.object(gate, "LOGF", lambda *a: None))
+        self.enterContext(patch.object(gate, "game_table", side_effect=lambda key: tables.get(key, {})))
+        gate.DB.add_avatar({"roleid": "1001", "teamLevel": 1, "teamExp": 0, "pub_info": {"teamLevel": 1}, "items": {"13": 1}})
+        gate.DB.add_avatar({"roleid": "1002", "teamLevel": 1, "teamExp": 4, "pub_info": {"teamLevel": 1}})
+        store = _Store(gate.DB)
+        # A real session: upstream's give() and team_xp() read the season stage and tell several parts of a new level.
+        actor = wire_free_session(gate, store.roles["1001"], b"A")
+        actor.arrived, actor.dungeon, actor.spaceno = True, None, 1
+        actor.entity_call, actor.set_props, actor.set_attr, actor.log = Mock(), Mock(), Mock(), Mock()
+        fight = actor.combat
         fight.props()
-        rew = rewards_mod.Rewards(actor)
-        rew.props({"Role_roleData": {}, "Backpack_weaponData": {}})
+        rew = actor.rewards
+        actor.weapons = rew.props({"Role_roleData": {}, "Backpack_weaponData": {}})["Backpack_weaponData"]
+        store.writes = 0
         actor.set_props.reset_mock()
         actor.set_attr.reset_mock()
         actor.entity_call.reset_mock()
@@ -99,7 +84,8 @@ class TeamXpStabilityTest(unittest.TestCase):
 
     def test_give_rolls_back_xp_items_limits_and_dead_level_refresh_on_save_failure(self):
         store, combat_mod, _, actor, fight, rew = self._setup_world()
-        fight.bullets[1] = SimpleNamespace(eid=b"e", gun=SimpleNamespace(damage=1e6, skill=1), prefab_id=2)
+        self.assertEqual(fight.full, {"hp": 73.0, "shield": 17.0})
+        fight.bullets[1] = (None, 1e6, 1)  # upstream's bullet: who shot, the damage, the skill
         fight.hit(1)
         self.assertTrue(fight.dead)
         actor.set_props.reset_mock()
@@ -130,10 +116,13 @@ class TeamXpStabilityTest(unittest.TestCase):
         self.assertEqual(fight.full, {"hp": 97.0, "shield": 23.0})
         self.assertEqual(fight.life, {"hp": 0.0, "shield": 0.0})
 
-        # Exhausted limit on repeat give() must not perform a redundant disk write.
+        # An exhausted limit gives nothing more. (The fork also skipped the disk write here; upstream's callers count on
+        # it that give() saves, so the merged give() always does.)
+        saved = json.dumps(store.roles, sort_keys=True)
         rew.give("direct_xp")
-        self.assertEqual(store.writes, 1)
+        self.assertEqual(json.dumps(store.roles, sort_keys=True), saved)
         self.assertEqual((actor.avatar["teamLevel"], actor.avatar["teamExp"]), (2, 0))
+        self.assertEqual(actor.avatar["items"]["13"], 3)
 
     def test_team_xp_ignores_non_positive_and_boolean_amounts(self):
         _, _, _, actor, _, rew = self._setup_world()

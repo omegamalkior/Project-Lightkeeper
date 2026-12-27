@@ -26,6 +26,8 @@ jobs:
         run: python -I -B -m unittest discover -s tools/ci -p 'test_*.py' -v
       - name: Run archive metadata regressions
         run: python -I -B tools/ci/verify.py archive
+      - name: Check that every test file is run or has a reason not to
+        run: python -I -B tools/ci/verify.py tests
       - name: Get Vulkan headers only
         uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
         with:
@@ -42,21 +44,22 @@ jobs:
           cmake -S loader -B build -G Ninja "-DCMAKE_C_COMPILER=$cc" "-DCMAKE_ASM_COMPILER=$cc"
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
           cmake --build build
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          # Without a C++ compiler CMake leaves FSR 3.1 out and says nothing.
+          if (!(Test-Path build/fsr3.lib)) { throw 'FSR 3.1 was not built' }
       - name: Run offline native tests
         shell: pwsh
         run: |
           $cc = 'C:/Program Files/LLVM/bin/clang.exe'
-          $tests = @('input_smoke','input_queue_test','pc_controls_test','worker_lifetime_test','mapping_lifetime_test')
-          foreach ($name in 'audio_queue_test','audio_failure','orbit_list_test','text_input_test','vfs_alias_test','window_modes_test','event_timer_test','social_shortcut_test','cclive_stability_test','video_player_stability_test','directory_listing') {
-            if (Test-Path "loader/tests/$name.c") { $tests += $name }
-          }
+          $tests = @('input_smoke','input_queue_test','pc_controls_test','worker_lifetime_test','mapping_lifetime_test','audio_queue_test','audio_test','text_input_test','mouse_test','vfs_alias_test','window_modes_test','event_timer_test','social_shortcut_test','cclive_stability_test','video_player_stability_test','directory_listing','prefetch_test','render_options_test','fsr1_test')
           foreach ($name in $tests) {
             Write-Host "Testing $name"
-            & $cc -std=c17 -D_CRT_SECURE_NO_WARNINGS "loader/tests/$name.c" -luser32 -lgdi32 -lwinmm -lsynchronization -o "build/$name.exe"
+            & $cc -std=c17 -D_CRT_SECURE_NO_WARNINGS -I vulkan-headers/include "loader/tests/$name.c" -luser32 -lgdi32 -lwinmm -lsynchronization -o "build/$name.exe"
             if ($LASTEXITCODE) { exit $LASTEXITCODE }
             Push-Location build
             try {
-              & "./$name.exe"
+              # prefetch_test works in a folder of its own. fsr1_test without shaders: only the checks that need none.
+              if ($name -eq 'prefetch_test') { & "./$name.exe" prefetch } else { & "./$name.exe" }
               if ($LASTEXITCODE) { exit $LASTEXITCODE }
               if ($name -eq 'pc_controls_test') {
                 foreach ($mode in 'pressure','mixed') {
@@ -89,14 +92,17 @@ jobs:
           if ($summary.Count -ne 1 -or $summary[0] -cnotmatch '^[1-9][0-9]* checks, 0 failed$') {
             throw 'No successful libc checks were reported'
           }
+      - name: Build the tests that need a graphics card
+        shell: pwsh
+        run: |
+          # Only built: draw_size_test and frame_gen_test need a Vulkan driver and a screen to run.
+          cmake --build build --target draw_size_test frame_gen_test
       - name: Check Python and run offline regressions
         shell: pwsh
         run: |
           python -I -m compileall -q server tools loader/tests
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
           if (!(Test-Path server/tests/test_mpack.py)) { throw 'Missing format regression suite' }
-          python -I -B -c "from pathlib import Path; wf = Path('.github/workflows/windows.yml').read_text(encoding='utf-8'); files = sorted(list(Path('loader/tests').glob('*.c')) + list(Path('loader/tests').glob('*.py')) + list(Path('tools').rglob('test_*.py'))); missing = [p.as_posix() for p in files if p.name not in ('libc_test.c', 'video_silence.c') and p.parent.as_posix() != 'tools/ci' and p.stem not in wf and p.as_posix() not in wf]; assert not missing, f'Unwired CI test files: {missing}'"
-          if ($LASTEXITCODE) { exit $LASTEXITCODE }
           python -I -m unittest discover -s server/tests -p 'test_*.py' -v
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
           python -I -B tools/check_environment_outcomes.py --self-test
@@ -123,6 +129,11 @@ jobs:
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
           python -I -B tools/tests/test_archive_metadata.py
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          foreach ($test in 'tools/test_bulwark_elements.py','tools/test_commander.py','tools/test_cordon_bests.py','tools/test_lightcard.py','tools/test_mutated_drops.py','tools/test_nine_refresh.py','tools/test_prey_ammo.py','tools/test_rampage.py','tools/test_trove_cards.py') {
+            Write-Host "Testing $test"
+            python -I -B $test
+            if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          }
       - name: Verify current revision
         run: python -I -B tools/ci/verify.py revision
       - name: Save tested loader

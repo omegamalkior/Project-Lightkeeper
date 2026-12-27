@@ -1,6 +1,6 @@
 """The characters that the player can be: Wolf, Ikora and the others (CHARACTERS in the menu).
 
-On the live server he got them one by one. The way to them (DRAW) is not there yet, so everybody has all of them.
+On the live server he got them one by one, from the draws (draws.py). Here everybody has all of them.
 Tables: RoleData (what a character looks like, the weapons he begins with), ReliquaryData (his skills, see abilities.py)."""
 import functools
 import time
@@ -24,6 +24,21 @@ def relic(role):
     return combat.table("ReliquaryData").get(role[1:], {}).get("weaponID")
 
 
+def pack(value):
+    """A property for the database. That is JSON, where the keys of a map are texts: one that is a number becomes "7", and a
+    text that looks like a number "'7"."""
+    if isinstance(value, dict):
+        return {("'" + key if key.lstrip("-").isdigit() or key[:1] == "'" else key) if isinstance(key, str) else str(key): pack(more)
+                for key, more in value.items()}
+    return [pack(more) for more in value] if isinstance(value, (list, tuple)) else value
+
+
+def unpack(value):
+    if isinstance(value, dict):
+        return {key[1:] if key[:1] == "'" else int(key) if key.lstrip("-").isdigit() else key: unpack(more) for key, more in value.items()}
+    return [unpack(more) for more in value] if isinstance(value, list) else value
+
+
 class Characters:
     """Those of a session's player."""
     def __init__(self, session):
@@ -36,7 +51,7 @@ class Characters:
         """The properties that say who the player is."""
         avatar, data = self.session.avatar, everybody().get(self.role, {})
         prefab = avatar.get("prefabID") if self.role == WOLF else data.get("charid")
-        return {"Role_roleID": self.role, "Reliquary_nowReliquaryID": int(self.role[1:]),
+        return {"Role_roleID": self.role, "Role_lastFormalRoleId": self.role, "Reliquary_nowReliquaryID": int(self.role[1:]),
                 "charid": prefab or gate.DEFAULT_PREFAB,  # without one (no role screen yet) the player's Audio component fails
                 "bodyType": avatar.get("bodyType", 0) if self.role == WOLF else data.get("bodyType", 0)}
 
@@ -51,10 +66,14 @@ class Characters:
             self.session.ammo = {}
             self.session.slot = ""
         self._owner = owner
-        self.role = role
-        props = {**self.looks(), "Backpack_weaponData": {}, "Role_roleData": {}}
+        self.role, avatar = role, self.session.avatar
+        # Wolf's face, as the player has made it on the role screen: one sees it in Haven. The client needs both, or none
+        face = {"Head_faceID": avatar["faceId"], "Head_faceCreateData": avatar["faceCreateData"]} if avatar.get("faceCreateData") else {}
+        # kept, roles: of a character that comes from the live game (tools/character.py)
+        props = {**face, **({} if alone else unpack(avatar.get("kept", {}))), **self.looks(), "Backpack_weaponData": {}, "Role_roleData": {}}
         for each in [role] if alone else {role: None, **everybody()}:
             gear = gate.loadout(roleid, int(each[1:]))
+            gear["Role_roleData"][each].update({"proficiency": 0, "proficiencyLevel": 1, **unpack(avatar.get("roles", {}).get(each, {}))})
             for name in ("Backpack_weaponData", "Role_roleData"):
                 props[name].update(gear[name])
         return props
@@ -79,6 +98,18 @@ class Characters:
             uid, record = self.relic()
             props["Backpack_weaponData"] = {**props["Backpack_weaponData"], uid: record}  # but not in his bag
             props["Equip_weaponUid"]["superability"] = uid
+
+    def practise(self, more):
+        """More proficiency for who he is now: what an activity costs, when he gets its reward (rewards.py), and a little for a bounty."""
+        if not more:
+            return
+        data = self.session.relics.saved(self.role)
+        data["proficiency"] = data.get("proficiency", 0) + more
+        steps = combat.table("RoleProficiencyData").values()
+        data["proficiencyLevel"] = max(1, sum(step["activeScore"] <= data["proficiency"] for step in steps))
+        gate.DB.save()
+        for name in ("proficiency", "proficiencyLevel"):
+            self.session.set_attr(self.session.avatar_id, ["Role_roleData", self.role, name], data[name])
 
     def wear(self):
         """The weapons of the character are the player's now: slot -> weapon."""
@@ -146,6 +177,10 @@ class Characters:
             session.set_attr(me, ["Equip_weaponUid", "superability"], None)
         session.abilities.become(role, next(iter(weapons.values()), None))
         session.combat.recover(role)
+        session.relics.become(role)
+        session.artifacts.become()
+        session.sparrow.show()
+        session.wardrobe.show()
         appearance = self.looks()
         if session.slot and session.slot not in session.equipped:
             appearance["Weapon_usingSlot"] = session.slot = ""
@@ -261,4 +296,7 @@ class Characters:
                         session.arm()
                         session.draw(slot)
             session.entity_call("Role.SwitchRoleEquip", other, slot, old if other == role else uid, mine, eid=me)
+        session.relics.measure(role)
+        gate.DB.save()  # the equips are saved before (_save_equips); this keeps what measure() has found
         session.quests.event("ChangeEquip", itemID=rewards.item_of("weapons", session.weapons[uid]))
+        session.handbook.check()

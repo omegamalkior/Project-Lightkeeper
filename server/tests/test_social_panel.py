@@ -55,7 +55,7 @@ class PanelTests(unittest.TestCase):
         return panel
 
     def seed(self):
-        from social import perform
+        from social_state import perform
         a, b = "1010000001", "2020000002"
         clan = perform(self.a.path, a, "create", "Same title")["clan"]
         perform(self.a.path, a, "invite", b)
@@ -63,7 +63,7 @@ class PanelTests(unittest.TestCase):
         return a, b
 
     def test_reopen_distinct_roles(self):
-        from social import perform
+        from social_state import perform
         a, b = self.seed()
         for actor, other, can_edit in [(a, b, True), (b, a, False),
                                        (b, a, True), (a, b, False)]:
@@ -78,7 +78,7 @@ class PanelTests(unittest.TestCase):
                 perform(self.a.path, a, "transfer", b)
 
     def test_focus_return_refreshes_owner_and_member(self):
-        from social import perform
+        from social_state import perform
         a, b = self.seed()
         owner, member = self.reopen(a), self.reopen(b)
         self.select(owner, b)
@@ -97,7 +97,7 @@ class PanelTests(unittest.TestCase):
         self.assertTrue(member.actions.winfo_children())
 
     def test_stale_disband_cannot_affect_replacement_clan(self):
-        from social import perform
+        from social_state import perform
         a, _ = self.seed()
         panel = self.reopen(a)
         self.click(panel, "Disband")
@@ -128,7 +128,7 @@ class PanelTests(unittest.TestCase):
                        creationflags=subprocess.CREATE_NO_WINDOW, check=True, timeout=30)
 
     def test_editing_then_restoring_target_cancels_confirmation(self):
-        from social import perform
+        from social_state import perform
         a = self.a
         a.entry.insert(0, "202")
         self.click(a, "Block")
@@ -158,7 +158,7 @@ class PanelTests(unittest.TestCase):
         self.assertEqual(a.entry.get(), "202")
 
     def test_saved_action_renders_committed_snapshot_once(self):
-        from social import perform
+        from social_state import perform
         from unittest.mock import patch
         a = self.a
         a.entry.insert(0, "202")

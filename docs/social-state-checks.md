@@ -88,17 +88,17 @@ it at an existing character store. Read the invitation ID from the second
 profile before joining (1 below assumes an empty database).
 
 ```sh
-python server/social.py --db ../example-social.sqlite3 101 request 202
-python server/social.py --db ../example-social.sqlite3 202 accept 101
-python server/social.py --db ../example-social.sqlite3 101 create "Example"
-python server/social.py --db ../example-social.sqlite3 101 invite 202
-python server/social.py --db ../example-social.sqlite3 202 show
-python server/social.py --db ../example-social.sqlite3 202 join 1
-python server/social.py --db ../example-social.sqlite3 101 promote 202
-python server/social.py --db ../example-social.sqlite3 202 show
+python server/social_state.py --db ../example-social.sqlite3 101 request 202
+python server/social_state.py --db ../example-social.sqlite3 202 accept 101
+python server/social_state.py --db ../example-social.sqlite3 101 create "Example"
+python server/social_state.py --db ../example-social.sqlite3 101 invite 202
+python server/social_state.py --db ../example-social.sqlite3 202 show
+python server/social_state.py --db ../example-social.sqlite3 202 join 1
+python server/social_state.py --db ../example-social.sqlite3 101 promote 202
+python server/social_state.py --db ../example-social.sqlite3 202 show
 ```
 
-The same operations are available as `social.perform(path, actor, action, arg)`.
+The same operations are available as `social_state.perform(path, actor, action, arg)`.
 IDs are positive decimal strings. Each successful call commits a transaction
 and returns the acting profile's view. Invalid actions raise ValueError.
 The tool trusts the operator to choose IDs and does not authenticate them
